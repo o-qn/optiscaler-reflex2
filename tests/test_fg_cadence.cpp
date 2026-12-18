@@ -84,6 +84,7 @@ bool test4xCadence()
     }
 
     const float expectedT[4] = { 0.25f, 0.50f, 0.75f, 1.00f };
+    uint64_t prevEarlierUs = UINT64_MAX;
     for (uint32_t k = 0; k < 4; ++k)
     {
         const FgPresentPhase p = tracker.observePresent(4, ts);
@@ -96,6 +97,20 @@ bool test4xCadence()
                          p.isGenerated ? 1 : 0, p.phaseT);
             return false;
         }
+        if (wantGen && (p.targetEarlierUs == 0 || p.targetEarlierUs >= prevEarlierUs))
+        {
+            std::fprintf(stderr, "4x targetEarlierUs[%u] did not decrease monotonically: %llu (prev %llu)\n", k,
+                         static_cast<unsigned long long>(p.targetEarlierUs),
+                         static_cast<unsigned long long>(prevEarlierUs));
+            return false;
+        }
+        if (!wantGen && p.targetEarlierUs != 0)
+        {
+            std::fprintf(stderr, "4x real frame targetEarlierUs should be 0, got %llu\n",
+                         static_cast<unsigned long long>(p.targetEarlierUs));
+            return false;
+        }
+        prevEarlierUs = p.targetEarlierUs;
     }
     return true;
 }

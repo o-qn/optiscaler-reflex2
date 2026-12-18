@@ -13,6 +13,7 @@ struct FgPresentPhase
     uint32_t subIndex = 0;
     float phaseT = 1.0f;
     bool isGenerated = false;
+    uint64_t targetEarlierUs = 0;
 };
 
 // Detects 1x..6x Frame Generation cadence from repeated camera frameIds across
@@ -28,12 +29,15 @@ class FgCadenceTracker
     FgPresentPhase observePresent(uint32_t latestCameraFrameId, uint64_t timestampUs);
 
     uint32_t confirmedMultiplier() const { return confirmedMult_; }
+    uint64_t baseFrameIntervalUs() const { return baseFrameUs_; }
 
   private:
     bool initialized_ = false;
     uint32_t currentFrameId_ = 0;
     uint32_t cycleCount_ = 0;
     uint64_t lastPresentUs_ = 0;
+    uint64_t lastFrameStartUs_ = 0;
+    uint64_t baseFrameUs_ = 16667;
 
     uint32_t pendingMult_ = 1;
     uint32_t pendingMatchStreak_ = 0;

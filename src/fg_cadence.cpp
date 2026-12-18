@@ -23,6 +23,8 @@ void FgCadenceTracker::reset()
     currentFrameId_ = 0;
     cycleCount_ = 0;
     lastPresentUs_ = 0;
+    lastFrameStartUs_ = 0;
+    baseFrameUs_ = 16667;
     pendingMult_ = 1;
     pendingMatchStreak_ = 0;
     confirmedMult_ = 1;
@@ -37,16 +39,25 @@ FgPresentPhase FgCadenceTracker::observePresent(uint32_t latestCameraFrameId, ui
         currentFrameId_ = latestCameraFrameId;
         cycleCount_ = 1;
         lastPresentUs_ = timestampUs;
+        lastFrameStartUs_ = timestampUs;
+        baseFrameUs_ = 16667;
         pendingMult_ = 1;
         pendingMatchStreak_ = 0;
         confirmedMult_ = 1;
-        return FgPresentPhase { 1u, 0u, 1.0f, false };
+        return FgPresentPhase { 1u, 0u, 1.0f, false, 0u };
     }
 
     lastPresentUs_ = timestampUs;
 
     if (latestCameraFrameId != currentFrameId_)
     {
+        if (lastFrameStartUs_ != 0 && timestampUs > lastFrameStartUs_)
+        {
+            const uint64_t dt = std::clamp<uint64_t>(timestampUs - lastFrameStartUs_, 2000ull, 100000ull);
+            baseFrameUs_ = (baseFrameUs_ * 3ull + dt) / 4ull;
+        }
+        lastFrameStartUs_ = timestampUs;
+
         const uint32_t completedCount = std::clamp(cycleCount_, 1u, kMaxMultiplier);
         if (completedCount == 1u)
         {
@@ -78,13 +89,17 @@ FgPresentPhase FgCadenceTracker::observePresent(uint32_t latestCameraFrameId, ui
     }
 
     if (confirmedMult_ <= 1u)
-        return FgPresentPhase { 1u, 0u, 1.0f, false };
+        return FgPresentPhase { 1u, 0u, 1.0f, false, 0u };
 
     const uint32_t subIndex = std::min(cycleCount_ - 1u, confirmedMult_ - 1u);
     const float phaseT = std::clamp(static_cast<float>(subIndex + 1u) / static_cast<float>(confirmedMult_), 0.0f, 1.0f);
     const bool isGenerated = (subIndex + 1u) < confirmedMult_;
+    const uint64_t targetEarlierUs = isGenerated
+                                         ? (baseFrameUs_ * static_cast<uint64_t>(confirmedMult_ - 1u - subIndex)) /
+                                               static_cast<uint64_t>(confirmedMult_)
+                                         : 0ull;
 
-    return FgPresentPhase { confirmedMult_, subIndex, phaseT, isGenerated };
+    return FgPresentPhase { confirmedMult_, subIndex, phaseT, isGenerated, targetEarlierUs };
 }
 
 CameraConstants interpolateCamera(const CameraConstants& prevCam, const CameraConstants& curCam, float t)
