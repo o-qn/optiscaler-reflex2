@@ -10,6 +10,7 @@
 #include <cstdint>
 #include <mutex>
 #include <string>
+#include <vector>
 
 #ifdef _WIN32
 #include <d3d12.h>
@@ -32,6 +33,8 @@ namespace reflex2
 class FrameWarpEngine
 {
   public:
+    static constexpr uint32_t kSnapshotSlots = 4;
+
     FrameWarpEngine() = default;
     ~FrameWarpEngine();
 
@@ -41,6 +44,7 @@ class FrameWarpEngine
     bool initialize(ID3D12Device* device, const NgxD3D12Callbacks& ngx, const std::wstring& latewarpDir,
                     const std::wstring& logDir = L"", bool startOwnRawInput = true);
     void shutdown();
+    bool isInitialized() const;
 
     void onRawMouseDelta(int32_t dx, int32_t dy);
 
@@ -51,10 +55,19 @@ class FrameWarpEngine
     // Called from Streamline slSetConstants hook.
     void onStreamlineConstants(const CameraConstants& cam);
 
+    // Called from Streamline slReflexSetMarker / slPCLSetMarker hooks.
+    void onSimulationStart(uint32_t frameId);
+    void onPresentStart(uint32_t frameId);
+
     // Called from Streamline slSetTag / slSetTagForFrame hook.
     void onStreamlineResources(ID3D12Resource* depth, uint32_t depthW, uint32_t depthH, ID3D12Resource* hudless,
-                               uint32_t hudlessW, uint32_t hudlessH, uint32_t depthState = 0,
-                               uint32_t hudlessState = 0);
+                               uint32_t hudlessW, uint32_t hudlessH, uint32_t depthState = 0, uint32_t hudlessState = 0,
+                               uint32_t frameId = 0, ID3D12GraphicsCommandList* cmdList = nullptr,
+                               uint32_t depthLifecycle = 0, uint32_t hudlessLifecycle = 0);
+
+    // Called from Streamline slEvaluateFeature hook (DLSS / DLSS-RR) to snapshot tagged resources
+    // if they were not already copied during slSetTagForFrame.
+    void onStreamlineEvaluate(uint32_t frameId, ID3D12GraphicsCommandList* cmdList);
 
     // Called right before SwapChain::Present() with backbuffer in PRESENT state.
     // Leaves backbuffer in PRESENT state on return.
@@ -64,9 +77,46 @@ class FrameWarpEngine
     RawMouseInput& rawInput() { return rawInput_; }
 
   private:
+    struct DepthSnapshot
+    {
+        ID3D12Resource* tex = nullptr;
+        uint32_t width = 0;
+        uint32_t height = 0;
+        uint32_t format = 0;
+        uint32_t frameId = 0;
+        uint32_t depthW = 0;
+        uint32_t depthH = 0;
+        bool valid = false;
+    };
+
+    struct HudlessSnapshot
+    {
+        ID3D12Resource* tex = nullptr;
+        uint32_t width = 0;
+        uint32_t height = 0;
+        uint32_t format = 0;
+        uint32_t frameId = 0;
+        bool valid = false;
+    };
+
+    struct RetiredResource
+    {
+        ID3D12Resource* res = nullptr;
+        uint64_t retireAtPresent = 0;
+    };
+
     bool ensureCommandObjects();
     bool ensureTextures(uint32_t width, uint32_t height, uint32_t dxgiFormat);
-    bool ensureHudlessCopy(uint32_t width, uint32_t height, uint32_t dxgiFormat);
+    bool ensureDepthSnapshot(uint32_t slot, uint32_t width, uint32_t height, uint32_t readableFormat, uint32_t flags);
+    bool ensureHudlessSnapshot(uint32_t slot, uint32_t width, uint32_t height, uint32_t rawFormat);
+    void snapshotDepthOnCmdList(ID3D12GraphicsCommandList* cmdList, uint32_t frameId, ID3D12Resource* src,
+                                uint32_t srcW, uint32_t srcH, uint32_t srcState);
+    void snapshotHudlessOnCmdList(ID3D12GraphicsCommandList* cmdList, uint32_t frameId, ID3D12Resource* src,
+                                  uint32_t srcState);
+    void updateHudDiffSlotDescriptors(uint32_t slot);
+    void rebuildAllHudDiffDescriptors();
+    void retireResource(ID3D12Resource* res);
+    void flushRetiredResources(bool forceAll);
     bool ensureMatrixBuffer();
     bool ensureHudDiffPipeline();
     void releaseD3D12Resources();
@@ -84,14 +134,26 @@ class FrameWarpEngine
     bool hasPrevCalibCam_ = false;
     uint64_t prevCalibTimestampUs_ = 0;
 
+    uint32_t presentingFrameId_ = 0;
+    bool hasPresentingFrameId_ = false;
+    uint64_t presentCount_ = 0;
+
     ID3D12Resource* taggedDepth_ = nullptr;
     uint32_t taggedDepthW_ = 0;
     uint32_t taggedDepthH_ = 0;
     uint32_t taggedDepthState_ = 0;
+    uint32_t taggedDepthLifecycle_ = 0;
     ID3D12Resource* taggedHudless_ = nullptr;
     uint32_t taggedHudlessW_ = 0;
     uint32_t taggedHudlessH_ = 0;
     uint32_t taggedHudlessState_ = 0;
+    uint32_t taggedHudlessLifecycle_ = 0;
+
+    DepthSnapshot depthRing_[kSnapshotSlots] {};
+    HudlessSnapshot hudlessRing_[kSnapshotSlots] {};
+    int lastDepthSlot_ = -1;
+    int lastHudlessSlot_ = -1;
+    std::vector<RetiredResource> retiredResources_;
 
     ID3D12Device* device_ = nullptr;
     ID3D12CommandAllocator* cmdAlloc_ = nullptr;
@@ -101,7 +163,6 @@ class FrameWarpEngine
     uint64_t fenceValue_ = 0;
 
     ID3D12Resource* colourCopy_ = nullptr;
-    ID3D12Resource* hudlessCopy_ = nullptr;
     ID3D12Resource* uiColorAlphaTex_ = nullptr;
     ID3D12Resource* outputTex_ = nullptr;
     ID3D12Resource* matrixBuffer_ = nullptr;
@@ -110,13 +171,11 @@ class FrameWarpEngine
     ID3D12RootSignature* hudDiffRootSig_ = nullptr;
     ID3D12PipelineState* hudDiffPso_ = nullptr;
     ID3D12DescriptorHeap* hudDiffHeap_ = nullptr;
-    bool hasValidUiMask_ = false;
     bool uiMaskInSrvState_ = false;
 
     uint32_t texWidth_ = 0;
     uint32_t texHeight_ = 0;
     uint32_t texFormat_ = 0;
-    uint32_t hudlessFormat_ = 0;
     bool initialized_ = false;
 };
 
