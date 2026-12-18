@@ -1,0 +1,108 @@
+#pragma once
+
+#include <cstdint>
+#include <string>
+
+namespace reflex2
+{
+
+struct Vec3
+{
+    float x = 0.0f;
+    float y = 0.0f;
+    float z = 0.0f;
+};
+
+// Row-major 4x4 matrix following row-vector convention:
+//   clip = worldPos * WorldToView * ViewToClip
+struct Mat4
+{
+    float m[16] = {
+        1.0f, 0.0f, 0.0f, 0.0f, 0.0f, 1.0f, 0.0f, 0.0f, 0.0f, 0.0f, 1.0f, 0.0f, 0.0f, 0.0f, 0.0f, 1.0f,
+    };
+};
+
+// Matches the Streamline sl::Constants camera subset used by Reflex 2 Frame Warp.
+struct CameraConstants
+{
+    Mat4 viewToClip;
+    Mat4 clipToView;
+    Mat4 worldToView;
+
+    Vec3 pos {};
+    Vec3 up { 0.0f, 1.0f, 0.0f };
+    Vec3 right { 1.0f, 0.0f, 0.0f };
+    Vec3 fwd { 0.0f, 0.0f, 1.0f };
+
+    float nearPlane = 0.1f;
+    float farPlane = 10000.0f;
+    float fovYRad = 1.04719755f; // ~60 degrees
+    float aspectRatio = 16.0f / 9.0f;
+    bool depthInverted = true;
+
+    uint32_t frameId = 0;
+    uint64_t timestampUs = 0;
+    bool valid = false;
+};
+
+enum class DepthInversionOverride : uint8_t
+{
+    Auto = 0,
+    ForceNormal = 1,
+    ForceInverted = 2,
+};
+
+struct WarpConfig
+{
+    bool enabled = true;
+    float latencyReduction = 1.0f;             // [0..1] scale applied to pending mouse rotation
+    float maxAngleDeg = 20.0f;                 // Clamp per-frame correction angle
+    bool autoSensitivity = true;               // Estimate deg/count from game camera turns
+    float sensitivityYawDegPerCount = 0.10f;   // Fallback horizontal sensitivity
+    float sensitivityPitchDegPerCount = 0.10f; // Fallback vertical sensitivity
+    bool invertY = false;
+    bool useHudless = true;          // Use Streamline HUD-less + diff alpha mask when available
+    float hudDiffThreshold = 0.03f;  // Pixel difference threshold for HUD mask
+    bool skipWhenCameraStill = true; // Pause in menus/dialogue when mouse moves but camera doesn't
+    DepthInversionOverride depthInvertedOverride = DepthInversionOverride::Auto;
+};
+
+enum class WarpPauseReason : uint8_t
+{
+    None = 0,
+    Disabled,
+    NgxUnavailable,
+    NoCameraConstants,
+    CameraStillDuringMouse,
+    InvalidMatrix,
+};
+
+struct WarpStatus
+{
+    bool ngxReady = false;
+    bool featureCreated = false;
+    bool warpedThisFrame = false;
+    WarpPauseReason pausedReason = WarpPauseReason::Disabled;
+    uint32_t lastNgxResult = 0;
+
+    uint32_t outputWidth = 0;
+    uint32_t outputHeight = 0;
+
+    float measuredYawDegPerCount = 0.0f;
+    float measuredPitchDegPerCount = 0.0f;
+    float lastYawDeltaDeg = 0.0f;
+    float lastPitchDeltaDeg = 0.0f;
+
+    uint64_t warpedFrames = 0;
+    uint64_t skippedFrames = 0;
+    std::string statusText = "not initialised";
+};
+
+struct MouseSample
+{
+    int32_t dx = 0;
+    int32_t dy = 0;
+    uint64_t timestampUs = 0;
+};
+
+} // namespace reflex2
