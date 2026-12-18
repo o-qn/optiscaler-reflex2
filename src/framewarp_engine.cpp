@@ -141,6 +141,9 @@ void FrameWarpEngine::shutdown()
 
     hasPrevCalibCam_ = false;
     taggedDepth_ = nullptr;
+    taggedDepthW_ = 0;
+    taggedDepthH_ = 0;
+    taggedDepthState_ = 0;
     taggedHudless_ = nullptr;
     device_ = nullptr;
     initialized_ = false;
@@ -196,7 +199,8 @@ void FrameWarpEngine::onStreamlineConstants(const CameraConstants& cam)
 }
 
 void FrameWarpEngine::onStreamlineResources(ID3D12Resource* depth, uint32_t depthW, uint32_t depthH,
-                                            ID3D12Resource* hudless, uint32_t hudlessW, uint32_t hudlessH)
+                                            ID3D12Resource* hudless, uint32_t hudlessW, uint32_t hudlessH,
+                                            uint32_t depthState)
 {
     std::scoped_lock lock(stateMutex_);
     if (depth)
@@ -204,6 +208,7 @@ void FrameWarpEngine::onStreamlineResources(ID3D12Resource* depth, uint32_t dept
         taggedDepth_ = depth;
         taggedDepthW_ = depthW;
         taggedDepthH_ = depthH;
+        taggedDepthState_ = depthState;
     }
     if (hudless)
     {
@@ -375,9 +380,16 @@ bool FrameWarpEngine::onBeforePresent(ID3D12CommandQueue* queue, ID3D12Resource*
         return false;
     }
 
+    // Use camera-centered worldToView (pos = {0, 0, 0}) for both rendered and target
+    // to preserve FP32 precision in large worlds (e.g. Night City).
+    const Vec3 zeroPos { 0.0f, 0.0f, 0.0f };
+    const Mat4 centeredRenderedW2V =
+        math::buildWorldToView(zeroPos, renderedCam.right, renderedCam.up, renderedCam.fwd);
+    Mat4 centeredTargetW2V = math::buildWorldToView(zeroPos, targetCam.right, targetCam.up, targetCam.fwd);
+
     float matrixPayload[32] {};
-    if (!math::buildLatewarpMatrixBuffer(matrixPayload, targetCam.worldToView, targetCam.viewToClip,
-                                         renderedCam.worldToView, renderedCam.viewToClip))
+    if (!math::buildLatewarpMatrixBuffer(matrixPayload, centeredTargetW2V, targetCam.viewToClip, centeredRenderedW2V,
+                                         renderedCam.viewToClip))
     {
         status_.pausedReason = WarpPauseReason::InvalidMatrix;
         ++status_.skippedFrames;
@@ -417,8 +429,9 @@ bool FrameWarpEngine::onBeforePresent(ID3D12CommandQueue* queue, ID3D12Resource*
     if (cameraTracker_.computeTargetCamera(renderedCam, pendingDx, pendingDy, config_, targetCam, yawDeltaDeg,
                                            pitchDeltaDeg, pauseReason))
     {
-        math::buildLatewarpMatrixBuffer(matrixPayload, targetCam.worldToView, targetCam.viewToClip,
-                                        renderedCam.worldToView, renderedCam.viewToClip);
+        centeredTargetW2V = math::buildWorldToView(zeroPos, targetCam.right, targetCam.up, targetCam.fwd);
+        math::buildLatewarpMatrixBuffer(matrixPayload, centeredTargetW2V, targetCam.viewToClip, centeredRenderedW2V,
+                                        renderedCam.viewToClip);
     }
     std::memcpy(matrixMappedPtr_, matrixPayload, sizeof(matrixPayload));
 
@@ -427,6 +440,12 @@ bool FrameWarpEngine::onBeforePresent(ID3D12CommandQueue* queue, ID3D12Resource*
         depthInverted = false;
     else if (config_.depthInvertedOverride == DepthInversionOverride::ForceInverted)
         depthInverted = true;
+
+    const D3D12_RESOURCE_STATES depthOrigState = static_cast<D3D12_RESOURCE_STATES>(taggedDepthState_);
+    const bool transitionDepth =
+        taggedDepthState_ != 0 && (taggedDepthState_ & D3D12_RESOURCE_STATE_NON_PIXEL_SHADER_RESOURCE) == 0;
+    if (transitionDepth)
+        pushTransition(cmdList_, taggedDepth_, depthOrigState, D3D12_RESOURCE_STATE_NON_PIXEL_SHADER_RESOURCE);
 
     LatewarpInputs inputs {};
     inputs.colour = colourCopy_;
@@ -437,13 +456,16 @@ bool FrameWarpEngine::onBeforePresent(ID3D12CommandQueue* queue, ID3D12Resource*
     inputs.depthWidth = taggedDepthW_ ? taggedDepthW_ : width;
     inputs.depthHeight = taggedDepthH_ ? taggedDepthH_ : height;
     inputs.depthInverted = depthInverted;
-    inputs.renderedWorldToView = renderedCam.worldToView.m;
+    inputs.renderedWorldToView = centeredRenderedW2V.m;
     inputs.renderedViewToClip = renderedCam.viewToClip.m;
-    inputs.targetWorldToView = targetCam.worldToView.m;
+    inputs.targetWorldToView = centeredTargetW2V.m;
     inputs.targetViewToClip = targetCam.viewToClip.m;
     inputs.matrixBuffer = matrixBuffer_;
 
     const bool evalOk = latewarp_.evaluate(cmdList_, inputs);
+
+    if (transitionDepth)
+        pushTransition(cmdList_, taggedDepth_, D3D12_RESOURCE_STATE_NON_PIXEL_SHADER_RESOURCE, depthOrigState);
     status_.lastNgxResult = latewarp_.lastResult();
     status_.ngxReady = latewarp_.isReady();
     status_.statusText = latewarp_.status();

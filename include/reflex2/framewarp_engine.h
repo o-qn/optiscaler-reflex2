@@ -47,7 +47,7 @@ class FrameWarpEngine
 
     // Called from Streamline slSetTag / slSetTagForFrame hook.
     void onStreamlineResources(ID3D12Resource* depth, uint32_t depthW, uint32_t depthH, ID3D12Resource* hudless,
-                               uint32_t hudlessW, uint32_t hudlessH);
+                               uint32_t hudlessW, uint32_t hudlessH, uint32_t depthState = 0);
 
     // Called right before SwapChain::Present() with backbuffer in PRESENT state.
     // Leaves backbuffer in PRESENT state on return.
@@ -77,6 +77,7 @@ class FrameWarpEngine
     ID3D12Resource* taggedDepth_ = nullptr;
     uint32_t taggedDepthW_ = 0;
     uint32_t taggedDepthH_ = 0;
+    uint32_t taggedDepthState_ = 0;
     ID3D12Resource* taggedHudless_ = nullptr;
     uint32_t taggedHudlessW_ = 0;
     uint32_t taggedHudlessH_ = 0;
