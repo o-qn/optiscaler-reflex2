@@ -1,0 +1,16 @@
+build/
+out/
+.vs/
+*.o
+*.obj
+*.lib
+*.a
+*.dll
+*.exe
+*.pdb
+*.ilk
+*.exp
+test_math
+test_camera
+test_raw_input
+*.cso
