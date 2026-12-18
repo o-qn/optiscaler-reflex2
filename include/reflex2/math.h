@@ -1,0 +1,43 @@
+#pragma once
+
+#include "reflex2/types.h"
+
+namespace reflex2::math
+{
+
+constexpr float kPi = 3.14159265358979323846f;
+
+inline constexpr float degToRad(float deg) { return deg * (kPi / 180.0f); }
+inline constexpr float radToDeg(float rad) { return rad * (180.0f / kPi); }
+
+float vec3Dot(const Vec3& a, const Vec3& b);
+Vec3 vec3Cross(const Vec3& a, const Vec3& b);
+Vec3 vec3Add(const Vec3& a, const Vec3& b);
+Vec3 vec3Sub(const Vec3& a, const Vec3& b);
+Vec3 vec3Scale(const Vec3& v, float s);
+float vec3Length(const Vec3& v);
+Vec3 vec3Normalize(const Vec3& v);
+
+Mat4 mat4Identity();
+Mat4 mat4Mul(const Mat4& a, const Mat4& b);
+Mat4 mat4Transpose(const Mat4& m);
+bool mat4Inverse(const Mat4& m, Mat4& out);
+
+// Transforms a 4D row vector (x, y, z, w) by row-major matrix m: out = v * m.
+void mat4TransformRowVec4(const float v[4], const Mat4& m, float out[4]);
+
+// Builds row-major row-vector WorldToView from camera position and basis vectors.
+Mat4 buildWorldToView(const Vec3& pos, const Vec3& right, const Vec3& up, const Vec3& fwd);
+
+// Applies yaw (positive turns toward right) and pitch (positive pitches toward up)
+// while preserving the input basis handedness and unit orthogonality.
+void rotateCameraBasis(const Vec3& right, const Vec3& up, const Vec3& fwd, float yawRad, float pitchRad, Vec3& outRight,
+                       Vec3& outUp, Vec3& outFwd);
+
+// Builds the 32-float Latewarp.MatrixBuffer payload:
+//   [0..15]  M = inverse(targetWorldToView * targetViewToClip) * (renderedWorldToView * renderedViewToClip)
+//   [16..31] inverse(M)
+bool buildLatewarpMatrixBuffer(float out32[32], const Mat4& targetWorldToView, const Mat4& targetViewToClip,
+                               const Mat4& renderedWorldToView, const Mat4& renderedViewToClip);
+
+} // namespace reflex2::math

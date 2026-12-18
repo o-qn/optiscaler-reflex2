@@ -1,0 +1,218 @@
+#include "reflex2/math.h"
+
+#include <algorithm>
+#include <cmath>
+#include <cstring>
+
+namespace reflex2::math
+{
+
+float vec3Dot(const Vec3& a, const Vec3& b) { return a.x * b.x + a.y * b.y + a.z * b.z; }
+
+Vec3 vec3Cross(const Vec3& a, const Vec3& b)
+{
+    return { a.y * b.z - a.z * b.y, a.z * b.x - a.x * b.z, a.x * b.y - a.y * b.x };
+}
+
+Vec3 vec3Add(const Vec3& a, const Vec3& b) { return { a.x + b.x, a.y + b.y, a.z + b.z }; }
+
+Vec3 vec3Sub(const Vec3& a, const Vec3& b) { return { a.x - b.x, a.y - b.y, a.z - b.z }; }
+
+Vec3 vec3Scale(const Vec3& v, float s) { return { v.x * s, v.y * s, v.z * s }; }
+
+float vec3Length(const Vec3& v) { return std::sqrt(vec3Dot(v, v)); }
+
+Vec3 vec3Normalize(const Vec3& v)
+{
+    const float len = vec3Length(v);
+    if (len <= 1e-8f)
+        return { 0.0f, 0.0f, 0.0f };
+    const float inv = 1.0f / len;
+    return { v.x * inv, v.y * inv, v.z * inv };
+}
+
+Mat4 mat4Identity() { return Mat4 {}; }
+
+Mat4 mat4Mul(const Mat4& a, const Mat4& b)
+{
+    Mat4 r {};
+    for (int row = 0; row < 4; ++row)
+    {
+        for (int col = 0; col < 4; ++col)
+        {
+            float sum = 0.0f;
+            for (int k = 0; k < 4; ++k)
+                sum += a.m[row * 4 + k] * b.m[k * 4 + col];
+            r.m[row * 4 + col] = sum;
+        }
+    }
+    return r;
+}
+
+Mat4 mat4Transpose(const Mat4& m)
+{
+    Mat4 r {};
+    for (int row = 0; row < 4; ++row)
+        for (int col = 0; col < 4; ++col)
+            r.m[row * 4 + col] = m.m[col * 4 + row];
+    return r;
+}
+
+bool mat4Inverse(const Mat4& m, Mat4& out)
+{
+    double aug[4][8] {};
+    for (int r = 0; r < 4; ++r)
+    {
+        for (int c = 0; c < 4; ++c)
+        {
+            const double val = static_cast<double>(m.m[r * 4 + c]);
+            if (!std::isfinite(val))
+                return false;
+            aug[r][c] = val;
+            aug[r][c + 4] = (r == c) ? 1.0 : 0.0;
+        }
+    }
+
+    for (int col = 0; col < 4; ++col)
+    {
+        int pivotRow = col;
+        double maxAbs = std::fabs(aug[col][col]);
+        for (int r = col + 1; r < 4; ++r)
+        {
+            const double candidate = std::fabs(aug[r][col]);
+            if (candidate > maxAbs)
+            {
+                maxAbs = candidate;
+                pivotRow = r;
+            }
+        }
+        if (maxAbs < 1e-12)
+            return false;
+
+        if (pivotRow != col)
+        {
+            for (int c = 0; c < 8; ++c)
+                std::swap(aug[col][c], aug[pivotRow][c]);
+        }
+
+        const double invPivot = 1.0 / aug[col][col];
+        for (int c = 0; c < 8; ++c)
+            aug[col][c] *= invPivot;
+
+        for (int r = 0; r < 4; ++r)
+        {
+            if (r == col)
+                continue;
+            const double factor = aug[r][col];
+            if (factor == 0.0)
+                continue;
+            for (int c = 0; c < 8; ++c)
+                aug[r][c] -= factor * aug[col][c];
+        }
+    }
+
+    for (int r = 0; r < 4; ++r)
+    {
+        for (int c = 0; c < 4; ++c)
+        {
+            const double v = aug[r][c + 4];
+            if (!std::isfinite(v))
+                return false;
+            out.m[r * 4 + c] = static_cast<float>(v);
+        }
+    }
+    return true;
+}
+
+void mat4TransformRowVec4(const float v[4], const Mat4& m, float out[4])
+{
+    float tmp[4] {};
+    for (int col = 0; col < 4; ++col)
+    {
+        tmp[col] =
+            v[0] * m.m[0 * 4 + col] + v[1] * m.m[1 * 4 + col] + v[2] * m.m[2 * 4 + col] + v[3] * m.m[3 * 4 + col];
+    }
+    std::memcpy(out, tmp, sizeof(tmp));
+}
+
+Mat4 buildWorldToView(const Vec3& pos, const Vec3& right, const Vec3& up, const Vec3& fwd)
+{
+    Mat4 r {};
+    r.m[0] = right.x;
+    r.m[1] = up.x;
+    r.m[2] = fwd.x;
+    r.m[3] = 0.0f;
+
+    r.m[4] = right.y;
+    r.m[5] = up.y;
+    r.m[6] = fwd.y;
+    r.m[7] = 0.0f;
+
+    r.m[8] = right.z;
+    r.m[9] = up.z;
+    r.m[10] = fwd.z;
+    r.m[11] = 0.0f;
+
+    r.m[12] = -vec3Dot(pos, right);
+    r.m[13] = -vec3Dot(pos, up);
+    r.m[14] = -vec3Dot(pos, fwd);
+    r.m[15] = 1.0f;
+    return r;
+}
+
+void rotateCameraBasis(const Vec3& right, const Vec3& up, const Vec3& fwd, float yawRad, float pitchRad, Vec3& outRight,
+                       Vec3& outUp, Vec3& outFwd)
+{
+    const Vec3 r0 = vec3Normalize(right);
+    const Vec3 u0 = vec3Normalize(up);
+    const Vec3 f0 = vec3Normalize(fwd);
+
+    // 1. Yaw around camera up axis (positive yaw tilts forward toward right).
+    const float cy = std::cos(yawRad);
+    const float sy = std::sin(yawRad);
+    const Vec3 f1 = vec3Add(vec3Scale(f0, cy), vec3Scale(r0, sy));
+    const Vec3 r1 = vec3Sub(vec3Scale(r0, cy), vec3Scale(f0, sy));
+    const Vec3 u1 = u0;
+
+    // 2. Pitch around yawed right axis (positive pitch tilts forward toward up).
+    const float clampedPitch = std::clamp(pitchRad, -1.48f, 1.48f);
+    const float cp = std::cos(clampedPitch);
+    const float sp = std::sin(clampedPitch);
+    Vec3 f2 = vec3Add(vec3Scale(f1, cp), vec3Scale(u1, sp));
+    Vec3 u2 = vec3Sub(vec3Scale(u1, cp), vec3Scale(f1, sp));
+    Vec3 r2 = r1;
+
+    // Re-orthonormalize via Gram-Schmidt without altering original basis handedness.
+    f2 = vec3Normalize(f2);
+    r2 = vec3Normalize(vec3Sub(r2, vec3Scale(f2, vec3Dot(r2, f2))));
+    u2 = vec3Normalize(vec3Sub(vec3Sub(u2, vec3Scale(f2, vec3Dot(u2, f2))), vec3Scale(r2, vec3Dot(u2, r2))));
+
+    outRight = r2;
+    outUp = u2;
+    outFwd = f2;
+}
+
+bool buildLatewarpMatrixBuffer(float out32[32], const Mat4& targetWorldToView, const Mat4& targetViewToClip,
+                               const Mat4& renderedWorldToView, const Mat4& renderedViewToClip)
+{
+    if (!out32)
+        return false;
+
+    const Mat4 vpTarget = mat4Mul(targetWorldToView, targetViewToClip);
+    const Mat4 vpRendered = mat4Mul(renderedWorldToView, renderedViewToClip);
+
+    Mat4 invVpTarget {};
+    if (!mat4Inverse(vpTarget, invVpTarget))
+        return false;
+
+    const Mat4 m = mat4Mul(invVpTarget, vpRendered);
+    Mat4 invM {};
+    if (!mat4Inverse(m, invM))
+        return false;
+
+    std::memcpy(out32, m.m, sizeof(float) * 16);
+    std::memcpy(out32 + 16, invM.m, sizeof(float) * 16);
+    return true;
+}
+
+} // namespace reflex2::math
