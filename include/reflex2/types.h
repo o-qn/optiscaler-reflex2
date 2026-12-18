@@ -57,9 +57,10 @@ struct WarpConfig
     bool enabled = true;
     float latencyReduction = 1.0f;             // [0..1] scale applied to pending mouse rotation
     float maxAngleDeg = 20.0f;                 // Clamp per-frame correction angle
+    float maxMouseWindowMs = 25.0f;            // Cap mouse integration lookback window
     bool autoSensitivity = true;               // Estimate deg/count from game camera turns
-    float sensitivityYawDegPerCount = 0.10f;   // Fallback horizontal sensitivity
-    float sensitivityPitchDegPerCount = 0.10f; // Fallback vertical sensitivity
+    float sensitivityYawDegPerCount = 0.06f;   // Fallback horizontal sensitivity
+    float sensitivityPitchDegPerCount = 0.06f; // Fallback vertical sensitivity
     bool invertY = false;
     bool useHudless = true;          // Use Streamline HUD-less + diff alpha mask when available
     float hudDiffThreshold = 0.03f;  // Pixel difference threshold for HUD mask

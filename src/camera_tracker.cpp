@@ -33,6 +33,9 @@ void CameraTracker::reset()
     ring_.fill(CameraConstants {});
     writeIndex_ = 0;
     count_ = 0;
+    simStartRing_.fill(SimStartEntry {});
+    simStartWriteIndex_ = 0;
+    simStartCount_ = 0;
     hasMeasuredYaw_ = false;
     hasMeasuredPitch_ = false;
     measuredYaw_ = 0.0f;
@@ -56,8 +59,50 @@ void CameraTracker::recordCamera(const CameraConstants& cam)
         ++count_;
 }
 
-bool CameraTracker::findCamera(uint32_t frameId, CameraConstants& outCam) const
+void CameraTracker::recordSimulationStart(uint32_t frameId, uint64_t timestampUs)
 {
+    if (timestampUs == 0)
+        return;
+
+    std::scoped_lock lock(mutex_);
+    simStartRing_[simStartWriteIndex_] = SimStartEntry { frameId, timestampUs, true };
+    simStartWriteIndex_ = (simStartWriteIndex_ + 1) % kSimStartRingSize;
+    if (simStartCount_ < kSimStartRingSize)
+        ++simStartCount_;
+}
+
+bool CameraTracker::findSimulationStart(uint32_t frameId, uint64_t& outTimestampUs) const
+{
+    outTimestampUs = 0;
+    std::scoped_lock lock(mutex_);
+    for (size_t i = 0; i < simStartCount_; ++i)
+    {
+        const size_t idx = (simStartWriteIndex_ + kSimStartRingSize - 1 - i) % kSimStartRingSize;
+        if (simStartRing_[idx].valid && simStartRing_[idx].frameId == frameId)
+        {
+            outTimestampUs = simStartRing_[idx].timestampUs;
+            return true;
+        }
+    }
+    return false;
+}
+
+uint64_t CameraTracker::clampMouseWindowStartUs(uint64_t frameTimestampUs, uint64_t targetEndUs, float maxWindowMs)
+{
+    if (frameTimestampUs >= targetEndUs)
+        return targetEndUs;
+
+    const float clampedMs = std::clamp(maxWindowMs, 1.0f, 100.0f);
+    const uint64_t maxWindowUs = static_cast<uint64_t>(clampedMs * 1000.0f);
+    const uint64_t minStartUs = (targetEndUs > maxWindowUs) ? (targetEndUs - maxWindowUs) : 0ull;
+    return std::max(frameTimestampUs, minStartUs);
+}
+
+bool CameraTracker::findCamera(uint32_t frameId, CameraConstants& outCam, bool* outExactMatch) const
+{
+    if (outExactMatch)
+        *outExactMatch = false;
+
     std::scoped_lock lock(mutex_);
     if (count_ == 0)
         return false;
@@ -68,6 +113,8 @@ bool CameraTracker::findCamera(uint32_t frameId, CameraConstants& outCam) const
         if (ring_[idx].valid && ring_[idx].frameId == frameId)
         {
             outCam = ring_[idx];
+            if (outExactMatch)
+                *outExactMatch = true;
             return true;
         }
     }
@@ -120,6 +167,10 @@ void CameraTracker::updateCalibration(const CameraConstants& prevCam, const Came
                                       int32_t mouseDy)
 {
     if (!prevCam.valid || !curCam.valid)
+        return;
+
+    // Ignore long pauses/hitches (>100 ms) so stalled mouse sums cannot poison calibration.
+    if (curCam.timestampUs > prevCam.timestampUs && (curCam.timestampUs - prevCam.timestampUs) > 100000ull)
         return;
 
     const Vec3 prevFwd = math::vec3Normalize(prevCam.fwd);

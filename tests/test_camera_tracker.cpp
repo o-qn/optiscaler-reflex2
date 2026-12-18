@@ -32,16 +32,56 @@ bool testRingLookupAndFallback()
         tracker.recordCamera(makeCam(f, static_cast<float>(f), 0.0f));
 
     CameraConstants found {};
-    if (!tracker.findCamera(115, found) || found.frameId != 115)
+    bool exact = false;
+    if (!tracker.findCamera(115, found, &exact) || found.frameId != 115 || !exact)
     {
         std::fprintf(stderr, "failed exact frameId lookup\n");
         return false;
     }
 
-    // Frame 100 was evicted (ring size 16): should fall back to latest (119).
-    if (!tracker.findCamera(100, found) || found.frameId != 119)
+    // Frame 100 was evicted (ring size 16): should fall back to latest (119) with exact=false.
+    if (!tracker.findCamera(100, found, &exact) || found.frameId != 119 || exact)
     {
-        std::fprintf(stderr, "failed fallback to latest camera (got %u)\n", found.frameId);
+        std::fprintf(stderr, "failed fallback to latest camera (got %u, exact=%d)\n", found.frameId, exact ? 1 : 0);
+        return false;
+    }
+    return true;
+}
+
+bool testSimulationStartAndMouseWindowClamp()
+{
+    CameraTracker tracker;
+    tracker.recordSimulationStart(42, 100000);
+    tracker.recordSimulationStart(43, 116667);
+
+    uint64_t simTs = 0;
+    if (!tracker.findSimulationStart(42, simTs) || simTs != 100000)
+    {
+        std::fprintf(stderr, "failed simulation start lookup for frame 42\n");
+        return false;
+    }
+    if (tracker.findSimulationStart(999, simTs))
+    {
+        std::fprintf(stderr, "unexpected simulation start match for unknown frame\n");
+        return false;
+    }
+
+    // 80ms gap clamped to 25ms window.
+    if (CameraTracker::clampMouseWindowStartUs(100000, 180000, 25.0f) != 155000)
+    {
+        std::fprintf(stderr, "mouse window clamp failed on stale frame timestamp\n");
+        return false;
+    }
+    // 10ms gap preserved within 25ms window.
+    if (CameraTracker::clampMouseWindowStartUs(170000, 180000, 25.0f) != 170000)
+    {
+        std::fprintf(stderr, "mouse window clamp altered in-range timestamp\n");
+        return false;
+    }
+    // Frame timestamp ahead of targetEndUs clamps cleanly to targetEndUs.
+    if (CameraTracker::clampMouseWindowStartUs(200000, 180000, 25.0f) != 180000)
+    {
+        std::fprintf(stderr, "mouse window clamp failed when start > end\n");
         return false;
     }
     return true;
@@ -150,6 +190,8 @@ bool testPauseGatingAndAngleClamp()
 int main()
 {
     if (!testRingLookupAndFallback())
+        return 1;
+    if (!testSimulationStartAndMouseWindowClamp())
         return 1;
     if (!testSensitivityAutoCalibration())
         return 1;

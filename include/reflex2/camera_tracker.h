@@ -13,13 +13,19 @@ class CameraTracker
 {
   public:
     static constexpr size_t kRingSize = 16;
+    static constexpr size_t kSimStartRingSize = 32;
 
     void reset();
 
     void recordCamera(const CameraConstants& cam);
+    void recordSimulationStart(uint32_t frameId, uint64_t timestampUs);
+    bool findSimulationStart(uint32_t frameId, uint64_t& outTimestampUs) const;
+
+    // Clamps mouse integration lookback start timestamp so queued/stalled frames never overshoot.
+    static uint64_t clampMouseWindowStartUs(uint64_t frameTimestampUs, uint64_t targetEndUs, float maxWindowMs);
 
     // Finds the camera matching frameId if present, otherwise returns the latest valid camera.
-    bool findCamera(uint32_t frameId, CameraConstants& outCam) const;
+    bool findCamera(uint32_t frameId, CameraConstants& outCam, bool* outExactMatch = nullptr) const;
     bool latestCamera(CameraConstants& outCam) const;
     bool latestTwoCameras(CameraConstants& outPrev, CameraConstants& outCur) const;
 
@@ -39,10 +45,21 @@ class CameraTracker
     bool detectedInvertY() const;
 
   private:
+    struct SimStartEntry
+    {
+        uint32_t frameId = 0;
+        uint64_t timestampUs = 0;
+        bool valid = false;
+    };
+
     mutable std::mutex mutex_;
     std::array<CameraConstants, kRingSize> ring_ {};
     size_t writeIndex_ = 0;
     size_t count_ = 0;
+
+    std::array<SimStartEntry, kSimStartRingSize> simStartRing_ {};
+    size_t simStartWriteIndex_ = 0;
+    size_t simStartCount_ = 0;
 
     bool hasMeasuredYaw_ = false;
     bool hasMeasuredPitch_ = false;
