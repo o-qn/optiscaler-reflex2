@@ -94,6 +94,45 @@ bool testRotateCameraBasis()
         std::fprintf(stderr, "rotated basis is not orthogonal\n");
         return false;
     }
+
+    // Z-up right-handed camera pitched up 30 degrees (like Cyberpunk 2077):
+    // yawing should stay level with zero roll (rOut.z == 0) and tilt forward toward right.
+    const float pitch30 = math::degToRad(30.0f);
+    const float cp = std::cos(pitch30);
+    const float sp = std::sin(pitch30);
+    const Vec3 rZ { 0.0f, -1.0f, 0.0f };
+    const Vec3 fZ { cp, 0.0f, sp };
+    const Vec3 uZ { -sp, 0.0f, cp };
+    Vec3 rZOut {}, uZOut {}, fZOut {};
+    math::rotateCameraBasis(rZ, uZ, fZ, math::degToRad(20.0f), 0.0f, rZOut, uZOut, fZOut);
+
+    if (std::fabs(rZOut.z) > 1e-4f)
+    {
+        std::fprintf(stderr, "Z-up pitched yaw introduced roll: rZOut.z=%.5f\n", rZOut.z);
+        return false;
+    }
+    if (math::vec3Dot(fZOut, rZ) <= 0.0f)
+    {
+        std::fprintf(stderr, "Z-up positive yaw did not tilt forward toward right\n");
+        return false;
+    }
+    if (!approx(fZOut.z, sp, 1e-4f))
+    {
+        std::fprintf(stderr, "Z-up yaw changed pitch elevation: got %.5f expected %.5f\n", fZOut.z, sp);
+        return false;
+    }
+
+    // Y-up left-handed camera pitched up 30 degrees: positive yaw tilts forward toward right with zero roll.
+    const Vec3 rY { 1.0f, 0.0f, 0.0f };
+    const Vec3 fY { 0.0f, sp, cp };
+    const Vec3 uY { 0.0f, cp, -sp };
+    Vec3 rYOut {}, uYOut {}, fYOut {};
+    math::rotateCameraBasis(rY, uY, fY, math::degToRad(20.0f), 0.0f, rYOut, uYOut, fYOut);
+    if (std::fabs(rYOut.y) > 1e-4f || math::vec3Dot(fYOut, rY) <= 0.0f || !approx(fYOut.y, sp, 1e-4f))
+    {
+        std::fprintf(stderr, "Y-up pitched yaw failed: rYOut.y=%.5f fYOut.y=%.5f\n", rYOut.y, fYOut.y);
+        return false;
+    }
     return true;
 }
 

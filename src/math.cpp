@@ -160,6 +160,18 @@ Mat4 buildWorldToView(const Vec3& pos, const Vec3& right, const Vec3& up, const 
     return r;
 }
 
+namespace
+{
+
+Vec3 rotateAroundUnitAxis(const Vec3& v, const Vec3& axis, float cosA, float sinA)
+{
+    const Vec3 crossAv = vec3Cross(axis, v);
+    const float dotAv = vec3Dot(axis, v);
+    return vec3Add(vec3Add(vec3Scale(v, cosA), vec3Scale(crossAv, sinA)), vec3Scale(axis, dotAv * (1.0f - cosA)));
+}
+
+} // namespace
+
 void rotateCameraBasis(const Vec3& right, const Vec3& up, const Vec3& fwd, float yawRad, float pitchRad, Vec3& outRight,
                        Vec3& outUp, Vec3& outFwd)
 {
@@ -167,12 +179,21 @@ void rotateCameraBasis(const Vec3& right, const Vec3& up, const Vec3& fwd, float
     const Vec3 u0 = vec3Normalize(up);
     const Vec3 f0 = vec3Normalize(fwd);
 
-    // 1. Yaw around camera up axis (positive yaw tilts forward toward right).
+    // 1. Infer world-up axis so yawing a pitched camera does not introduce roll.
+    Vec3 worldUp = u0;
+    if (std::fabs(u0.z) > std::fabs(u0.y) && u0.z > 0.2f && std::fabs(r0.z) < 0.15f)
+        worldUp = { 0.0f, 0.0f, 1.0f }; // Z-up (e.g. Cyberpunk 2077)
+    else if (std::fabs(u0.y) >= std::fabs(u0.z) && u0.y > 0.2f && std::fabs(r0.y) < 0.15f)
+        worldUp = { 0.0f, 1.0f, 0.0f }; // Y-up
+
+    // Choose yaw axis sign so positive yawRad always tilts forward toward right
+    // regardless of coordinate-system handedness.
+    const Vec3 yawAxis = (vec3Dot(vec3Cross(worldUp, f0), r0) >= 0.0f) ? worldUp : vec3Scale(worldUp, -1.0f);
     const float cy = std::cos(yawRad);
     const float sy = std::sin(yawRad);
-    const Vec3 f1 = vec3Add(vec3Scale(f0, cy), vec3Scale(r0, sy));
-    const Vec3 r1 = vec3Sub(vec3Scale(r0, cy), vec3Scale(f0, sy));
-    const Vec3 u1 = u0;
+    const Vec3 f1 = rotateAroundUnitAxis(f0, yawAxis, cy, sy);
+    const Vec3 r1 = rotateAroundUnitAxis(r0, yawAxis, cy, sy);
+    const Vec3 u1 = rotateAroundUnitAxis(u0, yawAxis, cy, sy);
 
     // 2. Pitch around yawed right axis (positive pitch tilts forward toward up).
     const float clampedPitch = std::clamp(pitchRad, -1.48f, 1.48f);
