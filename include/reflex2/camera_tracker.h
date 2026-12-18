@@ -21,6 +21,7 @@ class CameraTracker
     // Finds the camera matching frameId if present, otherwise returns the latest valid camera.
     bool findCamera(uint32_t frameId, CameraConstants& outCam) const;
     bool latestCamera(CameraConstants& outCam) const;
+    bool latestTwoCameras(CameraConstants& outPrev, CameraConstants& outCur) const;
 
     // Updates sensitivity auto-calibration and menu/still-camera pause detection from two consecutive
     // rendered frames and the raw mouse deltas collected between them.

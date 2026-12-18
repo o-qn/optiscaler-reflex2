@@ -87,6 +87,8 @@ struct WarpStatus
 
     uint32_t outputWidth = 0;
     uint32_t outputHeight = 0;
+    uint32_t detectedFgMultiplier = 1;
+    bool hudlessActive = false;
 
     float measuredYawDegPerCount = 0.0f;
     float measuredPitchDegPerCount = 0.0f;

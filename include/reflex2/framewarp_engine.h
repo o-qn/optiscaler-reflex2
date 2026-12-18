@@ -1,6 +1,7 @@
 #pragma once
 
 #include "reflex2/camera_tracker.h"
+#include "reflex2/fg_cadence.h"
 #include "reflex2/latewarp_ngx.h"
 #include "reflex2/raw_input.h"
 #include "reflex2/types.h"
@@ -15,8 +16,11 @@
 #else
 struct ID3D12CommandAllocator;
 struct ID3D12CommandQueue;
+struct ID3D12DescriptorHeap;
 struct ID3D12Fence;
 struct ID3D12GraphicsCommandList;
+struct ID3D12PipelineState;
+struct ID3D12RootSignature;
 #endif
 
 namespace reflex2
@@ -49,7 +53,8 @@ class FrameWarpEngine
 
     // Called from Streamline slSetTag / slSetTagForFrame hook.
     void onStreamlineResources(ID3D12Resource* depth, uint32_t depthW, uint32_t depthH, ID3D12Resource* hudless,
-                               uint32_t hudlessW, uint32_t hudlessH, uint32_t depthState = 0);
+                               uint32_t hudlessW, uint32_t hudlessH, uint32_t depthState = 0,
+                               uint32_t hudlessState = 0);
 
     // Called right before SwapChain::Present() with backbuffer in PRESENT state.
     // Leaves backbuffer in PRESENT state on return.
@@ -61,10 +66,13 @@ class FrameWarpEngine
   private:
     bool ensureCommandObjects();
     bool ensureTextures(uint32_t width, uint32_t height, uint32_t dxgiFormat);
+    bool ensureHudlessCopy(uint32_t width, uint32_t height, uint32_t dxgiFormat);
     bool ensureMatrixBuffer();
+    bool ensureHudDiffPipeline();
     void releaseD3D12Resources();
 
     CameraTracker cameraTracker_;
+    FgCadenceTracker fgCadence_;
     RawMouseInput rawInput_;
     LatewarpSession latewarp_;
 
@@ -83,6 +91,7 @@ class FrameWarpEngine
     ID3D12Resource* taggedHudless_ = nullptr;
     uint32_t taggedHudlessW_ = 0;
     uint32_t taggedHudlessH_ = 0;
+    uint32_t taggedHudlessState_ = 0;
 
     ID3D12Device* device_ = nullptr;
     ID3D12CommandAllocator* cmdAlloc_ = nullptr;
@@ -92,13 +101,22 @@ class FrameWarpEngine
     uint64_t fenceValue_ = 0;
 
     ID3D12Resource* colourCopy_ = nullptr;
+    ID3D12Resource* hudlessCopy_ = nullptr;
+    ID3D12Resource* uiColorAlphaTex_ = nullptr;
     ID3D12Resource* outputTex_ = nullptr;
     ID3D12Resource* matrixBuffer_ = nullptr;
     uint8_t* matrixMappedPtr_ = nullptr;
 
+    ID3D12RootSignature* hudDiffRootSig_ = nullptr;
+    ID3D12PipelineState* hudDiffPso_ = nullptr;
+    ID3D12DescriptorHeap* hudDiffHeap_ = nullptr;
+    bool hasValidUiMask_ = false;
+    bool uiMaskInSrvState_ = false;
+
     uint32_t texWidth_ = 0;
     uint32_t texHeight_ = 0;
     uint32_t texFormat_ = 0;
+    uint32_t hudlessFormat_ = 0;
     bool initialized_ = false;
 };
 

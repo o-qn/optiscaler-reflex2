@@ -93,6 +93,29 @@ bool CameraTracker::latestCamera(CameraConstants& outCam) const
     return true;
 }
 
+bool CameraTracker::latestTwoCameras(CameraConstants& outPrev, CameraConstants& outCur) const
+{
+    std::scoped_lock lock(mutex_);
+    if (count_ < 2)
+        return false;
+
+    const size_t latestIdx = (writeIndex_ + kRingSize - 1) % kRingSize;
+    if (!ring_[latestIdx].valid)
+        return false;
+    outCur = ring_[latestIdx];
+
+    for (size_t i = 1; i < count_; ++i)
+    {
+        const size_t idx = (writeIndex_ + kRingSize - 1 - i) % kRingSize;
+        if (ring_[idx].valid && ring_[idx].frameId != outCur.frameId)
+        {
+            outPrev = ring_[idx];
+            return true;
+        }
+    }
+    return false;
+}
+
 void CameraTracker::updateCalibration(const CameraConstants& prevCam, const CameraConstants& curCam, int32_t mouseDx,
                                       int32_t mouseDy)
 {
