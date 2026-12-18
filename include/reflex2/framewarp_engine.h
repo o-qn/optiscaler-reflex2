@@ -35,8 +35,10 @@ class FrameWarpEngine
     FrameWarpEngine& operator=(const FrameWarpEngine&) = delete;
 
     bool initialize(ID3D12Device* device, const NgxD3D12Callbacks& ngx, const std::wstring& latewarpDir,
-                    const std::wstring& logDir = L"");
+                    const std::wstring& logDir = L"", bool startOwnRawInput = true);
     void shutdown();
+
+    void onRawMouseDelta(int32_t dx, int32_t dy);
 
     void setConfig(const WarpConfig& cfg);
     WarpConfig config() const;

@@ -84,7 +84,7 @@ DXGI_FORMAT makeTypelessOrUnormForUav(DXGI_FORMAT fmt)
 FrameWarpEngine::~FrameWarpEngine() { shutdown(); }
 
 bool FrameWarpEngine::initialize(ID3D12Device* device, const NgxD3D12Callbacks& ngx, const std::wstring& latewarpDir,
-                                 const std::wstring& logDir)
+                                 const std::wstring& logDir, bool startOwnRawInput)
 {
     std::scoped_lock lock(stateMutex_);
     if (initialized_)
@@ -118,7 +118,8 @@ bool FrameWarpEngine::initialize(ID3D12Device* device, const NgxD3D12Callbacks& 
         return false;
     }
 
-    rawInput_.start();
+    if (startOwnRawInput)
+        rawInput_.start();
     initialized_ = true;
     status_.pausedReason = WarpPauseReason::None;
     return true;
@@ -172,6 +173,13 @@ WarpStatus FrameWarpEngine::status() const
     out.outputWidth = latewarp_.outputWidth();
     out.outputHeight = latewarp_.outputHeight();
     return out;
+}
+
+void FrameWarpEngine::onRawMouseDelta(int32_t dx, int32_t dy)
+{
+    if (dx == 0 && dy == 0)
+        return;
+    rawInput_.ring().push(dx, dy, RawMouseInput::nowUs());
 }
 
 void FrameWarpEngine::onStreamlineConstants(const CameraConstants& cam)
