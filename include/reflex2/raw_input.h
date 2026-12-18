@@ -1,0 +1,133 @@
+#pragma once
+
+#include "reflex2/types.h"
+
+#include <array>
+#include <atomic>
+#include <cstdint>
+
+namespace reflex2
+{
+
+// Lock-free single-producer / multi-snapshot ring buffer of timestamped raw mouse deltas.
+class MouseDeltaRing
+{
+  public:
+    static constexpr size_t kCapacity = 256;
+
+    void clear()
+    {
+        writeSeq_.store(0, std::memory_order_release);
+        for (auto& slot : slots_)
+        {
+            slot.seq.store(0, std::memory_order_relaxed);
+            slot.sample = MouseSample {};
+        }
+    }
+
+    void push(int32_t dx, int32_t dy, uint64_t timestampUs)
+    {
+        if (dx == 0 && dy == 0)
+            return;
+
+        const uint64_t seq = writeSeq_.load(std::memory_order_relaxed) + 1;
+        Slot& slot = slots_[seq % kCapacity];
+        slot.seq.store(0, std::memory_order_release); // mark slot in-flight
+        slot.sample = MouseSample { dx, dy, timestampUs };
+        slot.seq.store(seq, std::memory_order_release);
+        writeSeq_.store(seq, std::memory_order_release);
+    }
+
+    void sumSince(uint64_t sinceUs, int32_t& outDx, int32_t& outDy) const
+    {
+        sumRange(sinceUs, UINT64_MAX, outDx, outDy);
+    }
+
+    void sumRange(uint64_t fromUsExclusive, uint64_t toUsInclusive, int32_t& outDx, int32_t& outDy) const
+    {
+        outDx = 0;
+        outDy = 0;
+        const uint64_t latestSeq = writeSeq_.load(std::memory_order_acquire);
+        if (latestSeq == 0)
+            return;
+
+        const uint64_t count = latestSeq < kCapacity ? latestSeq : kCapacity;
+        const uint64_t firstSeq = latestSeq - count + 1;
+
+        int64_t sumX = 0;
+        int64_t sumY = 0;
+        for (uint64_t seq = latestSeq; seq >= firstSeq; --seq)
+        {
+            const Slot& slot = slots_[seq % kCapacity];
+            const uint64_t s1 = slot.seq.load(std::memory_order_acquire);
+            if (s1 != seq)
+                continue;
+            const MouseSample sample = slot.sample;
+            std::atomic_thread_fence(std::memory_order_acquire);
+            if (slot.seq.load(std::memory_order_acquire) != seq)
+                continue;
+
+            if (sample.timestampUs <= fromUsExclusive)
+                break;
+            if (sample.timestampUs <= toUsInclusive)
+            {
+                sumX += sample.dx;
+                sumY += sample.dy;
+            }
+            if (seq == firstSeq)
+                break;
+        }
+        outDx = static_cast<int32_t>(sumX);
+        outDy = static_cast<int32_t>(sumY);
+    }
+
+    uint64_t latestTimestampUs() const
+    {
+        const uint64_t latestSeq = writeSeq_.load(std::memory_order_acquire);
+        if (latestSeq == 0)
+            return 0;
+        const Slot& slot = slots_[latestSeq % kCapacity];
+        if (slot.seq.load(std::memory_order_acquire) != latestSeq)
+            return 0;
+        return slot.sample.timestampUs;
+    }
+
+  private:
+    struct Slot
+    {
+        std::atomic<uint64_t> seq { 0 };
+        MouseSample sample {};
+    };
+
+    std::atomic<uint64_t> writeSeq_ { 0 };
+    std::array<Slot, kCapacity> slots_ {};
+};
+
+// Lightweight Win32 Raw Input reader (RIDEV_INPUTSINK on a message-only window).
+// On non-Windows platforms, start() cleanly returns false and ring() remains usable in tests.
+class RawMouseInput
+{
+  public:
+    RawMouseInput() = default;
+    ~RawMouseInput();
+
+    RawMouseInput(const RawMouseInput&) = delete;
+    RawMouseInput& operator=(const RawMouseInput&) = delete;
+
+    bool start();
+    void stop();
+    bool isRunning() const { return running_.load(std::memory_order_acquire); }
+
+    static uint64_t nowUs();
+    MouseDeltaRing& ring() { return ring_; }
+    const MouseDeltaRing& ring() const { return ring_; }
+
+  private:
+    MouseDeltaRing ring_;
+    std::atomic<bool> running_ { false };
+    std::atomic<bool> stopRequested_ { false };
+    void* threadHandle_ = nullptr;
+    unsigned long threadId_ = 0;
+};
+
+} // namespace reflex2
