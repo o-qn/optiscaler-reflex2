@@ -1146,14 +1146,10 @@ bool FrameWarpEngine::onBeforePresent(ID3D12CommandQueue* queue, ID3D12Resource*
     {
         CameraConstants shiftedCam {};
         bool shiftedExact = false;
-        if (!cameraTracker_.findCamera(targetFrameId, shiftedCam, &shiftedExact) || !shiftedExact)
-        {
-            status_.pausedReason = WarpPauseReason::NoCameraConstants;
-            ++status_.skippedFrames;
-            ++status_.cameraSkips;
-            return false;
-        }
-        renderedCam = shiftedCam;
+        if (cameraTracker_.findCamera(targetFrameId, shiftedCam, &shiftedExact) && shiftedExact)
+            renderedCam = shiftedCam;
+        else
+            targetFrameId = effectiveFrameId;
     }
 
     // Pick a frame-matched depth snapshot. Never read live game depth while FG is active.
@@ -1430,11 +1426,12 @@ bool FrameWarpEngine::onBeforePresent(ID3D12CommandQueue* queue, ID3D12Resource*
         }
     }
 
-    // HUD separation: enabled in steady 1x and steady FG (COVER + APART on real frames,
-    // UNHUD on generated frames) with exact targetFrameId matching and no stale fallback.
+    // HUD separation: strictly steady 1x mode with exact targetFrameId match and no stale fallback.
+    // Under External MFG (sl.dlss_g async present), variable queue depth causes COVER/APART/UNHUD
+    // to diff mismatched frames and paint moving world pixels into the UI mask (double-vision ghosting).
     bool useHudPairThisFrame = false;
     ID3D12Resource* colourForWarp = colourCopy_;
-    if (!fgPhase.isSteady)
+    if (fgPhase.multiplier > 1u || !fgPhase.isSteady || fgPhase.isGenerated)
         hasValidFgApart_ = false;
     if (hasTaggedHudlessFrameId_ && targetFrameId > taggedHudlessFrameId_ &&
         (targetFrameId - taggedHudlessFrameId_) > 8u)
@@ -1443,7 +1440,8 @@ bool FrameWarpEngine::onBeforePresent(ID3D12CommandQueue* queue, ID3D12Resource*
         hasTaggedHudlessFrameId_ = false;
     }
 
-    if (config_.useHudless && fgPhase.isSteady && auxHeap_ && hudCoverPso_ && hudCoverRootSig_)
+    if (config_.useHudless && fgPhase.multiplier == 1u && fgPhase.isSteady && !fgPhase.isGenerated && auxHeap_ &&
+        hudCoverPso_ && hudCoverRootSig_)
     {
         if (!fgPhase.isGenerated)
         {
