@@ -29,7 +29,8 @@ class FgCadenceTracker
 
     void reset();
 
-    FgPresentPhase observePresent(uint32_t latestCameraFrameId, uint64_t timestampUs);
+    FgPresentPhase observePresent(uint32_t latestCameraFrameId, uint64_t timestampUs,
+                                  FgTimingMode timingMode = FgTimingMode::Auto, bool hostFgActive = false);
 
     uint32_t confirmedMultiplier() const { return confirmedMult_; }
     uint64_t baseFrameIntervalUs() const { return baseFrameUs_; }
@@ -48,6 +49,7 @@ class FgCadenceTracker
     uint32_t pendingMatchStreak_ = 0;
     uint32_t confirmedMult_ = 1;
     uint32_t steadyCycles_ = 0;
+    uint32_t singleFrameDropStreak_ = 0;
     bool continuousValid_ = false;
     int32_t continuousStep_ = 0;
     uint32_t realignStreak_ = 0;

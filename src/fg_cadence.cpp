@@ -30,12 +30,14 @@ void FgCadenceTracker::reset()
     pendingMatchStreak_ = 0;
     confirmedMult_ = 1;
     steadyCycles_ = 0;
+    singleFrameDropStreak_ = 0;
     continuousValid_ = false;
     continuousStep_ = 0;
     realignStreak_ = 0;
 }
 
-FgPresentPhase FgCadenceTracker::observePresent(uint32_t latestCameraFrameId, uint64_t timestampUs)
+FgPresentPhase FgCadenceTracker::observePresent(uint32_t latestCameraFrameId, uint64_t timestampUs,
+                                                FgTimingMode timingMode, bool hostFgActive)
 {
     if (!initialized_ ||
         (lastPresentUs_ != 0 && timestampUs > lastPresentUs_ && (timestampUs - lastPresentUs_) > kGapResetUs))
@@ -51,6 +53,7 @@ FgPresentPhase FgCadenceTracker::observePresent(uint32_t latestCameraFrameId, ui
         pendingMatchStreak_ = 0;
         confirmedMult_ = 1;
         steadyCycles_ = 0;
+        singleFrameDropStreak_ = 0;
         continuousValid_ = false;
         continuousStep_ = 0;
         realignStreak_ = 0;
@@ -98,10 +101,21 @@ FgPresentPhase FgCadenceTracker::observePresent(uint32_t latestCameraFrameId, ui
         idealSpanUs =
             (baseFrameUs_ * static_cast<uint64_t>(confirmedMult_ - 1u)) / static_cast<uint64_t>(confirmedMult_);
         const uint64_t subDt = std::max<uint64_t>(baseFrameUs_ / static_cast<uint64_t>(confirmedMult_), 1000ull);
-        spacedCadence = (cycleSpanUs_ * 2ull >= idealSpanUs);
+        if (timingMode == FgTimingMode::Original)
+            spacedCadence = false;
+        else if (timingMode == FgTimingMode::Spaced)
+            spacedCadence = true;
+        else
+            spacedCadence = (cycleSpanUs_ * 2ull >= idealSpanUs);
         const bool evenDelivery = spacedCadence && (dt * 3ull >= subDt * 2ull) && (dt * 2ull <= subDt * 3ull);
 
-        if (continuousValid_)
+        if (timingMode == FgTimingMode::Original)
+        {
+            continuousValid_ = false;
+            continuousStep_ = 0;
+            realignStreak_ = 0;
+        }
+        else if (continuousValid_)
         {
             if (evenDelivery && (frameAdvance == 0 || frameAdvance == 1))
             {
@@ -145,17 +159,31 @@ FgPresentPhase FgCadenceTracker::observePresent(uint32_t latestCameraFrameId, ui
             {
                 if (confirmedMult_ != 1u)
                 {
-                    cycleSpanUs_ = 0ull;
-                    continuousValid_ = false;
-                    continuousStep_ = 0;
-                    realignStreak_ = 0;
+                    ++singleFrameDropStreak_;
+                    const uint32_t dropThreshold = hostFgActive ? 6u : 3u;
+                    if (singleFrameDropStreak_ >= dropThreshold)
+                    {
+                        cycleSpanUs_ = 0ull;
+                        continuousValid_ = false;
+                        continuousStep_ = 0;
+                        realignStreak_ = 0;
+                        confirmedMult_ = 1u;
+                        pendingMult_ = 1u;
+                        pendingMatchStreak_ = 0;
+                        singleFrameDropStreak_ = 0;
+                    }
                 }
-                confirmedMult_ = 1u;
-                pendingMult_ = 1u;
-                pendingMatchStreak_ = 0;
+                else
+                {
+                    confirmedMult_ = 1u;
+                    pendingMult_ = 1u;
+                    pendingMatchStreak_ = 0;
+                    singleFrameDropStreak_ = 0;
+                }
             }
             else
             {
+                singleFrameDropStreak_ = 0;
                 if (completedCount == pendingMult_)
                     ++pendingMatchStreak_;
                 else
@@ -180,6 +208,7 @@ FgPresentPhase FgCadenceTracker::observePresent(uint32_t latestCameraFrameId, ui
         }
         else
         {
+            singleFrameDropStreak_ = 0;
             pendingMult_ = confirmedMult_;
             pendingMatchStreak_ = 0;
         }
@@ -196,7 +225,12 @@ FgPresentPhase FgCadenceTracker::observePresent(uint32_t latestCameraFrameId, ui
     }
 
     idealSpanUs = (baseFrameUs_ * static_cast<uint64_t>(confirmedMult_ - 1u)) / static_cast<uint64_t>(confirmedMult_);
-    spacedCadence = (cycleSpanUs_ * 2ull >= idealSpanUs);
+    if (timingMode == FgTimingMode::Original)
+        spacedCadence = false;
+    else if (timingMode == FgTimingMode::Spaced)
+        spacedCadence = true;
+    else
+        spacedCadence = (cycleSpanUs_ * 2ull >= idealSpanUs);
 
     if (!continuousValid_ && spacedCadence && newFrame && steadyCycles_ >= 2u)
     {
@@ -249,12 +283,21 @@ FgPresentPhase FgCadenceTracker::observePresent(uint32_t latestCameraFrameId, ui
         isGenerated = (subIndex + 1u) < confirmedMult_;
     }
 
-    const uint64_t clampedSpanUs = std::min(cycleSpanUs_, idealSpanUs);
-    const uint64_t unspacedSpanUs = idealSpanUs - clampedSpanUs;
-    const uint64_t targetEarlierUs = isGenerated
-                                         ? (unspacedSpanUs * static_cast<uint64_t>(confirmedMult_ - 1u - subIndex)) /
-                                               static_cast<uint64_t>(confirmedMult_ - 1u)
-                                         : 0ull;
+    uint64_t targetEarlierUs = 0ull;
+    if (isGenerated)
+    {
+        if (timingMode == FgTimingMode::Spaced)
+        {
+            targetEarlierUs = 0ull;
+        }
+        else
+        {
+            const uint64_t unspacedSpanUs =
+                (timingMode == FgTimingMode::Original) ? idealSpanUs : (idealSpanUs - std::min(cycleSpanUs_, idealSpanUs));
+            targetEarlierUs = (unspacedSpanUs * static_cast<uint64_t>(confirmedMult_ - 1u - subIndex)) /
+                              static_cast<uint64_t>(confirmedMult_ - 1u);
+        }
+    }
 
     return FgPresentPhase { confirmedMult_, subIndex, phaseT,      isGenerated,
                             isSteady,       overflow, frameOffset, targetEarlierUs };

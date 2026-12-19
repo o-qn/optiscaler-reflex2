@@ -315,6 +315,104 @@ bool testSpacedMarkerJitter5x()
     return true;
 }
 
+bool testSingleStallDoesNotDrop2x()
+{
+    FgCadenceTracker tracker;
+    uint64_t ts = 10000;
+    // Establish steady paced 2x cadence.
+    for (uint32_t f = 1; f <= 6; ++f)
+    {
+        tracker.observePresent(f, ts, FgTimingMode::Auto, false);
+        ts += 8000;
+        tracker.observePresent(f, ts, FgTimingMode::Auto, false);
+        ts += 8000;
+    }
+
+    // Two stalled single-present frames must NOT drop confirmed 2x lock.
+    tracker.observePresent(7, ts, FgTimingMode::Auto, false);
+    ts += 35000;
+    const FgPresentPhase after1 = tracker.observePresent(8, ts, FgTimingMode::Auto, false);
+    ts += 16000;
+    const FgPresentPhase after2 = tracker.observePresent(9, ts, FgTimingMode::Auto, false);
+    ts += 16000;
+    if (after1.multiplier != 2 || after2.multiplier != 2)
+    {
+        std::fprintf(stderr, "single/double stall falsely dropped 2x lock: m1=%u m2=%u\n", after1.multiplier,
+                     after2.multiplier);
+        return false;
+    }
+
+    // A 3rd consecutive 1x frame with hostFgActive=false drops cleanly back to 1x.
+    const FgPresentPhase after3 = tracker.observePresent(10, ts, FgTimingMode::Auto, false);
+    if (after3.multiplier != 1)
+    {
+        std::fprintf(stderr, "expected drop to 1x after 3 consecutive 1x frames, got %u\n", after3.multiplier);
+        return false;
+    }
+
+    // With hostFgActive=true, 3 consecutive 1x frames must still hold 2x (threshold is 6).
+    FgCadenceTracker held;
+    ts = 10000;
+    for (uint32_t f = 1; f <= 6; ++f)
+    {
+        held.observePresent(f, ts, FgTimingMode::Auto, true);
+        ts += 8000;
+        held.observePresent(f, ts, FgTimingMode::Auto, true);
+        ts += 8000;
+    }
+    for (uint32_t f = 7; f <= 10; ++f)
+    {
+        const FgPresentPhase p = held.observePresent(f, ts, FgTimingMode::Auto, true);
+        ts += 30000;
+        if (p.multiplier != 2)
+        {
+            std::fprintf(stderr, "hostFgActive=true dropped 2x early at frame %u (m=%u)\n", f, p.multiplier);
+            return false;
+        }
+    }
+    return true;
+}
+
+bool testFgTimingModes()
+{
+    // Paced 2x with FgTimingMode::Original should keep non-zero targetEarlierUs on generated frame.
+    FgCadenceTracker pacedOrig;
+    uint64_t ts = 10000;
+    for (uint32_t f = 1; f <= 10; ++f)
+    {
+        pacedOrig.observePresent(f, ts, FgTimingMode::Original, true);
+        ts += 8000;
+        pacedOrig.observePresent(f, ts, FgTimingMode::Original, true);
+        ts += 8000;
+    }
+    const FgPresentPhase origGen = pacedOrig.observePresent(11, ts, FgTimingMode::Original, true);
+    if (!origGen.isGenerated || origGen.targetEarlierUs < 7000)
+    {
+        std::fprintf(stderr, "Original mode should keep full idealSpanUs on generated frame, got %llu\n",
+                     static_cast<unsigned long long>(origGen.targetEarlierUs));
+        return false;
+    }
+
+    // Burst 2x with FgTimingMode::Spaced should report targetEarlierUs == 0.
+    FgCadenceTracker burstSpaced;
+    ts = 10000;
+    for (uint32_t f = 1; f <= 10; ++f)
+    {
+        burstSpaced.observePresent(f, ts, FgTimingMode::Spaced, true);
+        ts += 200;
+        burstSpaced.observePresent(f, ts, FgTimingMode::Spaced, true);
+        ts += 15800;
+    }
+    const FgPresentPhase spacedGen = burstSpaced.observePresent(11, ts, FgTimingMode::Spaced, true);
+    if (!spacedGen.isGenerated || spacedGen.targetEarlierUs != 0)
+    {
+        std::fprintf(stderr, "Spaced mode should set targetEarlierUs=0, got %llu\n",
+                     static_cast<unsigned long long>(spacedGen.targetEarlierUs));
+        return false;
+    }
+    return true;
+}
+
 bool testInterpolateCamera()
 {
     const CameraConstants a = makeCam(1, 0.0f);
@@ -351,6 +449,10 @@ int main()
     if (!testDynamicFgOverflow())
         return 1;
     if (!testSpacedMarkerJitter5x())
+        return 1;
+    if (!testSingleStallDoesNotDrop2x())
+        return 1;
+    if (!testFgTimingModes())
         return 1;
     if (!testInterpolateCamera())
         return 1;

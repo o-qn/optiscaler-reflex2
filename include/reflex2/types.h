@@ -52,10 +52,18 @@ enum class DepthInversionOverride : uint8_t
     ForceInverted = 2,
 };
 
+enum class FgTimingMode : uint8_t
+{
+    Auto = 0,
+    Original = 1,
+    Spaced = 2,
+};
+
 struct WarpConfig
 {
     bool enabled = true;
     float latencyReduction = 1.0f;             // [0..1] scale applied to pending mouse rotation
+    float inputDelayMs = 0.0f;                 // [0..30] ms artificial delay to reduce edge smearing
     float maxAngleDeg = 20.0f;                 // Clamp per-frame correction angle
     float maxMouseWindowMs = 25.0f;            // Cap mouse integration lookback window
     bool autoSensitivity = true;               // Estimate deg/count from game camera turns
@@ -65,7 +73,11 @@ struct WarpConfig
     bool useHudless = true;              // Use Streamline HUD-less + diff alpha mask when available
     float hudDiffThreshold = 0.03f;      // Pixel difference threshold for HUD mask
     float gunMaskDistanceMeters = 0.75f; // Exclude first-person weapon/hands nearer than this (0 disables)
-    bool skipWhenCameraStill = true;     // Pause in menus/dialogue when mouse moves but camera doesn't
+    bool edgeBlur = false;               // Soften exposed/inpainted screen edges during fast turns
+    float edgeBlurStrength = 0.5f;       // [0.1..1.5] inward blur reach scale
+    float debugZoomOut = 0.0f;           // [0..1.0] widen aimed FOV to inspect warp edges (non-persistent)
+    FgTimingMode fgTimingMode = FgTimingMode::Auto;
+    bool skipWhenCameraStill = true; // Pause in menus/dialogue when mouse moves but camera doesn't
     DepthInversionOverride depthInvertedOverride = DepthInversionOverride::Auto;
 };
 
@@ -96,11 +108,14 @@ struct WarpStatus
     float lastAnchorAgeMs = 0.0f;
     bool hudlessActive = false;
     bool gunMaskActive = false;
+    bool edgeBlurActive = false;
     bool usingDepthSnapshot = false;
     bool yawTrusted = false;
     bool pitchTrusted = false;
     bool liveMouseActive = false;
 
+    float turnLatencyMs = 0.0f;
+    float nativeTurnLatencyMs = 0.0f;
     float measuredYawDegPerCount = 0.0f;
     float measuredPitchDegPerCount = 0.0f;
     float lastYawDeltaDeg = 0.0f;
