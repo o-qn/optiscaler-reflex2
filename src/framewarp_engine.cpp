@@ -1,10 +1,14 @@
 #include "reflex2/framewarp_engine.h"
 
+#include "reflex2/fg_apart_cs_bytecode.h"
+#include "reflex2/fg_unhud_cs_bytecode.h"
+#include "reflex2/gun_mask_cs_bytecode.h"
 #include "reflex2/hud_diff_cs_bytecode.h"
 #include "reflex2/math.h"
 
 #ifdef _WIN32
 
+#include <cmath>
 #include <cstring>
 
 namespace reflex2
@@ -15,6 +19,17 @@ namespace
 
 constexpr uint32_t kResourceLifecycleValidUntilPresent = 1u;
 constexpr uint64_t kRetireAfterPresents = 60u;
+
+// Descriptor layout inside auxHeap_ (35 descriptors total):
+//   [0..11]  (4 x 3): COVER for hudlessRing_[s]  (colourCopy_, hudlessRing_[s], uiColorAlphaTex_)
+//   [12..23] (4 x 3): APART for hudlessRing_[s]  (colourCopy_, hudlessRing_[s], fgApartTex_)
+//   [24..26] (1 x 3): UNHUD                      (colourCopy_, fgApartTex_, fgSceneTex_)
+//   [27..34] (4 x 2): MASK  for depthRing_[s]    (depthRing_[s], noWarpMaskTex_)
+constexpr uint32_t kCoverBaseDesc = 0u;
+constexpr uint32_t kApartBaseDesc = 12u;
+constexpr uint32_t kUnhudBaseDesc = 24u;
+constexpr uint32_t kMaskBaseDesc = 27u;
+constexpr uint32_t kAuxHeapDescriptors = 35u;
 
 template <typename T> void safeRelease(T*& ptr)
 {
@@ -68,16 +83,22 @@ D3D12_RESOURCE_DESC makeTex2DDesc(uint32_t width, uint32_t height, DXGI_FORMAT f
     return desc;
 }
 
-DXGI_FORMAT makeTypelessOrUnormForUav(DXGI_FORMAT fmt)
+// Normalizes _TYPELESS and _SRGB formats to matching readable UNORM/FLOAT formats
+// so Cyberpunk's R8G8B8A8_TYPELESS (27) HUD-less buffer matches R8G8B8A8_UNORM (28).
+DXGI_FORMAT makeReadableColorFormat(DXGI_FORMAT fmt)
 {
-    // Swapchain backbuffers commonly use _SRGB formats that disallow UAV creation.
-    // Latewarp accepts the matching UNORM format on UAV outputs.
     switch (fmt)
     {
+    case DXGI_FORMAT_R8G8B8A8_TYPELESS:
     case DXGI_FORMAT_R8G8B8A8_UNORM_SRGB:
         return DXGI_FORMAT_R8G8B8A8_UNORM;
+    case DXGI_FORMAT_B8G8R8A8_TYPELESS:
     case DXGI_FORMAT_B8G8R8A8_UNORM_SRGB:
         return DXGI_FORMAT_B8G8R8A8_UNORM;
+    case DXGI_FORMAT_R10G10B10A2_TYPELESS:
+        return DXGI_FORMAT_R10G10B10A2_UNORM;
+    case DXGI_FORMAT_R16G16B16A16_TYPELESS:
+        return DXGI_FORMAT_R16G16B16A16_FLOAT;
     default:
         return fmt;
     }
@@ -106,6 +127,72 @@ DXGI_FORMAT toReadableDepthFormat(DXGI_FORMAT fmt, D3D12_RESOURCE_FLAGS srcFlags
 bool shouldTransitionToCopySource(uint32_t state)
 {
     return state != UINT32_MAX && state != 0u && (state & D3D12_RESOURCE_STATE_COPY_SOURCE) == 0u;
+}
+
+using PfnSerializeRootSig = HRESULT(WINAPI*)(const D3D12_ROOT_SIGNATURE_DESC*, D3D_ROOT_SIGNATURE_VERSION, ID3DBlob**,
+                                             ID3DBlob**);
+
+bool createComputePass(ID3D12Device* device, PfnSerializeRootSig serializeRootSig, UINT numSrvs, const void* bytecode,
+                       size_t bytecodeSize, ID3D12RootSignature*& outRootSig, ID3D12PipelineState*& outPso)
+{
+    D3D12_DESCRIPTOR_RANGE ranges[2] {};
+    ranges[0].RangeType = D3D12_DESCRIPTOR_RANGE_TYPE_SRV;
+    ranges[0].NumDescriptors = numSrvs;
+    ranges[0].BaseShaderRegister = 0;
+    ranges[0].RegisterSpace = 0;
+    ranges[0].OffsetInDescriptorsFromTableStart = 0;
+
+    ranges[1].RangeType = D3D12_DESCRIPTOR_RANGE_TYPE_UAV;
+    ranges[1].NumDescriptors = 1;
+    ranges[1].BaseShaderRegister = 0;
+    ranges[1].RegisterSpace = 0;
+    ranges[1].OffsetInDescriptorsFromTableStart = numSrvs;
+
+    D3D12_ROOT_PARAMETER params[2] {};
+    params[0].ParameterType = D3D12_ROOT_PARAMETER_TYPE_32BIT_CONSTANTS;
+    params[0].Constants.ShaderRegister = 0;
+    params[0].Constants.RegisterSpace = 0;
+    params[0].Constants.Num32BitValues = 4;
+    params[0].ShaderVisibility = D3D12_SHADER_VISIBILITY_ALL;
+
+    params[1].ParameterType = D3D12_ROOT_PARAMETER_TYPE_DESCRIPTOR_TABLE;
+    params[1].DescriptorTable.NumDescriptorRanges = 2;
+    params[1].DescriptorTable.pDescriptorRanges = ranges;
+    params[1].ShaderVisibility = D3D12_SHADER_VISIBILITY_ALL;
+
+    D3D12_ROOT_SIGNATURE_DESC rsDesc {};
+    rsDesc.NumParameters = 2;
+    rsDesc.pParameters = params;
+    rsDesc.NumStaticSamplers = 0;
+    rsDesc.pStaticSamplers = nullptr;
+    rsDesc.Flags = D3D12_ROOT_SIGNATURE_FLAG_NONE;
+
+    ID3DBlob* sigBlob = nullptr;
+    ID3DBlob* errBlob = nullptr;
+    if (FAILED(serializeRootSig(&rsDesc, D3D_ROOT_SIGNATURE_VERSION_1, &sigBlob, &errBlob)))
+    {
+        safeRelease(sigBlob);
+        safeRelease(errBlob);
+        return false;
+    }
+    safeRelease(errBlob);
+
+    const HRESULT rsHr = device->CreateRootSignature(0, sigBlob->GetBufferPointer(), sigBlob->GetBufferSize(),
+                                                     IID_PPV_ARGS(&outRootSig));
+    safeRelease(sigBlob);
+    if (FAILED(rsHr))
+        return false;
+
+    D3D12_COMPUTE_PIPELINE_STATE_DESC psoDesc {};
+    psoDesc.pRootSignature = outRootSig;
+    psoDesc.CS.pShaderBytecode = bytecode;
+    psoDesc.CS.BytecodeLength = bytecodeSize;
+    if (FAILED(device->CreateComputePipelineState(&psoDesc, IID_PPV_ARGS(&outPso))))
+    {
+        safeRelease(outRootSig);
+        return false;
+    }
+    return true;
 }
 
 } // namespace
@@ -143,7 +230,7 @@ bool FrameWarpEngine::initialize(ID3D12Device* device, const NgxD3D12Callbacks& 
         return false;
     }
 
-    if (!ensureCommandObjects() || !ensureMatrixBuffer())
+    if (!ensureCommandObjects())
     {
         releaseD3D12Resources();
         latewarp_.shutdown();
@@ -153,7 +240,7 @@ bool FrameWarpEngine::initialize(ID3D12Device* device, const NgxD3D12Callbacks& 
         return false;
     }
 
-    ensureHudDiffPipeline(); // Optional HUD separation; base warp still works if unavailable.
+    ensureAuxPipelines(); // Optional HUD separation, FG un-HUD, and gun mask passes.
 
     if (startOwnRawInput)
         rawInput_.start();
@@ -197,6 +284,8 @@ void FrameWarpEngine::shutdown()
     lastDepthSlot_ = -1;
     lastHudlessSlot_ = -1;
     uiMaskInSrvState_ = false;
+    hasValidFgApart_ = false;
+    fgApartFrameId_ = 0;
     device_ = nullptr;
     initialized_ = false;
     status_ = WarpStatus {};
@@ -220,6 +309,8 @@ WarpStatus FrameWarpEngine::status() const
     WarpStatus out = status_;
     out.measuredYawDegPerCount = cameraTracker_.measuredYawDegPerCount();
     out.measuredPitchDegPerCount = cameraTracker_.measuredPitchDegPerCount();
+    out.yawTrusted = cameraTracker_.isYawTrusted();
+    out.pitchTrusted = cameraTracker_.isPitchTrusted();
     out.featureCreated = latewarp_.hasFeature();
     out.outputWidth = latewarp_.outputWidth();
     out.outputHeight = latewarp_.outputHeight();
@@ -245,11 +336,29 @@ void FrameWarpEngine::onStreamlineConstants(const CameraConstants& cam)
     cameraTracker_.recordCamera(stamped);
 
     std::scoped_lock lock(stateMutex_);
-    if (hasPrevCalibCam_ && stamped.timestampUs > prevCalibTimestampUs_)
+    if (hasPrevCalibCam_ && stamped.frameId == prevCalibCam_.frameId + 1u)
     {
+        int64_t prevMx = 0;
+        int64_t prevMy = 0;
+        int64_t curMx = 0;
+        int64_t curMy = 0;
+        uint64_t prevTs = 0;
+        uint64_t curTs = 0;
+        bool prevHasM = false;
+        bool curHasM = false;
+
         int32_t dx = 0;
         int32_t dy = 0;
-        rawInput_.ring().sumRange(prevCalibTimestampUs_, stamped.timestampUs, dx, dy);
+        if (cameraTracker_.findSimulationStart(prevCalibCam_.frameId, prevTs, &prevMx, &prevMy, &prevHasM) &&
+            cameraTracker_.findSimulationStart(stamped.frameId, curTs, &curMx, &curMy, &curHasM) && prevHasM && curHasM)
+        {
+            dx = static_cast<int32_t>(curMx - prevMx);
+            dy = static_cast<int32_t>(curMy - prevMy);
+        }
+        else if (stamped.timestampUs > prevCalibTimestampUs_)
+        {
+            rawInput_.ring().sumRange(prevCalibTimestampUs_, stamped.timestampUs, dx, dy);
+        }
         cameraTracker_.updateCalibration(prevCalibCam_, stamped, dx, dy);
     }
     prevCalibCam_ = stamped;
@@ -259,7 +368,10 @@ void FrameWarpEngine::onStreamlineConstants(const CameraConstants& cam)
 
 void FrameWarpEngine::onSimulationStart(uint32_t frameId)
 {
-    cameraTracker_.recordSimulationStart(frameId, RawMouseInput::nowUs());
+    int64_t mx = 0;
+    int64_t my = 0;
+    rawInput_.ring().currentTotals(mx, my);
+    cameraTracker_.recordSimulationStart(frameId, RawMouseInput::nowUs(), mx, my, true);
 }
 
 void FrameWarpEngine::onPresentStart(uint32_t frameId)
@@ -355,62 +467,71 @@ void FrameWarpEngine::flushRetiredResources(bool forceAll)
 
 bool FrameWarpEngine::ensureCommandObjects()
 {
-    if (cmdAlloc_ && cmdList_ && fence_)
-        return true;
-
-    if (FAILED(device_->CreateCommandAllocator(D3D12_COMMAND_LIST_TYPE_DIRECT, IID_PPV_ARGS(&cmdAlloc_))))
-        return false;
-    if (FAILED(
-            device_->CreateCommandList(0, D3D12_COMMAND_LIST_TYPE_DIRECT, cmdAlloc_, nullptr, IID_PPV_ARGS(&cmdList_))))
-        return false;
-    cmdList_->Close();
-
-    if (FAILED(device_->CreateFence(0, D3D12_FENCE_FLAG_NONE, IID_PPV_ARGS(&fence_))))
-        return false;
-    fenceEvent_ = CreateEventW(nullptr, FALSE, FALSE, nullptr);
-    return fenceEvent_ != nullptr;
-}
-
-bool FrameWarpEngine::ensureMatrixBuffer()
-{
-    if (matrixBuffer_ && matrixMappedPtr_)
-        return true;
-
     const D3D12_HEAP_PROPERTIES uploadHeap = makeHeapProps(D3D12_HEAP_TYPE_UPLOAD);
-    D3D12_RESOURCE_DESC desc {};
-    desc.Dimension = D3D12_RESOURCE_DIMENSION_BUFFER;
-    desc.Width = 256; // Constant/Matrix buffer alignment
-    desc.Height = 1;
-    desc.DepthOrArraySize = 1;
-    desc.MipLevels = 1;
-    desc.Format = DXGI_FORMAT_UNKNOWN;
-    desc.SampleDesc.Count = 1;
-    desc.Layout = D3D12_TEXTURE_LAYOUT_ROW_MAJOR;
+    D3D12_RESOURCE_DESC bufDesc {};
+    bufDesc.Dimension = D3D12_RESOURCE_DIMENSION_BUFFER;
+    bufDesc.Width = 256;
+    bufDesc.Height = 1;
+    bufDesc.DepthOrArraySize = 1;
+    bufDesc.MipLevels = 1;
+    bufDesc.Format = DXGI_FORMAT_UNKNOWN;
+    bufDesc.SampleDesc.Count = 1;
+    bufDesc.Layout = D3D12_TEXTURE_LAYOUT_ROW_MAJOR;
+    D3D12_RANGE readRange { 0, 0 };
 
-    if (FAILED(device_->CreateCommittedResource(&uploadHeap, D3D12_HEAP_FLAG_NONE, &desc,
-                                                D3D12_RESOURCE_STATE_GENERIC_READ, nullptr,
-                                                IID_PPV_ARGS(&matrixBuffer_))))
+    for (uint32_t i = 0; i < kPresentSlots; ++i)
     {
-        return false;
+        if (!slots_[i].alloc)
+        {
+            if (FAILED(device_->CreateCommandAllocator(D3D12_COMMAND_LIST_TYPE_DIRECT, IID_PPV_ARGS(&slots_[i].alloc))))
+                return false;
+        }
+        if (!slots_[i].matrixBuf)
+        {
+            if (FAILED(device_->CreateCommittedResource(&uploadHeap, D3D12_HEAP_FLAG_NONE, &bufDesc,
+                                                        D3D12_RESOURCE_STATE_GENERIC_READ, nullptr,
+                                                        IID_PPV_ARGS(&slots_[i].matrixBuf))))
+            {
+                return false;
+            }
+            if (FAILED(slots_[i].matrixBuf->Map(0, &readRange, reinterpret_cast<void**>(&slots_[i].matrixMap))))
+            {
+                safeRelease(slots_[i].matrixBuf);
+                slots_[i].matrixMap = nullptr;
+                return false;
+            }
+        }
     }
 
-    D3D12_RANGE readRange { 0, 0 };
-    if (FAILED(matrixBuffer_->Map(0, &readRange, reinterpret_cast<void**>(&matrixMappedPtr_))))
+    if (!cmdList_)
     {
-        safeRelease(matrixBuffer_);
-        matrixMappedPtr_ = nullptr;
-        return false;
+        if (FAILED(device_->CreateCommandList(0, D3D12_COMMAND_LIST_TYPE_DIRECT, slots_[0].alloc, nullptr,
+                                              IID_PPV_ARGS(&cmdList_))))
+        {
+            return false;
+        }
+        cmdList_->Close();
+    }
+
+    if (!fence_)
+    {
+        if (FAILED(device_->CreateFence(0, D3D12_FENCE_FLAG_NONE, IID_PPV_ARGS(&fence_))))
+            return false;
+    }
+    if (!fenceEvent_)
+    {
+        fenceEvent_ = CreateEventW(nullptr, FALSE, FALSE, nullptr);
+        if (!fenceEvent_)
+            return false;
     }
     return true;
 }
 
-bool FrameWarpEngine::ensureHudDiffPipeline()
+bool FrameWarpEngine::ensureAuxPipelines()
 {
-    if (hudDiffRootSig_ && hudDiffPso_ && hudDiffHeap_)
+    if (auxHeap_ && hudCoverPso_ && gunMaskPso_ && fgApartPso_ && fgUnhudPso_)
         return true;
 
-    using PfnSerializeRootSig =
-        HRESULT(WINAPI*)(const D3D12_ROOT_SIGNATURE_DESC*, D3D_ROOT_SIGNATURE_VERSION, ID3DBlob**, ID3DBlob**);
     HMODULE d3d12Mod = GetModuleHandleW(L"d3d12.dll");
     auto serializeRootSig = d3d12Mod ? reinterpret_cast<PfnSerializeRootSig>(reinterpret_cast<void*>(
                                            GetProcAddress(d3d12Mod, "D3D12SerializeRootSignature")))
@@ -418,107 +539,69 @@ bool FrameWarpEngine::ensureHudDiffPipeline()
     if (!serializeRootSig)
         return false;
 
-    D3D12_DESCRIPTOR_RANGE ranges[2] {};
-    ranges[0].RangeType = D3D12_DESCRIPTOR_RANGE_TYPE_SRV;
-    ranges[0].NumDescriptors = 2;
-    ranges[0].BaseShaderRegister = 0;
-    ranges[0].RegisterSpace = 0;
-    ranges[0].OffsetInDescriptorsFromTableStart = 0;
-
-    ranges[1].RangeType = D3D12_DESCRIPTOR_RANGE_TYPE_UAV;
-    ranges[1].NumDescriptors = 1;
-    ranges[1].BaseShaderRegister = 0;
-    ranges[1].RegisterSpace = 0;
-    ranges[1].OffsetInDescriptorsFromTableStart = 2;
-
-    D3D12_ROOT_PARAMETER params[2] {};
-    params[0].ParameterType = D3D12_ROOT_PARAMETER_TYPE_32BIT_CONSTANTS;
-    params[0].Constants.ShaderRegister = 0;
-    params[0].Constants.RegisterSpace = 0;
-    params[0].Constants.Num32BitValues = 4;
-    params[0].ShaderVisibility = D3D12_SHADER_VISIBILITY_ALL;
-
-    params[1].ParameterType = D3D12_ROOT_PARAMETER_TYPE_DESCRIPTOR_TABLE;
-    params[1].DescriptorTable.NumDescriptorRanges = 2;
-    params[1].DescriptorTable.pDescriptorRanges = ranges;
-    params[1].ShaderVisibility = D3D12_SHADER_VISIBILITY_ALL;
-
-    D3D12_ROOT_SIGNATURE_DESC rsDesc {};
-    rsDesc.NumParameters = 2;
-    rsDesc.pParameters = params;
-    rsDesc.NumStaticSamplers = 0;
-    rsDesc.pStaticSamplers = nullptr;
-    rsDesc.Flags = D3D12_ROOT_SIGNATURE_FLAG_NONE;
-
-    ID3DBlob* sigBlob = nullptr;
-    ID3DBlob* errBlob = nullptr;
-    if (FAILED(serializeRootSig(&rsDesc, D3D_ROOT_SIGNATURE_VERSION_1, &sigBlob, &errBlob)))
+    if (!hudCoverPso_)
     {
-        safeRelease(sigBlob);
-        safeRelease(errBlob);
-        return false;
+        createComputePass(device_, serializeRootSig, 2u, kHudDiffCsBytecode, sizeof(kHudDiffCsBytecode),
+                          hudCoverRootSig_, hudCoverPso_);
     }
-    safeRelease(errBlob);
-
-    const HRESULT rsHr = device_->CreateRootSignature(0, sigBlob->GetBufferPointer(), sigBlob->GetBufferSize(),
-                                                      IID_PPV_ARGS(&hudDiffRootSig_));
-    safeRelease(sigBlob);
-    if (FAILED(rsHr))
-        return false;
-
-    D3D12_COMPUTE_PIPELINE_STATE_DESC psoDesc {};
-    psoDesc.pRootSignature = hudDiffRootSig_;
-    psoDesc.CS.pShaderBytecode = kHudDiffCsBytecode;
-    psoDesc.CS.BytecodeLength = sizeof(kHudDiffCsBytecode);
-    if (FAILED(device_->CreateComputePipelineState(&psoDesc, IID_PPV_ARGS(&hudDiffPso_))))
+    if (!gunMaskPso_)
     {
-        safeRelease(hudDiffRootSig_);
-        return false;
+        createComputePass(device_, serializeRootSig, 1u, kGunMaskCsBytecode, sizeof(kGunMaskCsBytecode),
+                          gunMaskRootSig_, gunMaskPso_);
+    }
+    if (!fgApartPso_)
+    {
+        createComputePass(device_, serializeRootSig, 2u, kFgApartCsBytecode, sizeof(kFgApartCsBytecode),
+                          fgApartRootSig_, fgApartPso_);
+    }
+    if (!fgUnhudPso_)
+    {
+        createComputePass(device_, serializeRootSig, 2u, kFgUnhudCsBytecode, sizeof(kFgUnhudCsBytecode),
+                          fgUnhudRootSig_, fgUnhudPso_);
     }
 
-    D3D12_DESCRIPTOR_HEAP_DESC heapDesc {};
-    heapDesc.Type = D3D12_DESCRIPTOR_HEAP_TYPE_CBV_SRV_UAV;
-    heapDesc.NumDescriptors = kSnapshotSlots * 3u;
-    heapDesc.Flags = D3D12_DESCRIPTOR_HEAP_FLAG_SHADER_VISIBLE;
-    if (FAILED(device_->CreateDescriptorHeap(&heapDesc, IID_PPV_ARGS(&hudDiffHeap_))))
+    if (!auxHeap_)
     {
-        safeRelease(hudDiffPso_);
-        safeRelease(hudDiffRootSig_);
-        return false;
+        D3D12_DESCRIPTOR_HEAP_DESC heapDesc {};
+        heapDesc.Type = D3D12_DESCRIPTOR_HEAP_TYPE_CBV_SRV_UAV;
+        heapDesc.NumDescriptors = kAuxHeapDescriptors;
+        heapDesc.Flags = D3D12_DESCRIPTOR_HEAP_FLAG_SHADER_VISIBLE;
+        if (FAILED(device_->CreateDescriptorHeap(&heapDesc, IID_PPV_ARGS(&auxHeap_))))
+            return false;
     }
     return true;
 }
 
-void FrameWarpEngine::updateHudDiffSlotDescriptors(uint32_t slot)
+void FrameWarpEngine::updateAuxColorDescriptors(uint32_t slot)
 {
-    if (!device_ || !hudDiffHeap_ || slot >= kSnapshotSlots)
+    if (!device_ || !auxHeap_ || slot >= kSnapshotSlots)
         return;
 
     const UINT inc = device_->GetDescriptorHandleIncrementSize(D3D12_DESCRIPTOR_HEAP_TYPE_CBV_SRV_UAV);
-    D3D12_CPU_DESCRIPTOR_HANDLE cpu = hudDiffHeap_->GetCPUDescriptorHandleForHeapStart();
-    cpu.ptr += static_cast<SIZE_T>(slot * 3u) * inc;
+    const D3D12_CPU_DESCRIPTOR_HANDLE heapStart = auxHeap_->GetCPUDescriptorHandleForHeapStart();
 
+    // COVER: [kCoverBaseDesc + slot * 3] -> (colourCopy_, hudlessRing_[slot], uiColorAlphaTex_)
+    D3D12_CPU_DESCRIPTOR_HANDLE cpu {};
+    cpu.ptr = heapStart.ptr + static_cast<SIZE_T>(kCoverBaseDesc + slot * 3u) * inc;
     if (colourCopy_ && texFormat_ != 0u)
     {
         D3D12_SHADER_RESOURCE_VIEW_DESC srvBb {};
-        srvBb.Format = makeTypelessOrUnormForUav(static_cast<DXGI_FORMAT>(texFormat_));
+        srvBb.Format = makeReadableColorFormat(static_cast<DXGI_FORMAT>(texFormat_));
         srvBb.ViewDimension = D3D12_SRV_DIMENSION_TEXTURE2D;
         srvBb.Shader4ComponentMapping = D3D12_DEFAULT_SHADER_4_COMPONENT_MAPPING;
         srvBb.Texture2D.MipLevels = 1;
         device_->CreateShaderResourceView(colourCopy_, &srvBb, cpu);
     }
-
     cpu.ptr += inc;
     if (hudlessRing_[slot].tex && hudlessRing_[slot].format != 0u)
     {
         D3D12_SHADER_RESOURCE_VIEW_DESC srvHl {};
-        srvHl.Format = makeTypelessOrUnormForUav(static_cast<DXGI_FORMAT>(hudlessRing_[slot].format));
+        srvHl.Format = makeReadableColorFormat(static_cast<DXGI_FORMAT>(hudlessRing_[slot].format));
         srvHl.ViewDimension = D3D12_SRV_DIMENSION_TEXTURE2D;
         srvHl.Shader4ComponentMapping = D3D12_DEFAULT_SHADER_4_COMPONENT_MAPPING;
         srvHl.Texture2D.MipLevels = 1;
         device_->CreateShaderResourceView(hudlessRing_[slot].tex, &srvHl, cpu);
     }
-
     cpu.ptr += inc;
     if (uiColorAlphaTex_)
     {
@@ -527,32 +610,138 @@ void FrameWarpEngine::updateHudDiffSlotDescriptors(uint32_t slot)
         uav.ViewDimension = D3D12_UAV_DIMENSION_TEXTURE2D;
         device_->CreateUnorderedAccessView(uiColorAlphaTex_, nullptr, &uav, cpu);
     }
+
+    // APART: [kApartBaseDesc + slot * 3] -> (colourCopy_, hudlessRing_[slot], fgApartTex_)
+    cpu.ptr = heapStart.ptr + static_cast<SIZE_T>(kApartBaseDesc + slot * 3u) * inc;
+    if (colourCopy_ && texFormat_ != 0u)
+    {
+        D3D12_SHADER_RESOURCE_VIEW_DESC srvBb {};
+        srvBb.Format = makeReadableColorFormat(static_cast<DXGI_FORMAT>(texFormat_));
+        srvBb.ViewDimension = D3D12_SRV_DIMENSION_TEXTURE2D;
+        srvBb.Shader4ComponentMapping = D3D12_DEFAULT_SHADER_4_COMPONENT_MAPPING;
+        srvBb.Texture2D.MipLevels = 1;
+        device_->CreateShaderResourceView(colourCopy_, &srvBb, cpu);
+    }
+    cpu.ptr += inc;
+    if (hudlessRing_[slot].tex && hudlessRing_[slot].format != 0u)
+    {
+        D3D12_SHADER_RESOURCE_VIEW_DESC srvHl {};
+        srvHl.Format = makeReadableColorFormat(static_cast<DXGI_FORMAT>(hudlessRing_[slot].format));
+        srvHl.ViewDimension = D3D12_SRV_DIMENSION_TEXTURE2D;
+        srvHl.Shader4ComponentMapping = D3D12_DEFAULT_SHADER_4_COMPONENT_MAPPING;
+        srvHl.Texture2D.MipLevels = 1;
+        device_->CreateShaderResourceView(hudlessRing_[slot].tex, &srvHl, cpu);
+    }
+    cpu.ptr += inc;
+    if (fgApartTex_)
+    {
+        D3D12_UNORDERED_ACCESS_VIEW_DESC uav {};
+        uav.Format = DXGI_FORMAT_R16G16B16A16_FLOAT;
+        uav.ViewDimension = D3D12_UAV_DIMENSION_TEXTURE2D;
+        device_->CreateUnorderedAccessView(fgApartTex_, nullptr, &uav, cpu);
+    }
 }
 
-void FrameWarpEngine::rebuildAllHudDiffDescriptors()
+void FrameWarpEngine::updateAuxUnhudDescriptors()
+{
+    if (!device_ || !auxHeap_)
+        return;
+
+    const UINT inc = device_->GetDescriptorHandleIncrementSize(D3D12_DESCRIPTOR_HEAP_TYPE_CBV_SRV_UAV);
+    D3D12_CPU_DESCRIPTOR_HANDLE cpu = auxHeap_->GetCPUDescriptorHandleForHeapStart();
+    cpu.ptr += static_cast<SIZE_T>(kUnhudBaseDesc) * inc;
+
+    if (colourCopy_ && texFormat_ != 0u)
+    {
+        D3D12_SHADER_RESOURCE_VIEW_DESC srv {};
+        srv.Format = makeReadableColorFormat(static_cast<DXGI_FORMAT>(texFormat_));
+        srv.ViewDimension = D3D12_SRV_DIMENSION_TEXTURE2D;
+        srv.Shader4ComponentMapping = D3D12_DEFAULT_SHADER_4_COMPONENT_MAPPING;
+        srv.Texture2D.MipLevels = 1;
+        device_->CreateShaderResourceView(colourCopy_, &srv, cpu);
+    }
+    cpu.ptr += inc;
+    if (fgApartTex_)
+    {
+        D3D12_SHADER_RESOURCE_VIEW_DESC srv {};
+        srv.Format = DXGI_FORMAT_R16G16B16A16_FLOAT;
+        srv.ViewDimension = D3D12_SRV_DIMENSION_TEXTURE2D;
+        srv.Shader4ComponentMapping = D3D12_DEFAULT_SHADER_4_COMPONENT_MAPPING;
+        srv.Texture2D.MipLevels = 1;
+        device_->CreateShaderResourceView(fgApartTex_, &srv, cpu);
+    }
+    cpu.ptr += inc;
+    if (fgSceneTex_ && texFormat_ != 0u)
+    {
+        D3D12_UNORDERED_ACCESS_VIEW_DESC uav {};
+        uav.Format = makeReadableColorFormat(static_cast<DXGI_FORMAT>(texFormat_));
+        uav.ViewDimension = D3D12_UAV_DIMENSION_TEXTURE2D;
+        device_->CreateUnorderedAccessView(fgSceneTex_, nullptr, &uav, cpu);
+    }
+}
+
+void FrameWarpEngine::updateAuxMaskDescriptors(uint32_t slot)
+{
+    if (!device_ || !auxHeap_ || slot >= kSnapshotSlots)
+        return;
+
+    const UINT inc = device_->GetDescriptorHandleIncrementSize(D3D12_DESCRIPTOR_HEAP_TYPE_CBV_SRV_UAV);
+    D3D12_CPU_DESCRIPTOR_HANDLE cpu = auxHeap_->GetCPUDescriptorHandleForHeapStart();
+    cpu.ptr += static_cast<SIZE_T>(kMaskBaseDesc + slot * 2u) * inc;
+
+    if (depthRing_[slot].tex && (depthRing_[slot].format == static_cast<uint32_t>(DXGI_FORMAT_R32_FLOAT) ||
+                                 depthRing_[slot].format == static_cast<uint32_t>(DXGI_FORMAT_R16_UNORM)))
+    {
+        D3D12_SHADER_RESOURCE_VIEW_DESC srv {};
+        srv.Format = static_cast<DXGI_FORMAT>(depthRing_[slot].format);
+        srv.ViewDimension = D3D12_SRV_DIMENSION_TEXTURE2D;
+        srv.Shader4ComponentMapping = D3D12_DEFAULT_SHADER_4_COMPONENT_MAPPING;
+        srv.Texture2D.MipLevels = 1;
+        device_->CreateShaderResourceView(depthRing_[slot].tex, &srv, cpu);
+    }
+    cpu.ptr += inc;
+    if (noWarpMaskTex_)
+    {
+        D3D12_UNORDERED_ACCESS_VIEW_DESC uav {};
+        uav.Format = DXGI_FORMAT_R8_UNORM;
+        uav.ViewDimension = D3D12_UAV_DIMENSION_TEXTURE2D;
+        device_->CreateUnorderedAccessView(noWarpMaskTex_, nullptr, &uav, cpu);
+    }
+}
+
+void FrameWarpEngine::rebuildAllAuxDescriptors()
 {
     for (uint32_t s = 0; s < kSnapshotSlots; ++s)
-        updateHudDiffSlotDescriptors(s);
+    {
+        updateAuxColorDescriptors(s);
+        updateAuxMaskDescriptors(s);
+    }
+    updateAuxUnhudDescriptors();
 }
 
 bool FrameWarpEngine::ensureTextures(uint32_t width, uint32_t height, uint32_t dxgiFormat)
 {
-    if (colourCopy_ && outputTex_ && uiColorAlphaTex_ && texWidth_ == width && texHeight_ == height &&
-        texFormat_ == dxgiFormat)
+    if (colourCopy_ && outputTex_ && uiColorAlphaTex_ && fgApartTex_ && fgSceneTex_ && texWidth_ == width &&
+        texHeight_ == height && texFormat_ == dxgiFormat)
         return true;
 
     retireResource(colourCopy_);
     retireResource(uiColorAlphaTex_);
+    retireResource(fgApartTex_);
+    retireResource(fgSceneTex_);
     retireResource(outputTex_);
     colourCopy_ = nullptr;
     uiColorAlphaTex_ = nullptr;
+    fgApartTex_ = nullptr;
+    fgSceneTex_ = nullptr;
     outputTex_ = nullptr;
     texWidth_ = 0;
     texHeight_ = 0;
     texFormat_ = 0;
     uiMaskInSrvState_ = false;
+    hasValidFgApart_ = false;
 
-    const DXGI_FORMAT texFmt = makeTypelessOrUnormForUav(static_cast<DXGI_FORMAT>(dxgiFormat));
+    const DXGI_FORMAT texFmt = makeReadableColorFormat(static_cast<DXGI_FORMAT>(dxgiFormat));
     const D3D12_HEAP_PROPERTIES defaultHeap = makeHeapProps(D3D12_HEAP_TYPE_DEFAULT);
 
     const D3D12_RESOURCE_DESC copyDesc = makeTex2DDesc(width, height, texFmt, D3D12_RESOURCE_FLAG_NONE);
@@ -583,10 +772,62 @@ bool FrameWarpEngine::ensureTextures(uint32_t width, uint32_t height, uint32_t d
         return false;
     }
 
+    const D3D12_RESOURCE_DESC apartDesc =
+        makeTex2DDesc(width, height, DXGI_FORMAT_R16G16B16A16_FLOAT, D3D12_RESOURCE_FLAG_ALLOW_UNORDERED_ACCESS);
+    if (FAILED(device_->CreateCommittedResource(&defaultHeap, D3D12_HEAP_FLAG_NONE, &apartDesc,
+                                                D3D12_RESOURCE_STATE_NON_PIXEL_SHADER_RESOURCE, nullptr,
+                                                IID_PPV_ARGS(&fgApartTex_))))
+    {
+        safeRelease(uiColorAlphaTex_);
+        safeRelease(outputTex_);
+        safeRelease(colourCopy_);
+        return false;
+    }
+
+    const D3D12_RESOURCE_DESC sceneDesc =
+        makeTex2DDesc(width, height, texFmt, D3D12_RESOURCE_FLAG_ALLOW_UNORDERED_ACCESS);
+    if (FAILED(device_->CreateCommittedResource(&defaultHeap, D3D12_HEAP_FLAG_NONE, &sceneDesc,
+                                                D3D12_RESOURCE_STATE_NON_PIXEL_SHADER_RESOURCE, nullptr,
+                                                IID_PPV_ARGS(&fgSceneTex_))))
+    {
+        safeRelease(fgApartTex_);
+        safeRelease(uiColorAlphaTex_);
+        safeRelease(outputTex_);
+        safeRelease(colourCopy_);
+        return false;
+    }
+
     texWidth_ = width;
     texHeight_ = height;
     texFormat_ = dxgiFormat;
-    rebuildAllHudDiffDescriptors();
+    rebuildAllAuxDescriptors();
+    return true;
+}
+
+bool FrameWarpEngine::ensureGunMaskTexture(uint32_t width, uint32_t height)
+{
+    if (noWarpMaskTex_ && maskTexWidth_ == width && maskTexHeight_ == height)
+        return true;
+
+    retireResource(noWarpMaskTex_);
+    noWarpMaskTex_ = nullptr;
+    maskTexWidth_ = 0;
+    maskTexHeight_ = 0;
+
+    const D3D12_HEAP_PROPERTIES defaultHeap = makeHeapProps(D3D12_HEAP_TYPE_DEFAULT);
+    const D3D12_RESOURCE_DESC desc =
+        makeTex2DDesc(width, height, DXGI_FORMAT_R8_UNORM, D3D12_RESOURCE_FLAG_ALLOW_UNORDERED_ACCESS);
+    if (FAILED(device_->CreateCommittedResource(&defaultHeap, D3D12_HEAP_FLAG_NONE, &desc,
+                                                D3D12_RESOURCE_STATE_NON_PIXEL_SHADER_RESOURCE, nullptr,
+                                                IID_PPV_ARGS(&noWarpMaskTex_))))
+    {
+        return false;
+    }
+
+    maskTexWidth_ = width;
+    maskTexHeight_ = height;
+    for (uint32_t s = 0; s < kSnapshotSlots; ++s)
+        updateAuxMaskDescriptors(s);
     return true;
 }
 
@@ -616,6 +857,7 @@ bool FrameWarpEngine::ensureDepthSnapshot(uint32_t slot, uint32_t width, uint32_
     entry.width = width;
     entry.height = height;
     entry.format = readableFormat;
+    updateAuxMaskDescriptors(slot);
     return true;
 }
 
@@ -631,7 +873,7 @@ bool FrameWarpEngine::ensureHudlessSnapshot(uint32_t slot, uint32_t width, uint3
     retireResource(entry.tex);
     entry = HudlessSnapshot {};
 
-    const DXGI_FORMAT fmt = makeTypelessOrUnormForUav(static_cast<DXGI_FORMAT>(rawFormat));
+    const DXGI_FORMAT fmt = makeReadableColorFormat(static_cast<DXGI_FORMAT>(rawFormat));
     const D3D12_HEAP_PROPERTIES defaultHeap = makeHeapProps(D3D12_HEAP_TYPE_DEFAULT);
     const D3D12_RESOURCE_DESC desc = makeTex2DDesc(width, height, fmt, D3D12_RESOURCE_FLAG_NONE);
     if (FAILED(device_->CreateCommittedResource(&defaultHeap, D3D12_HEAP_FLAG_NONE, &desc,
@@ -644,7 +886,7 @@ bool FrameWarpEngine::ensureHudlessSnapshot(uint32_t slot, uint32_t width, uint3
     entry.width = width;
     entry.height = height;
     entry.format = rawFormat;
-    updateHudDiffSlotDescriptors(slot);
+    updateAuxColorDescriptors(slot);
     return true;
 }
 
@@ -746,20 +988,33 @@ void FrameWarpEngine::releaseD3D12Resources()
         safeRelease(hudlessRing_[i].tex);
         hudlessRing_[i] = HudlessSnapshot {};
     }
-    if (matrixBuffer_ && matrixMappedPtr_)
+    for (uint32_t i = 0; i < kPresentSlots; ++i)
     {
-        matrixBuffer_->Unmap(0, nullptr);
-        matrixMappedPtr_ = nullptr;
+        if (slots_[i].matrixBuf && slots_[i].matrixMap)
+        {
+            slots_[i].matrixBuf->Unmap(0, nullptr);
+            slots_[i].matrixMap = nullptr;
+        }
+        safeRelease(slots_[i].matrixBuf);
+        safeRelease(slots_[i].alloc);
+        slots_[i].fenceValue = 0;
     }
-    safeRelease(matrixBuffer_);
     safeRelease(colourCopy_);
     safeRelease(uiColorAlphaTex_);
+    safeRelease(fgApartTex_);
+    safeRelease(fgSceneTex_);
+    safeRelease(noWarpMaskTex_);
     safeRelease(outputTex_);
-    safeRelease(hudDiffHeap_);
-    safeRelease(hudDiffPso_);
-    safeRelease(hudDiffRootSig_);
+    safeRelease(auxHeap_);
+    safeRelease(hudCoverPso_);
+    safeRelease(hudCoverRootSig_);
+    safeRelease(gunMaskPso_);
+    safeRelease(gunMaskRootSig_);
+    safeRelease(fgApartPso_);
+    safeRelease(fgApartRootSig_);
+    safeRelease(fgUnhudPso_);
+    safeRelease(fgUnhudRootSig_);
     safeRelease(cmdList_);
-    safeRelease(cmdAlloc_);
     safeRelease(fence_);
     if (fenceEvent_)
     {
@@ -770,9 +1025,13 @@ void FrameWarpEngine::releaseD3D12Resources()
     texWidth_ = 0;
     texHeight_ = 0;
     texFormat_ = 0;
+    maskTexWidth_ = 0;
+    maskTexHeight_ = 0;
     lastDepthSlot_ = -1;
     lastHudlessSlot_ = -1;
     uiMaskInSrvState_ = false;
+    hasValidFgApart_ = false;
+    fgApartFrameId_ = 0;
 }
 
 bool FrameWarpEngine::onBeforePresent(ID3D12CommandQueue* queue, ID3D12Resource* backbuffer, uint32_t frameId)
@@ -783,6 +1042,8 @@ bool FrameWarpEngine::onBeforePresent(ID3D12CommandQueue* queue, ID3D12Resource*
 
     status_.warpedThisFrame = false;
     status_.hudlessActive = false;
+    status_.gunMaskActive = false;
+    status_.usingDepthSnapshot = false;
 
     if (!initialized_ || !status_.ngxReady)
     {
@@ -818,11 +1079,13 @@ bool FrameWarpEngine::onBeforePresent(ID3D12CommandQueue* queue, ID3D12Resource*
     CameraConstants latestCam = renderedCam;
     cameraTracker_.latestCamera(latestCam);
     const uint64_t presentNowUs = RawMouseInput::nowUs();
-    const FgPresentPhase fgPhase = fgCadence_.observePresent(latestCam.frameId, presentNowUs);
+    const uint32_t cadenceFrameId = hasPresentingFrameId_ ? presentingFrameId_ : latestCam.frameId;
+    const FgPresentPhase fgPhase = fgCadence_.observePresent(cadenceFrameId, presentNowUs);
     status_.detectedFgMultiplier = fgPhase.multiplier;
 
     // Pick a frame-matched depth snapshot. Never read live game depth while FG is active.
     ID3D12Resource* depthTex = nullptr;
+    int depthSlot = -1;
     uint32_t depthW = 0;
     uint32_t depthH = 0;
     bool usingLiveDepth = false;
@@ -830,16 +1093,20 @@ bool FrameWarpEngine::onBeforePresent(ID3D12CommandQueue* queue, ID3D12Resource*
     const uint32_t snapSlot = effectiveFrameId % kSnapshotSlots;
     if (depthRing_[snapSlot].valid && depthRing_[snapSlot].frameId == effectiveFrameId && depthRing_[snapSlot].tex)
     {
-        depthTex = depthRing_[snapSlot].tex;
-        depthW = depthRing_[snapSlot].depthW;
-        depthH = depthRing_[snapSlot].depthH;
+        depthSlot = static_cast<int>(snapSlot);
     }
     else if (lastDepthSlot_ >= 0 && depthRing_[lastDepthSlot_].valid && depthRing_[lastDepthSlot_].tex)
     {
-        const DepthSnapshot& d = depthRing_[lastDepthSlot_];
+        depthSlot = lastDepthSlot_;
+    }
+
+    if (depthSlot >= 0)
+    {
+        const DepthSnapshot& d = depthRing_[depthSlot];
         depthTex = d.tex;
         depthW = d.depthW;
         depthH = d.depthH;
+        status_.usingDepthSnapshot = true;
     }
     else if (fgPhase.multiplier == 1u && taggedDepth_)
     {
@@ -856,6 +1123,7 @@ bool FrameWarpEngine::onBeforePresent(ID3D12CommandQueue* queue, ID3D12Resource*
         return false;
     }
 
+    const CameraConstants anchorCam = renderedCam;
     CameraConstants sourceCam = renderedCam;
     if (fgPhase.isGenerated)
     {
@@ -867,30 +1135,49 @@ bool FrameWarpEngine::onBeforePresent(ID3D12CommandQueue* queue, ID3D12Resource*
             sourceCam = latestCam;
     }
 
-    // Determine mouse lookback window capped by config_.maxMouseWindowMs.
-    uint64_t baseMouseUs = sourceCam.timestampUs;
-    if (!fgPhase.isGenerated)
+    // Determine anchor mouse totals and capped target mouse totals.
+    uint64_t anchorMouseUs = anchorCam.timestampUs;
+    int64_t anchorMouseX = 0;
+    int64_t anchorMouseY = 0;
+    bool haveAnchorMouse = false;
     {
         uint64_t simUs = 0;
-        if (cameraTracker_.findSimulationStart(sourceCam.frameId, simUs))
-            baseMouseUs = simUs;
+        int64_t simMx = 0;
+        int64_t simMy = 0;
+        bool simHasM = false;
+        if (cameraTracker_.findSimulationStart(anchorCam.frameId, simUs, &simMx, &simMy, &simHasM))
+        {
+            anchorMouseUs = simUs;
+            if (simHasM)
+            {
+                anchorMouseX = simMx;
+                anchorMouseY = simMy;
+                haveAnchorMouse = true;
+            }
+        }
     }
 
     const uint64_t targetEndUs =
         (presentNowUs > fgPhase.targetEarlierUs) ? (presentNowUs - fgPhase.targetEarlierUs) : presentNowUs;
     const uint64_t windowStartUs =
-        CameraTracker::clampMouseWindowStartUs(baseMouseUs, targetEndUs, config_.maxMouseWindowMs);
+        CameraTracker::clampMouseWindowStartUs(anchorMouseUs, targetEndUs, config_.maxMouseWindowMs);
 
-    int32_t pendingDx = 0;
-    int32_t pendingDy = 0;
-    rawInput_.ring().sumRange(windowStartUs, targetEndUs, pendingDx, pendingDy);
+    if (!haveAnchorMouse || anchorMouseUs < windowStartUs)
+        rawInput_.ring().totalsAt(windowStartUs, anchorMouseX, anchorMouseY);
+
+    int64_t targetMouseX = 0;
+    int64_t targetMouseY = 0;
+    rawInput_.ring().totalsAt(targetEndUs, targetMouseX, targetMouseY);
+
+    int32_t anchorDx = static_cast<int32_t>(targetMouseX - anchorMouseX);
+    int32_t anchorDy = static_cast<int32_t>(targetMouseY - anchorMouseY);
 
     CameraConstants targetCam {};
     float yawDeltaDeg = 0.0f;
     float pitchDeltaDeg = 0.0f;
     WarpPauseReason pauseReason = WarpPauseReason::None;
-    if (!cameraTracker_.computeTargetCamera(sourceCam, pendingDx, pendingDy, config_, targetCam, yawDeltaDeg,
-                                            pitchDeltaDeg, pauseReason))
+    if (!cameraTracker_.computeTargetCameraFromAnchor(sourceCam, anchorCam, anchorDx, anchorDy, config_, targetCam,
+                                                      yawDeltaDeg, pitchDeltaDeg, pauseReason))
     {
         status_.pausedReason = pauseReason;
         ++status_.skippedFrames;
@@ -915,25 +1202,29 @@ bool FrameWarpEngine::onBeforePresent(ID3D12CommandQueue* queue, ID3D12Resource*
     const D3D12_RESOURCE_DESC bbDesc = backbuffer->GetDesc();
     const uint32_t width = static_cast<uint32_t>(bbDesc.Width);
     const uint32_t height = static_cast<uint32_t>(bbDesc.Height);
-    const DXGI_FORMAT bbComparableFmt = makeTypelessOrUnormForUav(bbDesc.Format);
+    const DXGI_FORMAT bbComparableFmt = makeReadableColorFormat(bbDesc.Format);
     if (width == 0 || height == 0 || !ensureTextures(width, height, static_cast<uint32_t>(bbDesc.Format)))
     {
         ++status_.skippedFrames;
         return false;
     }
 
-    // Ensure previous Frame Warp submission finished before resetting our single allocator.
-    if (fenceValue_ > 0 && fence_->GetCompletedValue() < fenceValue_)
+    FrameSlot& slot = slots_[presentCount_ % kPresentSlots];
+    if (slot.fenceValue > 0 && fence_->GetCompletedValue() < slot.fenceValue)
     {
-        fence_->SetEventOnCompletion(fenceValue_, static_cast<HANDLE>(fenceEvent_));
+        fence_->SetEventOnCompletion(slot.fenceValue, static_cast<HANDLE>(fenceEvent_));
         WaitForSingleObject(static_cast<HANDLE>(fenceEvent_), 100);
     }
 
-    if (FAILED(cmdAlloc_->Reset()) || FAILED(cmdList_->Reset(cmdAlloc_, nullptr)))
+    if (FAILED(slot.alloc->Reset()) || FAILED(cmdList_->Reset(slot.alloc, nullptr)))
     {
         ++status_.skippedFrames;
         return false;
     }
+
+    const UINT descInc = device_->GetDescriptorHandleIncrementSize(D3D12_DESCRIPTOR_HEAP_TYPE_CBV_SRV_UAV);
+    const D3D12_GPU_DESCRIPTOR_HANDLE heapGpuStart =
+        auxHeap_ ? auxHeap_->GetGPUDescriptorHandleForHeapStart() : D3D12_GPU_DESCRIPTOR_HANDLE {};
 
     // Copy rendered backbuffer into colourCopy_ for Latewarp SRV input.
     pushTransition(cmdList_, backbuffer, D3D12_RESOURCE_STATE_PRESENT, D3D12_RESOURCE_STATE_COPY_SOURCE);
@@ -941,77 +1232,162 @@ bool FrameWarpEngine::onBeforePresent(ID3D12CommandQueue* queue, ID3D12Resource*
     pushTransition(cmdList_, colourCopy_, D3D12_RESOURCE_STATE_COPY_DEST,
                    D3D12_RESOURCE_STATE_NON_PIXEL_SHADER_RESOURCE);
 
-    // Only separate HUD on real base frames with matching dimensions & format (never reuse stale mask on FG frames).
-    bool useHudPairThisFrame = false;
-    ID3D12Resource* hudlessForWarp = nullptr;
-    if (config_.useHudless && !fgPhase.isGenerated && hudDiffPso_ && hudDiffRootSig_ && hudDiffHeap_)
+    bool depthInverted = sourceCam.depthInverted;
+    if (config_.depthInvertedOverride == DepthInversionOverride::ForceNormal)
+        depthInverted = false;
+    else if (config_.depthInvertedOverride == DepthInversionOverride::ForceInverted)
+        depthInverted = true;
+
+    // Optional first-person gun/hands exclusion mask (Latewarp.NoWarpMask).
+    ID3D12Resource* noWarpMaskForEval = nullptr;
+    uint32_t maskW = 0;
+    uint32_t maskH = 0;
+    if (config_.gunMaskDistanceMeters > 0.01f && depthSlot >= 0 && gunMaskPso_ && gunMaskRootSig_ && auxHeap_ &&
+        std::fabs(sourceCam.viewToClip.m[11] - 1.0f) < 1e-3f && std::fabs(sourceCam.viewToClip.m[14]) > 1e-6f)
     {
-        int hudSlot = -1;
-        if (hudlessRing_[snapSlot].valid && hudlessRing_[snapSlot].frameId == effectiveFrameId &&
-            hudlessRing_[snapSlot].tex)
+        const DepthSnapshot& d = depthRing_[depthSlot];
+        if ((d.format == static_cast<uint32_t>(DXGI_FORMAT_R32_FLOAT) ||
+             d.format == static_cast<uint32_t>(DXGI_FORMAT_R16_UNORM)) &&
+            ensureGunMaskTexture(d.width, d.height))
         {
-            hudSlot = static_cast<int>(snapSlot);
-        }
-        else if (fgPhase.multiplier == 1u && lastHudlessSlot_ >= 0 && hudlessRing_[lastHudlessSlot_].valid &&
-                 hudlessRing_[lastHudlessSlot_].tex)
-        {
-            hudSlot = lastHudlessSlot_;
-        }
+            const float nearestDepth =
+                sourceCam.viewToClip.m[10] + sourceCam.viewToClip.m[14] / config_.gunMaskDistanceMeters;
+            pushTransition(cmdList_, noWarpMaskTex_, D3D12_RESOURCE_STATE_NON_PIXEL_SHADER_RESOURCE,
+                           D3D12_RESOURCE_STATE_UNORDERED_ACCESS);
 
-        bool validHudSlot = false;
-        if (hudSlot >= 0)
-        {
-            const HudlessSnapshot& hl = hudlessRing_[hudSlot];
-            const DXGI_FORMAT hlComparableFmt = makeTypelessOrUnormForUav(static_cast<DXGI_FORMAT>(hl.format));
-            validHudSlot = (hl.width == width && hl.height == height && hlComparableFmt == bbComparableFmt);
-        }
-
-        // Fallback for eValidUntilPresent HUD-less tags in 1x mode when no snapshot was taken earlier.
-        if (!validHudSlot && fgPhase.multiplier == 1u && taggedHudless_ &&
-            taggedHudlessLifecycle_ == kResourceLifecycleValidUntilPresent)
-        {
-            const D3D12_RESOURCE_DESC hlDesc = taggedHudless_->GetDesc();
-            const DXGI_FORMAT hlComparableFmt = makeTypelessOrUnormForUav(hlDesc.Format);
-            if (static_cast<uint32_t>(hlDesc.Width) == width && hlDesc.Height == height &&
-                hlComparableFmt == bbComparableFmt)
-            {
-                snapshotHudlessOnCmdList(cmdList_, effectiveFrameId, taggedHudless_, taggedHudlessState_);
-                hudSlot = static_cast<int>(effectiveFrameId % kSnapshotSlots);
-                validHudSlot = hudlessRing_[hudSlot].valid && hudlessRing_[hudSlot].tex != nullptr;
-            }
-        }
-
-        if (validHudSlot && hudSlot >= 0)
-        {
-            const HudlessSnapshot& hl = hudlessRing_[hudSlot];
-            if (uiMaskInSrvState_)
-            {
-                pushTransition(cmdList_, uiColorAlphaTex_, D3D12_RESOURCE_STATE_NON_PIXEL_SHADER_RESOURCE,
-                               D3D12_RESOURCE_STATE_UNORDERED_ACCESS);
-                uiMaskInSrvState_ = false;
-            }
-
-            const UINT inc = device_->GetDescriptorHandleIncrementSize(D3D12_DESCRIPTOR_HEAP_TYPE_CBV_SRV_UAV);
-            D3D12_GPU_DESCRIPTOR_HANDLE gpu = hudDiffHeap_->GetGPUDescriptorHandleForHeapStart();
-            gpu.ptr += static_cast<UINT64>(hudSlot * 3) * inc;
-
-            ID3D12DescriptorHeap* heaps[] = { hudDiffHeap_ };
+            ID3D12DescriptorHeap* heaps[] = { auxHeap_ };
             cmdList_->SetDescriptorHeaps(1, heaps);
-            cmdList_->SetComputeRootSignature(hudDiffRootSig_);
-            cmdList_->SetPipelineState(hudDiffPso_);
+            cmdList_->SetComputeRootSignature(gunMaskRootSig_);
+            cmdList_->SetPipelineState(gunMaskPso_);
 
-            uint32_t rootConsts[4] {};
-            rootConsts[0] = width;
-            rootConsts[1] = height;
-            std::memcpy(&rootConsts[2], &config_.hudDiffThreshold, sizeof(float));
-            cmdList_->SetComputeRoot32BitConstants(0, 4, rootConsts, 0);
-            cmdList_->SetComputeRootDescriptorTable(1, gpu);
-            cmdList_->Dispatch((width + 7u) / 8u, (height + 7u) / 8u, 1u);
+            uint32_t maskConsts[4] {};
+            maskConsts[0] = d.width;
+            maskConsts[1] = d.height;
+            std::memcpy(&maskConsts[2], &nearestDepth, sizeof(float));
+            const float invFlag = depthInverted ? 1.0f : 0.0f;
+            std::memcpy(&maskConsts[3], &invFlag, sizeof(float));
+            D3D12_GPU_DESCRIPTOR_HANDLE maskGpu {};
+            maskGpu.ptr = heapGpuStart.ptr + static_cast<UINT64>(kMaskBaseDesc + depthSlot * 2) * descInc;
+            cmdList_->SetComputeRoot32BitConstants(0, 4, maskConsts, 0);
+            cmdList_->SetComputeRootDescriptorTable(1, maskGpu);
+            cmdList_->Dispatch((d.width + 7u) / 8u, (d.height + 7u) / 8u, 1u);
 
-            pushTransition(cmdList_, uiColorAlphaTex_, D3D12_RESOURCE_STATE_UNORDERED_ACCESS,
+            pushTransition(cmdList_, noWarpMaskTex_, D3D12_RESOURCE_STATE_UNORDERED_ACCESS,
                            D3D12_RESOURCE_STATE_NON_PIXEL_SHADER_RESOURCE);
-            uiMaskInSrvState_ = true;
-            hudlessForWarp = hl.tex;
+            noWarpMaskForEval = noWarpMaskTex_;
+            maskW = depthW ? depthW : d.width;
+            maskH = depthH ? depthH : d.height;
+            status_.gunMaskActive = true;
+        }
+    }
+
+    // HUD separation: COVER (+ APART under FG) on base frames, UNHUD on generated frames.
+    bool useHudPairThisFrame = false;
+    ID3D12Resource* colourForWarp = colourCopy_;
+    if (config_.useHudless && auxHeap_ && hudCoverPso_ && hudCoverRootSig_)
+    {
+        if (!fgPhase.isGenerated)
+        {
+            int hudSlot = -1;
+            if (hudlessRing_[snapSlot].valid && hudlessRing_[snapSlot].frameId == effectiveFrameId &&
+                hudlessRing_[snapSlot].tex)
+            {
+                hudSlot = static_cast<int>(snapSlot);
+            }
+            else if (fgPhase.multiplier == 1u && lastHudlessSlot_ >= 0 && hudlessRing_[lastHudlessSlot_].valid &&
+                     hudlessRing_[lastHudlessSlot_].tex)
+            {
+                hudSlot = lastHudlessSlot_;
+            }
+
+            bool validHudSlot = false;
+            if (hudSlot >= 0)
+            {
+                const HudlessSnapshot& hl = hudlessRing_[hudSlot];
+                const DXGI_FORMAT hlComparableFmt = makeReadableColorFormat(static_cast<DXGI_FORMAT>(hl.format));
+                validHudSlot = (hl.width == width && hl.height == height && hlComparableFmt == bbComparableFmt);
+            }
+
+            // Fallback for eValidUntilPresent HUD-less tags in 1x mode when no snapshot was taken earlier.
+            if (!validHudSlot && fgPhase.multiplier == 1u && taggedHudless_ &&
+                taggedHudlessLifecycle_ == kResourceLifecycleValidUntilPresent)
+            {
+                const D3D12_RESOURCE_DESC hlDesc = taggedHudless_->GetDesc();
+                const DXGI_FORMAT hlComparableFmt = makeReadableColorFormat(hlDesc.Format);
+                if (static_cast<uint32_t>(hlDesc.Width) == width && hlDesc.Height == height &&
+                    hlComparableFmt == bbComparableFmt)
+                {
+                    snapshotHudlessOnCmdList(cmdList_, effectiveFrameId, taggedHudless_, taggedHudlessState_);
+                    hudSlot = static_cast<int>(effectiveFrameId % kSnapshotSlots);
+                    validHudSlot = hudlessRing_[hudSlot].valid && hudlessRing_[hudSlot].tex != nullptr;
+                }
+            }
+
+            if (validHudSlot && hudSlot >= 0)
+            {
+                const HudlessSnapshot& hl = hudlessRing_[hudSlot];
+                if (uiMaskInSrvState_)
+                {
+                    pushTransition(cmdList_, uiColorAlphaTex_, D3D12_RESOURCE_STATE_NON_PIXEL_SHADER_RESOURCE,
+                                   D3D12_RESOURCE_STATE_UNORDERED_ACCESS);
+                    uiMaskInSrvState_ = false;
+                }
+
+                uint32_t rootConsts[4] { width, height, 0u, 0u };
+                ID3D12DescriptorHeap* heaps[] = { auxHeap_ };
+                cmdList_->SetDescriptorHeaps(1, heaps);
+
+                D3D12_GPU_DESCRIPTOR_HANDLE coverGpu {};
+                coverGpu.ptr = heapGpuStart.ptr + static_cast<UINT64>(kCoverBaseDesc + hudSlot * 3) * descInc;
+                cmdList_->SetComputeRootSignature(hudCoverRootSig_);
+                cmdList_->SetPipelineState(hudCoverPso_);
+                cmdList_->SetComputeRoot32BitConstants(0, 4, rootConsts, 0);
+                cmdList_->SetComputeRootDescriptorTable(1, coverGpu);
+                cmdList_->Dispatch((width + 7u) / 8u, (height + 7u) / 8u, 1u);
+
+                pushTransition(cmdList_, uiColorAlphaTex_, D3D12_RESOURCE_STATE_UNORDERED_ACCESS,
+                               D3D12_RESOURCE_STATE_NON_PIXEL_SHADER_RESOURCE);
+                uiMaskInSrvState_ = true;
+
+                if (fgPhase.multiplier >= 2u && fgApartPso_ && fgApartRootSig_)
+                {
+                    pushTransition(cmdList_, fgApartTex_, D3D12_RESOURCE_STATE_NON_PIXEL_SHADER_RESOURCE,
+                                   D3D12_RESOURCE_STATE_UNORDERED_ACCESS);
+                    D3D12_GPU_DESCRIPTOR_HANDLE apartGpu {};
+                    apartGpu.ptr = heapGpuStart.ptr + static_cast<UINT64>(kApartBaseDesc + hudSlot * 3) * descInc;
+                    cmdList_->SetComputeRootSignature(fgApartRootSig_);
+                    cmdList_->SetPipelineState(fgApartPso_);
+                    cmdList_->SetComputeRoot32BitConstants(0, 4, rootConsts, 0);
+                    cmdList_->SetComputeRootDescriptorTable(1, apartGpu);
+                    cmdList_->Dispatch((width + 7u) / 8u, (height + 7u) / 8u, 1u);
+                    pushTransition(cmdList_, fgApartTex_, D3D12_RESOURCE_STATE_UNORDERED_ACCESS,
+                                   D3D12_RESOURCE_STATE_NON_PIXEL_SHADER_RESOURCE);
+                    hasValidFgApart_ = true;
+                    fgApartFrameId_ = effectiveFrameId;
+                }
+
+                colourForWarp = hl.tex;
+                useHudPairThisFrame = true;
+            }
+        }
+        else if (hasValidFgApart_ && uiMaskInSrvState_ && fgUnhudPso_ && fgUnhudRootSig_ &&
+                 (effectiveFrameId - fgApartFrameId_) <= 4u)
+        {
+            pushTransition(cmdList_, fgSceneTex_, D3D12_RESOURCE_STATE_NON_PIXEL_SHADER_RESOURCE,
+                           D3D12_RESOURCE_STATE_UNORDERED_ACCESS);
+            uint32_t rootConsts[4] { width, height, 0u, 0u };
+            ID3D12DescriptorHeap* heaps[] = { auxHeap_ };
+            D3D12_GPU_DESCRIPTOR_HANDLE unhudGpu {};
+            unhudGpu.ptr = heapGpuStart.ptr + static_cast<UINT64>(kUnhudBaseDesc) * descInc;
+            cmdList_->SetDescriptorHeaps(1, heaps);
+            cmdList_->SetComputeRootSignature(fgUnhudRootSig_);
+            cmdList_->SetPipelineState(fgUnhudPso_);
+            cmdList_->SetComputeRoot32BitConstants(0, 4, rootConsts, 0);
+            cmdList_->SetComputeRootDescriptorTable(1, unhudGpu);
+            cmdList_->Dispatch((width + 7u) / 8u, (height + 7u) / 8u, 1u);
+            pushTransition(cmdList_, fgSceneTex_, D3D12_RESOURCE_STATE_UNORDERED_ACCESS,
+                           D3D12_RESOURCE_STATE_NON_PIXEL_SHADER_RESOURCE);
+            colourForWarp = fgSceneTex_;
             useHudPairThisFrame = true;
         }
     }
@@ -1021,22 +1397,22 @@ bool FrameWarpEngine::onBeforePresent(ID3D12CommandQueue* queue, ID3D12Resource*
     const uint64_t evalEndUs =
         (evalNowUs > fgPhase.targetEarlierUs) ? (evalNowUs - fgPhase.targetEarlierUs) : evalNowUs;
     const uint64_t evalStartUs =
-        CameraTracker::clampMouseWindowStartUs(baseMouseUs, evalEndUs, config_.maxMouseWindowMs);
-    rawInput_.ring().sumRange(evalStartUs, evalEndUs, pendingDx, pendingDy);
-    if (cameraTracker_.computeTargetCamera(sourceCam, pendingDx, pendingDy, config_, targetCam, yawDeltaDeg,
-                                           pitchDeltaDeg, pauseReason))
+        CameraTracker::clampMouseWindowStartUs(anchorMouseUs, evalEndUs, config_.maxMouseWindowMs);
+    int64_t evalAnchorMx = anchorMouseX;
+    int64_t evalAnchorMy = anchorMouseY;
+    if (!haveAnchorMouse || anchorMouseUs < evalStartUs)
+        rawInput_.ring().totalsAt(evalStartUs, evalAnchorMx, evalAnchorMy);
+    rawInput_.ring().totalsAt(evalEndUs, targetMouseX, targetMouseY);
+    anchorDx = static_cast<int32_t>(targetMouseX - evalAnchorMx);
+    anchorDy = static_cast<int32_t>(targetMouseY - evalAnchorMy);
+    if (cameraTracker_.computeTargetCameraFromAnchor(sourceCam, anchorCam, anchorDx, anchorDy, config_, targetCam,
+                                                     yawDeltaDeg, pitchDeltaDeg, pauseReason))
     {
         centeredTargetW2V = math::buildWorldToView(zeroPos, targetCam.right, targetCam.up, targetCam.fwd);
         math::buildLatewarpMatrixBuffer(matrixPayload, centeredTargetW2V, targetCam.viewToClip, centeredRenderedW2V,
                                         sourceCam.viewToClip);
     }
-    std::memcpy(matrixMappedPtr_, matrixPayload, sizeof(matrixPayload));
-
-    bool depthInverted = sourceCam.depthInverted;
-    if (config_.depthInvertedOverride == DepthInversionOverride::ForceNormal)
-        depthInverted = false;
-    else if (config_.depthInvertedOverride == DepthInversionOverride::ForceInverted)
-        depthInverted = true;
+    std::memcpy(slot.matrixMap, matrixPayload, sizeof(matrixPayload));
 
     const bool transitionDepth = usingLiveDepth && taggedDepthState_ != UINT32_MAX && taggedDepthState_ != 0u &&
                                  (taggedDepthState_ & D3D12_RESOURCE_STATE_NON_PIXEL_SHADER_RESOURCE) == 0u;
@@ -1045,10 +1421,13 @@ bool FrameWarpEngine::onBeforePresent(ID3D12CommandQueue* queue, ID3D12Resource*
         pushTransition(cmdList_, depthTex, depthOrigState, D3D12_RESOURCE_STATE_NON_PIXEL_SHADER_RESOURCE);
 
     LatewarpInputs inputs {};
-    inputs.colour = useHudPairThisFrame ? hudlessForWarp : colourCopy_;
+    inputs.colour = colourForWarp;
     inputs.backbuffer = useHudPairThisFrame ? colourCopy_ : nullptr;
     inputs.uiColorAlpha = useHudPairThisFrame ? uiColorAlphaTex_ : nullptr;
     inputs.depth = depthTex;
+    inputs.noWarpMask = noWarpMaskForEval;
+    inputs.maskWidth = maskW;
+    inputs.maskHeight = maskH;
     inputs.output = outputTex_;
     inputs.width = width;
     inputs.height = height;
@@ -1059,7 +1438,7 @@ bool FrameWarpEngine::onBeforePresent(ID3D12CommandQueue* queue, ID3D12Resource*
     inputs.renderedViewToClip = sourceCam.viewToClip.m;
     inputs.targetWorldToView = centeredTargetW2V.m;
     inputs.targetViewToClip = targetCam.viewToClip.m;
-    inputs.matrixBuffer = matrixBuffer_;
+    inputs.matrixBuffer = slot.matrixBuf;
 
     const bool evalOk = latewarp_.evaluate(cmdList_, inputs);
     status_.hudlessActive = useHudPairThisFrame;
@@ -1096,7 +1475,8 @@ bool FrameWarpEngine::onBeforePresent(ID3D12CommandQueue* queue, ID3D12Resource*
 
     ID3D12CommandList* lists[] = { cmdList_ };
     queue->ExecuteCommandLists(1, lists);
-    queue->Signal(fence_, ++fenceValue_);
+    slot.fenceValue = ++fenceValue_;
+    queue->Signal(fence_, slot.fenceValue);
 
     if (!evalOk)
     {

@@ -28,12 +28,13 @@ namespace reflex2
 {
 
 // High-level D3D12 in-place Frame Warp orchestrator for OptiScaler.
-// Hooks feed Streamline constants + resource tags, and onBeforePresent executes
+// Hooks feed Streamline constants, markers, and resource tags; onBeforePresent executes
 // NVIDIA Reflex 2 Frame Warp cleanly on the game's present queue before Present().
 class FrameWarpEngine
 {
   public:
     static constexpr uint32_t kSnapshotSlots = 4;
+    static constexpr uint32_t kPresentSlots = 4;
 
     FrameWarpEngine() = default;
     ~FrameWarpEngine();
@@ -77,6 +78,14 @@ class FrameWarpEngine
     RawMouseInput& rawInput() { return rawInput_; }
 
   private:
+    struct FrameSlot
+    {
+        ID3D12CommandAllocator* alloc = nullptr;
+        ID3D12Resource* matrixBuf = nullptr;
+        uint8_t* matrixMap = nullptr;
+        uint64_t fenceValue = 0;
+    };
+
     struct DepthSnapshot
     {
         ID3D12Resource* tex = nullptr;
@@ -107,18 +116,20 @@ class FrameWarpEngine
 
     bool ensureCommandObjects();
     bool ensureTextures(uint32_t width, uint32_t height, uint32_t dxgiFormat);
+    bool ensureGunMaskTexture(uint32_t width, uint32_t height);
     bool ensureDepthSnapshot(uint32_t slot, uint32_t width, uint32_t height, uint32_t readableFormat, uint32_t flags);
     bool ensureHudlessSnapshot(uint32_t slot, uint32_t width, uint32_t height, uint32_t rawFormat);
     void snapshotDepthOnCmdList(ID3D12GraphicsCommandList* cmdList, uint32_t frameId, ID3D12Resource* src,
                                 uint32_t srcW, uint32_t srcH, uint32_t srcState);
     void snapshotHudlessOnCmdList(ID3D12GraphicsCommandList* cmdList, uint32_t frameId, ID3D12Resource* src,
                                   uint32_t srcState);
-    void updateHudDiffSlotDescriptors(uint32_t slot);
-    void rebuildAllHudDiffDescriptors();
+    bool ensureAuxPipelines();
+    void updateAuxColorDescriptors(uint32_t slot);
+    void updateAuxUnhudDescriptors();
+    void updateAuxMaskDescriptors(uint32_t slot);
+    void rebuildAllAuxDescriptors();
     void retireResource(ID3D12Resource* res);
     void flushRetiredResources(bool forceAll);
-    bool ensureMatrixBuffer();
-    bool ensureHudDiffPipeline();
     void releaseD3D12Resources();
 
     CameraTracker cameraTracker_;
@@ -156,7 +167,7 @@ class FrameWarpEngine
     std::vector<RetiredResource> retiredResources_;
 
     ID3D12Device* device_ = nullptr;
-    ID3D12CommandAllocator* cmdAlloc_ = nullptr;
+    FrameSlot slots_[kPresentSlots] {};
     ID3D12GraphicsCommandList* cmdList_ = nullptr;
     ID3D12Fence* fence_ = nullptr;
     void* fenceEvent_ = nullptr;
@@ -164,18 +175,30 @@ class FrameWarpEngine
 
     ID3D12Resource* colourCopy_ = nullptr;
     ID3D12Resource* uiColorAlphaTex_ = nullptr;
+    ID3D12Resource* fgApartTex_ = nullptr;
+    ID3D12Resource* fgSceneTex_ = nullptr;
+    ID3D12Resource* noWarpMaskTex_ = nullptr;
     ID3D12Resource* outputTex_ = nullptr;
-    ID3D12Resource* matrixBuffer_ = nullptr;
-    uint8_t* matrixMappedPtr_ = nullptr;
 
-    ID3D12RootSignature* hudDiffRootSig_ = nullptr;
-    ID3D12PipelineState* hudDiffPso_ = nullptr;
-    ID3D12DescriptorHeap* hudDiffHeap_ = nullptr;
+    ID3D12RootSignature* hudCoverRootSig_ = nullptr;
+    ID3D12PipelineState* hudCoverPso_ = nullptr;
+    ID3D12RootSignature* gunMaskRootSig_ = nullptr;
+    ID3D12PipelineState* gunMaskPso_ = nullptr;
+    ID3D12RootSignature* fgApartRootSig_ = nullptr;
+    ID3D12PipelineState* fgApartPso_ = nullptr;
+    ID3D12RootSignature* fgUnhudRootSig_ = nullptr;
+    ID3D12PipelineState* fgUnhudPso_ = nullptr;
+    ID3D12DescriptorHeap* auxHeap_ = nullptr;
+
     bool uiMaskInSrvState_ = false;
+    bool hasValidFgApart_ = false;
+    uint32_t fgApartFrameId_ = 0;
 
     uint32_t texWidth_ = 0;
     uint32_t texHeight_ = 0;
     uint32_t texFormat_ = 0;
+    uint32_t maskTexWidth_ = 0;
+    uint32_t maskTexHeight_ = 0;
     bool initialized_ = false;
 };
 
