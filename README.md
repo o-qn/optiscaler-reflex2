@@ -14,8 +14,8 @@ All of the non-D3D12 code (matrix math, `Latewarp.MatrixBuffer` packing, Streaml
 
 Tested in Cyberpunk 2077 under Linux/Proton (`vkd3d-proton`) on RTX 3080 Ti:
 
-- 1x Frame Warp works with live pre-game mouse anchoring, automatic yaw/pitch sensitivity calibration, exact-frame depth and HUD-less snapshots (keeping the HUD still during warps), and a 0.75 m first-person viewmodel mask to keep weapons from smearing against the background.
-- Frame Generation (2x and higher) is experimental. `sl.dlss_g` presents asynchronously with variable queue depth relative to game-thread `ePresentStart` markers, so HUD separation stays disabled in FG mode and fast turns can still show phase drift or edge artifacts.
+- 1x Frame Warp works with live pre-game mouse anchoring, automatic yaw/pitch sensitivity calibration, exact-frame depth and HUD-less snapshots (with SDR, 10-bit HDR10 PQ, and FP16 linear scRGB normalization), a configurable first-person viewmodel mask (0.0 to 2.0 m, default 0.75 m), artificial Input Delay (0 to 30 ms) to soften edge smearing on fast turns, optional SM5.0 Edge Blur, and a Zoom Out debug projection mode for inspecting warped edges.
+- Frame Generation (2x and higher) is experimental. `FgTimingMode` supports `Auto`, `Original`, and `Spaced` cadence tracking, the 2x+ lock rides through single-frame stalls, and the host FG guard keeps 1x HUD-less and gun-mask passes from firing during active FG. Because `sl.dlss_g` presents asynchronously with variable queue depth relative to game-thread `ePresentStart` markers, fast turns can still show phase drift or edge artifacts.
 - At low base framerates (around 30 FPS), edge inpainting on fast mouse turns is noticeable because each frame covers a larger rotation angle.
 
 ## What you need
@@ -35,7 +35,7 @@ include/reflex2/
   framewarp_engine.h   D3D12 pre-Present Frame Warp coordinator
   *_cs_bytecode.h      Precompiled SM5.0 compute shader bytecodes (fxc)
 src/                   Implementations (portable core plus _WIN32 D3D12 and Raw Input code)
-shaders/               SM5.0 HLSL compute shaders (hud_diff_cs, gun_mask_cs, fg_apart_cs, fg_unhud_cs)
+shaders/               SM5.0 HLSL compute shaders (hud_diff_cs, gun_mask_cs, fg_apart_cs, fg_unhud_cs, edge_blur_cs)
 tests/                 Standalone C++20 unit tests
 ```
 
