@@ -9,9 +9,20 @@ cbuffer HudDiffParams : register(b0)
 {
     uint Width;
     uint Height;
-    float Reserved0;
+    float ColorMode; // 0 = 8-bit SDR UNORM, 1 = 10-bit HDR10 PQ UNORM, 2 = FP16 linear scRGB
     float Reserved1;
 };
+
+float3 normalizeColor(float3 c, float mode)
+{
+    if (mode > 1.5f)
+    {
+        // FP16 linear scRGB: monotonic Reinhard compression so highlights > 1.0 never clip.
+        const float3 pos = max(c, 0.0f);
+        return pos / (1.0f + pos);
+    }
+    return saturate(c);
+}
 
 [numthreads(8, 8, 1)]
 void main(uint3 dtid : SV_DispatchThreadID)
@@ -20,8 +31,8 @@ void main(uint3 dtid : SV_DispatchThreadID)
         return;
 
     const int2 coord = int2(dtid.xy);
-    const float3 b = saturate(BackbufferTex.Load(int3(coord, 0)).rgb);
-    const float3 h = saturate(HudlessTex.Load(int3(coord, 0)).rgb);
+    const float3 b = normalizeColor(BackbufferTex.Load(int3(coord, 0)).rgb, ColorMode);
+    const float3 h = normalizeColor(HudlessTex.Load(int3(coord, 0)).rgb, ColorMode);
 
     const float3 lit = (b - h) / max(1.0f - h, 1.0f / 255.0f);
     const float3 dimmed = (h - b) / max(h, 1.0f / 255.0f);
@@ -29,7 +40,10 @@ void main(uint3 dtid : SV_DispatchThreadID)
 
     const float3 apart = abs(b - h);
     const float gap = max(apart.r, max(apart.g, apart.b));
-    const float a = saturate(max(each.r, max(each.g, each.b))) * smoothstep(1.5f / 255.0f, 4.0f / 255.0f, gap);
+    const bool isPq10 = (ColorMode > 0.5f && ColorMode < 1.5f);
+    const float lo = isPq10 ? (2.0f / 1023.0f) : (1.5f / 255.0f);
+    const float hi = isPq10 ? (8.0f / 1023.0f) : (4.0f / 255.0f);
+    const float a = saturate(max(each.r, max(each.g, each.b))) * smoothstep(lo, hi, gap);
 
     UiColorAlphaOut[coord] = float4(0.0f, 0.0f, 0.0f, a);
 }
