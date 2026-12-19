@@ -112,6 +112,29 @@ bool test4xCadence()
         }
         prevEarlierUs = p.targetEarlierUs;
     }
+
+    // One full extra 4x cycle should mark cadence steady, then a dropped frame (3 presents) resets isSteady.
+    for (uint32_t k = 0; k < 4; ++k)
+    {
+        const FgPresentPhase p = tracker.observePresent(5, ts);
+        ts += 4000;
+        if (!p.isSteady)
+        {
+            std::fprintf(stderr, "4x cadence should be steady at frame 5 subframe %u\n", k);
+            return false;
+        }
+    }
+    for (uint32_t k = 0; k < 3; ++k)
+    {
+        tracker.observePresent(6, ts);
+        ts += 4000;
+    }
+    const FgPresentPhase afterDrop = tracker.observePresent(7, ts);
+    if (afterDrop.isSteady)
+    {
+        std::fprintf(stderr, "isSteady should reset to false after a dropped FG cycle\n");
+        return false;
+    }
     return true;
 }
 
