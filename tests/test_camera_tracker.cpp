@@ -29,21 +29,38 @@ CameraConstants makeCam(uint32_t frameId, float yawDeg, float pitchDeg)
 bool testRingLookupAndFallback()
 {
     CameraTracker tracker;
-    for (uint32_t f = 100; f < 120; ++f)
+    for (uint32_t f = 100; f < 140; ++f)
         tracker.recordCamera(makeCam(f, static_cast<float>(f), 0.0f));
 
     CameraConstants found {};
     bool exact = false;
-    if (!tracker.findCamera(115, found, &exact) || found.frameId != 115 || !exact)
+    if (!tracker.findCamera(135, found, &exact) || found.frameId != 135 || !exact)
     {
         std::fprintf(stderr, "failed exact frameId lookup\n");
         return false;
     }
 
-    // Frame 100 was evicted (ring size 16): should fall back to latest (119) with exact=false.
-    if (!tracker.findCamera(100, found, &exact) || found.frameId != 119 || exact)
+    // Frame 100 was evicted (ring size 32): should fall back to latest (139) with exact=false.
+    if (!tracker.findCamera(100, found, &exact) || found.frameId != 139 || exact)
     {
         std::fprintf(stderr, "failed fallback to latest camera (got %u, exact=%d)\n", found.frameId, exact ? 1 : 0);
+        return false;
+    }
+
+    // Exact pair lookup must return (N-1, N) even when N+1 and N+2 are already queued.
+    CameraConstants prev {};
+    CameraConstants cur {};
+    if (!tracker.findCameraPair(137, prev, cur) || prev.frameId != 136 || cur.frameId != 137)
+    {
+        std::fprintf(stderr, "findCameraPair(137) failed: got (%u, %u) expected (136, 137)\n", prev.frameId,
+                     cur.frameId);
+        return false;
+    }
+
+    // Missing N-1 (frame 107 is evicted, 108 is oldest present) must fail cleanly.
+    if (tracker.findCameraPair(108, prev, cur))
+    {
+        std::fprintf(stderr, "findCameraPair(108) should fail when frame 107 is evicted\n");
         return false;
     }
     return true;
@@ -52,15 +69,16 @@ bool testRingLookupAndFallback()
 bool testSimulationStartAndMouseWindowClamp()
 {
     CameraTracker tracker;
-    tracker.recordSimulationStart(42, 100000, 10, -4, true);
-    tracker.recordSimulationStart(43, 116667, 15, -2, true);
+    tracker.recordSimulationStart(42, 100000, 10, -4, true, 77);
+    tracker.recordSimulationStart(43, 116667, 15, -2, true, 81);
 
     uint64_t simTs = 0;
     int64_t mx = 0;
     int64_t my = 0;
     bool hasMouse = false;
-    if (!tracker.findSimulationStart(42, simTs, &mx, &my, &hasMouse) || simTs != 100000 || mx != 10 || my != -4 ||
-        !hasMouse)
+    uint64_t mouseSeq = 0;
+    if (!tracker.findSimulationStart(42, simTs, &mx, &my, &hasMouse, &mouseSeq) || simTs != 100000 || mx != 10 ||
+        my != -4 || !hasMouse || mouseSeq != 77)
     {
         std::fprintf(stderr, "failed simulation start lookup for frame 42\n");
         return false;

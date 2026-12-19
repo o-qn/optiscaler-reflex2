@@ -46,20 +46,21 @@ void CameraTracker::recordCamera(const CameraConstants& cam)
 }
 
 void CameraTracker::recordSimulationStart(uint32_t frameId, uint64_t timestampUs, int64_t mouseX, int64_t mouseY,
-                                          bool hasMouse)
+                                          bool hasMouse, uint64_t mouseSeq)
 {
     if (timestampUs == 0)
         return;
 
     std::scoped_lock lock(mutex_);
-    simStartRing_[simStartWriteIndex_] = SimStartEntry { frameId, timestampUs, mouseX, mouseY, hasMouse, true };
+    simStartRing_[simStartWriteIndex_] =
+        SimStartEntry { frameId, timestampUs, mouseX, mouseY, mouseSeq, hasMouse, true };
     simStartWriteIndex_ = (simStartWriteIndex_ + 1) % kSimStartRingSize;
     if (simStartCount_ < kSimStartRingSize)
         ++simStartCount_;
 }
 
 bool CameraTracker::findSimulationStart(uint32_t frameId, uint64_t& outTimestampUs, int64_t* outMouseX,
-                                        int64_t* outMouseY, bool* outHasMouse) const
+                                        int64_t* outMouseY, bool* outHasMouse, uint64_t* outMouseSeq) const
 {
     outTimestampUs = 0;
     if (outMouseX)
@@ -68,6 +69,8 @@ bool CameraTracker::findSimulationStart(uint32_t frameId, uint64_t& outTimestamp
         *outMouseY = 0;
     if (outHasMouse)
         *outHasMouse = false;
+    if (outMouseSeq)
+        *outMouseSeq = 0;
 
     std::scoped_lock lock(mutex_);
     for (size_t i = 0; i < simStartCount_; ++i)
@@ -82,6 +85,8 @@ bool CameraTracker::findSimulationStart(uint32_t frameId, uint64_t& outTimestamp
                 *outMouseY = simStartRing_[idx].mouseY;
             if (outHasMouse)
                 *outHasMouse = simStartRing_[idx].hasMouse;
+            if (outMouseSeq)
+                *outMouseSeq = simStartRing_[idx].mouseSeq;
             return true;
         }
     }
@@ -125,6 +130,37 @@ bool CameraTracker::findCamera(uint32_t frameId, CameraConstants& outCam, bool* 
     {
         outCam = ring_[latestIdx];
         return true;
+    }
+    return false;
+}
+
+bool CameraTracker::findCameraPair(uint32_t frameId, CameraConstants& outPrev, CameraConstants& outCur) const
+{
+    if (frameId == 0)
+        return false;
+
+    std::scoped_lock lock(mutex_);
+    bool foundPrev = false;
+    bool foundCur = false;
+    const uint32_t prevFrameId = frameId - 1u;
+
+    for (size_t i = 0; i < count_; ++i)
+    {
+        const size_t idx = (writeIndex_ + kRingSize - 1 - i) % kRingSize;
+        if (!ring_[idx].valid)
+            continue;
+        if (!foundCur && ring_[idx].frameId == frameId)
+        {
+            outCur = ring_[idx];
+            foundCur = true;
+        }
+        else if (!foundPrev && ring_[idx].frameId == prevFrameId)
+        {
+            outPrev = ring_[idx];
+            foundPrev = true;
+        }
+        if (foundCur && foundPrev)
+            return true;
     }
     return false;
 }

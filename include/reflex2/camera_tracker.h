@@ -12,8 +12,8 @@ namespace reflex2
 class CameraTracker
 {
   public:
-    static constexpr size_t kRingSize = 16;
-    static constexpr size_t kSimStartRingSize = 32;
+    static constexpr size_t kRingSize = 32;
+    static constexpr size_t kSimStartRingSize = 64;
     static constexpr size_t kCalibWindowSize = 15;
     static constexpr int kTrustOn = 3;
     static constexpr int kTrustMax = 12;
@@ -23,15 +23,17 @@ class CameraTracker
 
     void recordCamera(const CameraConstants& cam);
     void recordSimulationStart(uint32_t frameId, uint64_t timestampUs, int64_t mouseX = 0, int64_t mouseY = 0,
-                               bool hasMouse = false);
+                               bool hasMouse = false, uint64_t mouseSeq = 0);
     bool findSimulationStart(uint32_t frameId, uint64_t& outTimestampUs, int64_t* outMouseX = nullptr,
-                             int64_t* outMouseY = nullptr, bool* outHasMouse = nullptr) const;
+                             int64_t* outMouseY = nullptr, bool* outHasMouse = nullptr,
+                             uint64_t* outMouseSeq = nullptr) const;
 
     // Clamps mouse integration lookback start timestamp so queued/stalled frames never overshoot.
     static uint64_t clampMouseWindowStartUs(uint64_t frameTimestampUs, uint64_t targetEndUs, float maxWindowMs);
 
     // Finds the camera matching frameId if present, otherwise returns the latest valid camera.
     bool findCamera(uint32_t frameId, CameraConstants& outCam, bool* outExactMatch = nullptr) const;
+    bool findCameraPair(uint32_t frameId, CameraConstants& outPrev, CameraConstants& outCur) const;
     bool latestCamera(CameraConstants& outCam) const;
     bool latestTwoCameras(CameraConstants& outPrev, CameraConstants& outCur) const;
 
@@ -76,6 +78,7 @@ class CameraTracker
         uint64_t timestampUs = 0;
         int64_t mouseX = 0;
         int64_t mouseY = 0;
+        uint64_t mouseSeq = 0;
         bool hasMouse = false;
         bool valid = false;
     };
