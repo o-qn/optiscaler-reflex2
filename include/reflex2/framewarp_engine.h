@@ -55,6 +55,7 @@ class FrameWarpEngine
     void setConfig(const WarpConfig& cfg);
     WarpConfig config() const;
     WarpStatus status() const;
+    void setHostFrameGenActive(bool active);
 
     // Called from Streamline slSetConstants hook.
     void onStreamlineConstants(const CameraConstants& cam);
@@ -120,6 +121,7 @@ class FrameWarpEngine
     bool ensureCommandObjects();
     bool ensureTextures(uint32_t width, uint32_t height, uint32_t dxgiFormat);
     bool ensureGunMaskTexture(uint32_t width, uint32_t height);
+    bool ensureEdgeBlurTexture(uint32_t width, uint32_t height, uint32_t dxgiFormat);
     bool ensureDepthSnapshot(uint32_t slot, uint32_t width, uint32_t height, uint32_t readableFormat, uint32_t flags);
     bool ensureHudlessSnapshot(uint32_t slot, uint32_t width, uint32_t height, uint32_t rawFormat);
     void snapshotDepthOnCmdList(ID3D12GraphicsCommandList* cmdList, uint32_t frameId, ID3D12Resource* src,
@@ -130,6 +132,7 @@ class FrameWarpEngine
     void updateAuxColorDescriptors(uint32_t slot);
     void updateAuxUnhudDescriptors();
     void updateAuxMaskDescriptors(uint32_t slot);
+    void updateAuxEdgeBlurDescriptors();
     void rebuildAllAuxDescriptors();
     void retireResource(ID3D12Resource* res);
     void flushRetiredResources(bool forceAll);
@@ -185,6 +188,7 @@ class FrameWarpEngine
     ID3D12Resource* fgApartTex_ = nullptr;
     ID3D12Resource* fgSceneTex_ = nullptr;
     ID3D12Resource* noWarpMaskTex_ = nullptr;
+    ID3D12Resource* edgeBlurTex_ = nullptr;
     ID3D12Resource* outputTex_ = nullptr;
 
     ID3D12RootSignature* hudCoverRootSig_ = nullptr;
@@ -195,6 +199,8 @@ class FrameWarpEngine
     ID3D12PipelineState* fgApartPso_ = nullptr;
     ID3D12RootSignature* fgUnhudRootSig_ = nullptr;
     ID3D12PipelineState* fgUnhudPso_ = nullptr;
+    ID3D12RootSignature* edgeBlurRootSig_ = nullptr;
+    ID3D12PipelineState* edgeBlurPso_ = nullptr;
     ID3D12DescriptorHeap* auxHeap_ = nullptr;
 
     bool uiMaskInSrvState_ = false;
@@ -204,8 +210,14 @@ class FrameWarpEngine
     uint32_t texWidth_ = 0;
     uint32_t texHeight_ = 0;
     uint32_t texFormat_ = 0;
+    uint32_t edgeBlurW_ = 0;
+    uint32_t edgeBlurH_ = 0;
+    uint32_t edgeBlurFormat_ = 0;
     uint32_t maskTexWidth_ = 0;
     uint32_t maskTexHeight_ = 0;
+    float turnLatencyEmaMs_ = 0.0f;
+    float nativeLatencyEmaMs_ = 0.0f;
+    std::atomic<bool> hostFgActive_ { false };
     std::atomic<bool> liveMouseActive_ { false };
     bool initialized_ = false;
 };
