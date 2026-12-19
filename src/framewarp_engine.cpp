@@ -286,6 +286,7 @@ void FrameWarpEngine::shutdown()
     uiMaskInSrvState_ = false;
     hasValidFgApart_ = false;
     fgApartFrameId_ = 0;
+    liveMouseActive_.store(false, std::memory_order_release);
     device_ = nullptr;
     initialized_ = false;
     status_ = WarpStatus {};
@@ -311,6 +312,7 @@ WarpStatus FrameWarpEngine::status() const
     out.measuredPitchDegPerCount = cameraTracker_.measuredPitchDegPerCount();
     out.yawTrusted = cameraTracker_.isYawTrusted();
     out.pitchTrusted = cameraTracker_.isPitchTrusted();
+    out.liveMouseActive = liveMouseActive_.load(std::memory_order_acquire);
     out.featureCreated = latewarp_.hasFeature();
     out.outputWidth = latewarp_.outputWidth();
     out.outputHeight = latewarp_.outputHeight();
@@ -321,8 +323,21 @@ void FrameWarpEngine::onRawMouseDelta(int32_t dx, int32_t dy)
 {
     if (dx == 0 && dy == 0)
         return;
-    rawInput_.ring().push(dx, dy, RawMouseInput::nowUs());
+    const uint64_t seq = rawInput_.ring().push(dx, dy, RawMouseInput::nowUs());
+    rawInput_.ring().markConsumed(seq);
 }
+
+uint64_t FrameWarpEngine::onRawMouseArrived(int32_t dx, int32_t dy)
+{
+    liveMouseActive_.store(true, std::memory_order_release);
+    if (dx == 0 && dy == 0)
+        return rawInput_.ring().currentSeq();
+    return rawInput_.ring().push(dx, dy, RawMouseInput::nowUs());
+}
+
+void FrameWarpEngine::onRawMouseConsumed(uint64_t seq) { rawInput_.ring().markConsumed(seq); }
+
+uint64_t FrameWarpEngine::currentRawMouseSeq() const { return rawInput_.ring().currentSeq(); }
 
 void FrameWarpEngine::onStreamlineConstants(const CameraConstants& cam)
 {
@@ -370,8 +385,17 @@ void FrameWarpEngine::onSimulationStart(uint32_t frameId)
 {
     int64_t mx = 0;
     int64_t my = 0;
-    rawInput_.ring().currentTotals(mx, my);
-    cameraTracker_.recordSimulationStart(frameId, RawMouseInput::nowUs(), mx, my, true);
+    uint64_t seq = 0;
+    if (liveMouseActive_.load(std::memory_order_acquire))
+    {
+        rawInput_.ring().consumedSnapshot(seq, mx, my);
+    }
+    else
+    {
+        rawInput_.ring().currentTotals(mx, my);
+        seq = rawInput_.ring().currentSeq();
+    }
+    cameraTracker_.recordSimulationStart(frameId, RawMouseInput::nowUs(), mx, my, true, seq);
 }
 
 void FrameWarpEngine::onPresentStart(uint32_t frameId)
@@ -1069,12 +1093,17 @@ bool FrameWarpEngine::onBeforePresent(ID3D12CommandQueue* queue, ID3D12Resource*
     const uint32_t effectiveFrameId = hasPresentingFrameId_ ? presentingFrameId_ : frameId;
 
     CameraConstants renderedCam {};
-    if (!cameraTracker_.findCamera(effectiveFrameId, renderedCam, nullptr))
+    bool exactCamMatch = false;
+    if (!cameraTracker_.findCamera(effectiveFrameId, renderedCam, &exactCamMatch) ||
+        (hasPresentingFrameId_ && !exactCamMatch))
     {
         status_.pausedReason = WarpPauseReason::NoCameraConstants;
         ++status_.skippedFrames;
         return false;
     }
+
+    const bool liveMouse = liveMouseActive_.load(std::memory_order_acquire);
+    status_.liveMouseActive = liveMouse;
 
     CameraConstants latestCam = renderedCam;
     cameraTracker_.latestCamera(latestCam);
@@ -1127,47 +1156,102 @@ bool FrameWarpEngine::onBeforePresent(ID3D12CommandQueue* queue, ID3D12Resource*
     CameraConstants sourceCam = renderedCam;
     if (fgPhase.isGenerated)
     {
+        if (!liveMouse)
+        {
+            status_.pausedReason = WarpPauseReason::NoCameraConstants;
+            ++status_.skippedFrames;
+            return false;
+        }
+
         CameraConstants prevCam {};
         CameraConstants curCam {};
-        if (cameraTracker_.latestTwoCameras(prevCam, curCam))
-            sourceCam = interpolateCamera(prevCam, curCam, fgPhase.phaseT);
-        else
-            sourceCam = latestCam;
+        if (!cameraTracker_.findCameraPair(effectiveFrameId, prevCam, curCam))
+        {
+            status_.pausedReason = WarpPauseReason::NoCameraConstants;
+            ++status_.skippedFrames;
+            return false;
+        }
+
+        const float fwdDot = math::vec3Dot(math::vec3Normalize(prevCam.fwd), math::vec3Normalize(curCam.fwd));
+        if (fwdDot <= 0.8f)
+        {
+            status_.pausedReason = WarpPauseReason::NoCameraConstants;
+            ++status_.skippedFrames;
+            return false;
+        }
+
+        sourceCam = interpolateCamera(prevCam, curCam, fgPhase.phaseT);
     }
 
-    // Determine anchor mouse totals and capped target mouse totals.
+    // Determine anchor mouse totals and floored target mouse totals.
     uint64_t anchorMouseUs = anchorCam.timestampUs;
     int64_t anchorMouseX = 0;
     int64_t anchorMouseY = 0;
+    uint64_t anchorMouseSeq = 0;
     bool haveAnchorMouse = false;
     {
         uint64_t simUs = 0;
         int64_t simMx = 0;
         int64_t simMy = 0;
+        uint64_t simSeq = 0;
         bool simHasM = false;
-        if (cameraTracker_.findSimulationStart(anchorCam.frameId, simUs, &simMx, &simMy, &simHasM))
+        if (cameraTracker_.findSimulationStart(anchorCam.frameId, simUs, &simMx, &simMy, &simHasM, &simSeq))
         {
             anchorMouseUs = simUs;
             if (simHasM)
             {
                 anchorMouseX = simMx;
                 anchorMouseY = simMy;
+                anchorMouseSeq = simSeq;
                 haveAnchorMouse = true;
             }
         }
     }
 
-    const uint64_t targetEndUs =
-        (presentNowUs > fgPhase.targetEarlierUs) ? (presentNowUs - fgPhase.targetEarlierUs) : presentNowUs;
-    const uint64_t windowStartUs =
-        CameraTracker::clampMouseWindowStartUs(anchorMouseUs, targetEndUs, config_.maxMouseWindowMs);
-
-    if (!haveAnchorMouse || anchorMouseUs < windowStartUs)
-        rawInput_.ring().totalsAt(windowStartUs, anchorMouseX, anchorMouseY);
-
     int64_t targetMouseX = 0;
     int64_t targetMouseY = 0;
-    rawInput_.ring().totalsAt(targetEndUs, targetMouseX, targetMouseY);
+    uint64_t targetEndUs =
+        (presentNowUs > fgPhase.targetEarlierUs) ? (presentNowUs - fgPhase.targetEarlierUs) : presentNowUs;
+
+    if (haveAnchorMouse)
+    {
+        if (presentNowUs > anchorMouseUs && (presentNowUs - anchorMouseUs) > 150000ull)
+        {
+            status_.pausedReason = WarpPauseReason::NoCameraConstants;
+            ++status_.skippedFrames;
+            return false;
+        }
+
+        uint64_t floorSeq = anchorMouseSeq;
+        uint64_t floorUs = anchorMouseUs;
+        if (fgPhase.isGenerated && effectiveFrameId > 0)
+        {
+            uint64_t prevSimUs = 0;
+            int64_t prevMx = 0;
+            int64_t prevMy = 0;
+            uint64_t prevSeq = 0;
+            bool prevHasM = false;
+            if (cameraTracker_.findSimulationStart(effectiveFrameId - 1u, prevSimUs, &prevMx, &prevMy, &prevHasM,
+                                                   &prevSeq) &&
+                prevHasM && prevSeq <= anchorMouseSeq && prevSimUs <= anchorMouseUs)
+            {
+                floorSeq = prevSeq;
+                floorUs = prevSimUs + ((anchorMouseUs - prevSimUs) * static_cast<uint64_t>(fgPhase.subIndex + 1u)) /
+                                          static_cast<uint64_t>(fgPhase.multiplier);
+            }
+        }
+
+        if (targetEndUs < floorUs)
+            targetEndUs = floorUs;
+        rawInput_.ring().totalsAt(targetEndUs, floorSeq, targetMouseX, targetMouseY);
+    }
+    else
+    {
+        const uint64_t windowStartUs =
+            CameraTracker::clampMouseWindowStartUs(anchorMouseUs, targetEndUs, config_.maxMouseWindowMs);
+        rawInput_.ring().totalsAt(windowStartUs, 0, anchorMouseX, anchorMouseY);
+        rawInput_.ring().totalsAt(targetEndUs, 0, targetMouseX, targetMouseY);
+    }
 
     int32_t anchorDx = static_cast<int32_t>(targetMouseX - anchorMouseX);
     int32_t anchorDy = static_cast<int32_t>(targetMouseY - anchorMouseY);

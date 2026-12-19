@@ -95,6 +95,7 @@ struct WarpStatus
     bool usingDepthSnapshot = false;
     bool yawTrusted = false;
     bool pitchTrusted = false;
+    bool liveMouseActive = false;
 
     float measuredYawDegPerCount = 0.0f;
     float measuredPitchDegPerCount = 0.0f;

@@ -48,6 +48,9 @@ class FrameWarpEngine
     bool isInitialized() const;
 
     void onRawMouseDelta(int32_t dx, int32_t dy);
+    uint64_t onRawMouseArrived(int32_t dx, int32_t dy);
+    void onRawMouseConsumed(uint64_t seq);
+    uint64_t currentRawMouseSeq() const;
 
     void setConfig(const WarpConfig& cfg);
     WarpConfig config() const;
@@ -199,6 +202,7 @@ class FrameWarpEngine
     uint32_t texFormat_ = 0;
     uint32_t maskTexWidth_ = 0;
     uint32_t maskTexHeight_ = 0;
+    std::atomic<bool> liveMouseActive_ { false };
     bool initialized_ = false;
 };
 
