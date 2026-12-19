@@ -25,6 +25,7 @@ void FgCadenceTracker::reset()
     lastPresentUs_ = 0;
     lastFrameStartUs_ = 0;
     baseFrameUs_ = 16667;
+    cycleSpanUs_ = 0;
     pendingMult_ = 1;
     pendingMatchStreak_ = 0;
     confirmedMult_ = 1;
@@ -42,6 +43,7 @@ FgPresentPhase FgCadenceTracker::observePresent(uint32_t latestCameraFrameId, ui
         lastPresentUs_ = timestampUs;
         lastFrameStartUs_ = timestampUs;
         baseFrameUs_ = 16667;
+        cycleSpanUs_ = 0;
         pendingMult_ = 1;
         pendingMatchStreak_ = 0;
         confirmedMult_ = 1;
@@ -49,10 +51,16 @@ FgPresentPhase FgCadenceTracker::observePresent(uint32_t latestCameraFrameId, ui
         return FgPresentPhase { 1u, 0u, 1.0f, false, false, 0u };
     }
 
+    const uint64_t prevPresentUs = lastPresentUs_;
     lastPresentUs_ = timestampUs;
 
     if (latestCameraFrameId != currentFrameId_)
     {
+        if (cycleCount_ > 1u && prevPresentUs >= lastFrameStartUs_)
+        {
+            const uint64_t rawSpan = std::clamp<uint64_t>(prevPresentUs - lastFrameStartUs_, 0ull, 100000ull);
+            cycleSpanUs_ = (cycleSpanUs_ == 0ull) ? rawSpan : (cycleSpanUs_ * 3ull + rawSpan) / 4ull;
+        }
         if (lastFrameStartUs_ != 0 && timestampUs > lastFrameStartUs_)
         {
             const uint64_t dt = std::clamp<uint64_t>(timestampUs - lastFrameStartUs_, 2000ull, 100000ull);
@@ -68,6 +76,8 @@ FgPresentPhase FgCadenceTracker::observePresent(uint32_t latestCameraFrameId, ui
 
         if (completedCount == 1u)
         {
+            if (confirmedMult_ != 1u)
+                cycleSpanUs_ = 0ull;
             confirmedMult_ = 1u;
             pendingMult_ = 1u;
             pendingMatchStreak_ = 0;
@@ -85,7 +95,10 @@ FgPresentPhase FgCadenceTracker::observePresent(uint32_t latestCameraFrameId, ui
             if (pendingMatchStreak_ >= 2)
             {
                 if (confirmedMult_ != pendingMult_)
+                {
                     steadyCycles_ = 1u;
+                    cycleSpanUs_ = 0ull;
+                }
                 confirmedMult_ = pendingMult_;
             }
         }
@@ -106,9 +119,13 @@ FgPresentPhase FgCadenceTracker::observePresent(uint32_t latestCameraFrameId, ui
     const uint32_t subIndex = std::min(cycleCount_ - 1u, confirmedMult_ - 1u);
     const float phaseT = std::clamp(static_cast<float>(subIndex + 1u) / static_cast<float>(confirmedMult_), 0.0f, 1.0f);
     const bool isGenerated = (subIndex + 1u) < confirmedMult_;
+    const uint64_t idealSpanUs =
+        (baseFrameUs_ * static_cast<uint64_t>(confirmedMult_ - 1u)) / static_cast<uint64_t>(confirmedMult_);
+    const uint64_t clampedSpanUs = std::min(cycleSpanUs_, idealSpanUs);
+    const uint64_t unspacedSpanUs = idealSpanUs - clampedSpanUs;
     const uint64_t targetEarlierUs = isGenerated
-                                         ? (baseFrameUs_ * static_cast<uint64_t>(confirmedMult_ - 1u - subIndex)) /
-                                               static_cast<uint64_t>(confirmedMult_)
+                                         ? (unspacedSpanUs * static_cast<uint64_t>(confirmedMult_ - 1u - subIndex)) /
+                                               static_cast<uint64_t>(confirmedMult_ - 1u)
                                          : 0ull;
 
     return FgPresentPhase { confirmedMult_, subIndex, phaseT, isGenerated, isSteady, targetEarlierUs };

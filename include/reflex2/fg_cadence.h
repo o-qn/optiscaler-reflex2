@@ -31,6 +31,7 @@ class FgCadenceTracker
 
     uint32_t confirmedMultiplier() const { return confirmedMult_; }
     uint64_t baseFrameIntervalUs() const { return baseFrameUs_; }
+    uint64_t cycleSpanUs() const { return cycleSpanUs_; }
 
   private:
     bool initialized_ = false;
@@ -39,6 +40,7 @@ class FgCadenceTracker
     uint64_t lastPresentUs_ = 0;
     uint64_t lastFrameStartUs_ = 0;
     uint64_t baseFrameUs_ = 16667;
+    uint64_t cycleSpanUs_ = 0;
 
     uint32_t pendingMult_ = 1;
     uint32_t pendingMatchStreak_ = 0;

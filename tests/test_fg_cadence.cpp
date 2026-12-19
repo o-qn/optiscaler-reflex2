@@ -74,12 +74,13 @@ bool test4xCadence()
 {
     FgCadenceTracker tracker;
     uint64_t ts = 10000;
+    // Burst 4x presents: subframes arrive ~200us apart, followed by the rest of the 16ms frame.
     for (uint32_t f = 1; f <= 3; ++f)
     {
         for (int k = 0; k < 4; ++k)
         {
             tracker.observePresent(f, ts);
-            ts += 4000;
+            ts += (k < 3) ? 200 : 15400;
         }
     }
 
@@ -88,7 +89,7 @@ bool test4xCadence()
     for (uint32_t k = 0; k < 4; ++k)
     {
         const FgPresentPhase p = tracker.observePresent(4, ts);
-        ts += 4000;
+        ts += (k < 3) ? 200 : 15400;
         const bool wantGen = (k < 3);
         if (p.multiplier != 4 || p.subIndex != k || p.isGenerated != wantGen ||
             std::fabs(p.phaseT - expectedT[k]) > 1e-4f)
@@ -99,7 +100,7 @@ bool test4xCadence()
         }
         if (wantGen && (p.targetEarlierUs == 0 || p.targetEarlierUs >= prevEarlierUs))
         {
-            std::fprintf(stderr, "4x targetEarlierUs[%u] did not decrease monotonically: %llu (prev %llu)\n", k,
+            std::fprintf(stderr, "4x burst targetEarlierUs[%u] did not decrease monotonically: %llu (prev %llu)\n", k,
                          static_cast<unsigned long long>(p.targetEarlierUs),
                          static_cast<unsigned long long>(prevEarlierUs));
             return false;
@@ -117,7 +118,7 @@ bool test4xCadence()
     for (uint32_t k = 0; k < 4; ++k)
     {
         const FgPresentPhase p = tracker.observePresent(5, ts);
-        ts += 4000;
+        ts += (k < 3) ? 200 : 15400;
         if (!p.isSteady)
         {
             std::fprintf(stderr, "4x cadence should be steady at frame 5 subframe %u\n", k);
@@ -133,6 +134,65 @@ bool test4xCadence()
     if (afterDrop.isSteady)
     {
         std::fprintf(stderr, "isSteady should reset to false after a dropped FG cycle\n");
+        return false;
+    }
+    return true;
+}
+
+bool testBurstVsPacedTargetEarlierUs()
+{
+    // Burst 2x (subframes 200us apart within 16ms base frame) -> targetEarlierUs ≈ 7.8ms.
+    FgCadenceTracker burst;
+    uint64_t ts = 10000;
+    for (uint32_t f = 1; f <= 12; ++f)
+    {
+        burst.observePresent(f, ts);
+        ts += 200;
+        burst.observePresent(f, ts);
+        ts += 15800;
+    }
+    const FgPresentPhase burstGen = burst.observePresent(13, ts);
+    if (burstGen.targetEarlierUs < 7000 || burstGen.targetEarlierUs > 8600)
+    {
+        std::fprintf(stderr, "2x burst targetEarlierUs out of expected range: %llu\n",
+                     static_cast<unsigned long long>(burstGen.targetEarlierUs));
+        return false;
+    }
+
+    // Paced 2x (evenly spaced 8ms apart within 16ms base frame) -> targetEarlierUs converges to ~0.
+    FgCadenceTracker paced2x;
+    ts = 10000;
+    for (uint32_t f = 1; f <= 12; ++f)
+    {
+        paced2x.observePresent(f, ts);
+        ts += 8000;
+        paced2x.observePresent(f, ts);
+        ts += 8000;
+    }
+    const FgPresentPhase paced2xGen = paced2x.observePresent(13, ts);
+    if (paced2xGen.targetEarlierUs > 500)
+    {
+        std::fprintf(stderr, "2x paced targetEarlierUs should converge near 0, got %llu\n",
+                     static_cast<unsigned long long>(paced2xGen.targetEarlierUs));
+        return false;
+    }
+
+    // Paced 4x (evenly spaced 4ms apart within 16ms base frame) -> targetEarlierUs converges to ~0.
+    FgCadenceTracker paced4x;
+    ts = 10000;
+    for (uint32_t f = 1; f <= 16; ++f)
+    {
+        for (int k = 0; k < 4; ++k)
+        {
+            paced4x.observePresent(f, ts);
+            ts += 4000;
+        }
+    }
+    const FgPresentPhase paced4xGen = paced4x.observePresent(17, ts);
+    if (paced4xGen.targetEarlierUs > 500)
+    {
+        std::fprintf(stderr, "4x paced targetEarlierUs should converge near 0, got %llu\n",
+                     static_cast<unsigned long long>(paced4xGen.targetEarlierUs));
         return false;
     }
     return true;
@@ -168,6 +228,8 @@ int main()
     if (!test2xCadence())
         return 1;
     if (!test4xCadence())
+        return 1;
+    if (!testBurstVsPacedTargetEarlierUs())
         return 1;
     if (!testInterpolateCamera())
         return 1;
