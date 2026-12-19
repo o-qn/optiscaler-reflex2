@@ -108,6 +108,8 @@ struct WarpStatus
 
     uint64_t warpedFrames = 0;
     uint64_t skippedFrames = 0;
+    uint64_t overflowSkips = 0;
+    uint64_t cameraSkips = 0;
     std::string statusText = "not initialised";
 };
 

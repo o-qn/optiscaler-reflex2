@@ -1110,6 +1110,7 @@ bool FrameWarpEngine::onBeforePresent(ID3D12CommandQueue* queue, ID3D12Resource*
     {
         status_.pausedReason = WarpPauseReason::NoCameraConstants;
         ++status_.skippedFrames;
+        ++status_.cameraSkips;
         return false;
     }
 
@@ -1130,7 +1131,29 @@ bool FrameWarpEngine::onBeforePresent(ID3D12CommandQueue* queue, ID3D12Resource*
     {
         status_.pausedReason = WarpPauseReason::NoCameraConstants;
         ++status_.skippedFrames;
+        ++status_.overflowSkips;
         return false;
+    }
+
+    // Apply continuous spaced-present marker jitter offset (-1 / 0 / +1).
+    uint32_t targetFrameId = effectiveFrameId;
+    if (fgPhase.frameOffset < 0 && effectiveFrameId > 0)
+        targetFrameId = effectiveFrameId - 1u;
+    else if (fgPhase.frameOffset > 0)
+        targetFrameId = effectiveFrameId + 1u;
+
+    if (targetFrameId != effectiveFrameId)
+    {
+        CameraConstants shiftedCam {};
+        bool shiftedExact = false;
+        if (!cameraTracker_.findCamera(targetFrameId, shiftedCam, &shiftedExact) || !shiftedExact)
+        {
+            status_.pausedReason = WarpPauseReason::NoCameraConstants;
+            ++status_.skippedFrames;
+            ++status_.cameraSkips;
+            return false;
+        }
+        renderedCam = shiftedCam;
     }
 
     // Pick a frame-matched depth snapshot. Never read live game depth while FG is active.
@@ -1140,8 +1163,8 @@ bool FrameWarpEngine::onBeforePresent(ID3D12CommandQueue* queue, ID3D12Resource*
     uint32_t depthH = 0;
     bool usingLiveDepth = false;
 
-    const uint32_t snapSlot = effectiveFrameId % kSnapshotSlots;
-    if (depthRing_[snapSlot].valid && depthRing_[snapSlot].frameId == effectiveFrameId && depthRing_[snapSlot].tex)
+    const uint32_t snapSlot = targetFrameId % kSnapshotSlots;
+    if (depthRing_[snapSlot].valid && depthRing_[snapSlot].frameId == targetFrameId && depthRing_[snapSlot].tex)
     {
         depthSlot = static_cast<int>(snapSlot);
     }
@@ -1186,10 +1209,11 @@ bool FrameWarpEngine::onBeforePresent(ID3D12CommandQueue* queue, ID3D12Resource*
 
         CameraConstants prevCam {};
         CameraConstants curCam {};
-        if (!cameraTracker_.findCameraPair(effectiveFrameId, prevCam, curCam))
+        if (!cameraTracker_.findCameraPair(targetFrameId, prevCam, curCam))
         {
             status_.pausedReason = WarpPauseReason::NoCameraConstants;
             ++status_.skippedFrames;
+            ++status_.cameraSkips;
             return false;
         }
 
@@ -1198,6 +1222,7 @@ bool FrameWarpEngine::onBeforePresent(ID3D12CommandQueue* queue, ID3D12Resource*
         {
             status_.pausedReason = WarpPauseReason::NoCameraConstants;
             ++status_.skippedFrames;
+            ++status_.cameraSkips;
             return false;
         }
 
@@ -1237,17 +1262,18 @@ bool FrameWarpEngine::onBeforePresent(ID3D12CommandQueue* queue, ID3D12Resource*
         {
             status_.pausedReason = WarpPauseReason::NoCameraConstants;
             ++status_.skippedFrames;
+            ++status_.cameraSkips;
             return false;
         }
 
-        if (fgPhase.isGenerated && effectiveFrameId > 0)
+        if (fgPhase.isGenerated && targetFrameId > 0)
         {
             uint64_t prevSimUs = 0;
             int64_t prevMx = 0;
             int64_t prevMy = 0;
             uint64_t prevSeq = 0;
             bool prevHasM = false;
-            if (cameraTracker_.findSimulationStart(effectiveFrameId - 1u, prevSimUs, &prevMx, &prevMy, &prevHasM,
+            if (cameraTracker_.findSimulationStart(targetFrameId - 1u, prevSimUs, &prevMx, &prevMy, &prevHasM,
                                                    &prevSeq) &&
                 prevHasM && prevSeq <= anchorMouseSeq && prevSimUs <= anchorMouseUs)
             {
@@ -1365,7 +1391,7 @@ bool FrameWarpEngine::onBeforePresent(ID3D12CommandQueue* queue, ID3D12Resource*
     uint32_t maskW = 0;
     uint32_t maskH = 0;
     if (config_.gunMaskDistanceMeters > 0.01f && !fgPhase.isGenerated && fgPhase.multiplier == 1u && depthSlot >= 0 &&
-        depthRing_[depthSlot].frameId == effectiveFrameId && gunMaskPso_ && gunMaskRootSig_ && auxHeap_ &&
+        depthRing_[depthSlot].frameId == targetFrameId && gunMaskPso_ && gunMaskRootSig_ && auxHeap_ &&
         std::fabs(sourceCam.viewToClip.m[11] - 1.0f) < 1e-3f && std::fabs(sourceCam.viewToClip.m[14]) > 1e-6f)
     {
         const DepthSnapshot& d = depthRing_[depthSlot];
@@ -1404,27 +1430,25 @@ bool FrameWarpEngine::onBeforePresent(ID3D12CommandQueue* queue, ID3D12Resource*
         }
     }
 
-    // HUD separation: strictly steady 1x mode with exact frame/format match.
-    // Under External MFG (sl.dlss_g async present), HUD-less/APART/UNHUD can mismatch the presented
-    // backbuffer and cut/ghost multiple frames together, so keep the whole presented frame intact.
+    // HUD separation: enabled in steady 1x and steady FG (COVER + APART on real frames,
+    // UNHUD on generated frames) with exact targetFrameId matching and no stale fallback.
     bool useHudPairThisFrame = false;
     ID3D12Resource* colourForWarp = colourCopy_;
-    if (fgPhase.multiplier > 1u || !fgPhase.isSteady || fgPhase.isGenerated)
+    if (!fgPhase.isSteady)
         hasValidFgApart_ = false;
-    if (hasTaggedHudlessFrameId_ && effectiveFrameId > taggedHudlessFrameId_ &&
-        (effectiveFrameId - taggedHudlessFrameId_) > 8u)
+    if (hasTaggedHudlessFrameId_ && targetFrameId > taggedHudlessFrameId_ &&
+        (targetFrameId - taggedHudlessFrameId_) > 8u)
     {
         taggedHudless_ = nullptr;
         hasTaggedHudlessFrameId_ = false;
     }
 
-    if (config_.useHudless && fgPhase.multiplier == 1u && fgPhase.isSteady && !fgPhase.isGenerated && auxHeap_ &&
-        hudCoverPso_ && hudCoverRootSig_)
+    if (config_.useHudless && fgPhase.isSteady && auxHeap_ && hudCoverPso_ && hudCoverRootSig_)
     {
         if (!fgPhase.isGenerated)
         {
             int hudSlot = -1;
-            if (hudlessRing_[snapSlot].valid && hudlessRing_[snapSlot].frameId == effectiveFrameId &&
+            if (hudlessRing_[snapSlot].valid && hudlessRing_[snapSlot].frameId == targetFrameId &&
                 hudlessRing_[snapSlot].tex)
             {
                 hudSlot = static_cast<int>(snapSlot);
@@ -1440,7 +1464,7 @@ bool FrameWarpEngine::onBeforePresent(ID3D12CommandQueue* queue, ID3D12Resource*
 
             // Fallback for eValidUntilPresent HUD-less tags in 1x mode when no snapshot was taken earlier.
             if (!validHudSlot && fgPhase.multiplier == 1u && taggedHudless_ && hasTaggedHudlessFrameId_ &&
-                taggedHudlessFrameId_ == effectiveFrameId &&
+                taggedHudlessFrameId_ == targetFrameId &&
                 taggedHudlessLifecycle_ == kResourceLifecycleValidUntilPresent)
             {
                 const D3D12_RESOURCE_DESC hlDesc = taggedHudless_->GetDesc();
@@ -1448,8 +1472,8 @@ bool FrameWarpEngine::onBeforePresent(ID3D12CommandQueue* queue, ID3D12Resource*
                 if (static_cast<uint32_t>(hlDesc.Width) == width && hlDesc.Height == height &&
                     hlComparableFmt == bbComparableFmt)
                 {
-                    snapshotHudlessOnCmdList(cmdList_, effectiveFrameId, taggedHudless_, taggedHudlessState_);
-                    hudSlot = static_cast<int>(effectiveFrameId % kSnapshotSlots);
+                    snapshotHudlessOnCmdList(cmdList_, targetFrameId, taggedHudless_, taggedHudlessState_);
+                    hudSlot = static_cast<int>(targetFrameId % kSnapshotSlots);
                     validHudSlot = hudlessRing_[hudSlot].valid && hudlessRing_[hudSlot].tex != nullptr;
                 }
             }
@@ -1494,15 +1518,15 @@ bool FrameWarpEngine::onBeforePresent(ID3D12CommandQueue* queue, ID3D12Resource*
                     pushTransition(cmdList_, fgApartTex_, D3D12_RESOURCE_STATE_UNORDERED_ACCESS,
                                    D3D12_RESOURCE_STATE_NON_PIXEL_SHADER_RESOURCE);
                     hasValidFgApart_ = true;
-                    fgApartFrameId_ = effectiveFrameId;
+                    fgApartFrameId_ = targetFrameId;
                 }
 
                 colourForWarp = hl.tex;
                 useHudPairThisFrame = true;
             }
         }
-        else if (hasValidFgApart_ && uiMaskInSrvState_ && fgUnhudPso_ && fgUnhudRootSig_ &&
-                 (effectiveFrameId - fgApartFrameId_) <= 4u)
+        else if (fgPhase.multiplier >= 2u && hasValidFgApart_ && uiMaskInSrvState_ && fgUnhudPso_ && fgUnhudRootSig_ &&
+                 targetFrameId >= fgApartFrameId_ && (targetFrameId - fgApartFrameId_) <= 2u)
         {
             pushTransition(cmdList_, fgSceneTex_, D3D12_RESOURCE_STATE_NON_PIXEL_SHADER_RESOURCE,
                            D3D12_RESOURCE_STATE_UNORDERED_ACCESS);
