@@ -213,6 +213,19 @@ void rotateCameraBasis(const Vec3& right, const Vec3& up, const Vec3& fwd, float
     outFwd = f2;
 }
 
+Mat4 applyZoomOutToProjection(const Mat4& proj, float zoomOut)
+{
+    const float z = std::clamp(zoomOut, 0.0f, 2.0f);
+    if (z <= 0.0f)
+        return proj;
+
+    Mat4 out = proj;
+    const float scale = 1.0f / (1.0f + z);
+    out.m[0] *= scale;
+    out.m[5] *= scale;
+    return out;
+}
+
 bool buildLatewarpMatrixBuffer(float out32[32], const Mat4& targetWorldToView, const Mat4& targetViewToClip,
                                const Mat4& renderedWorldToView, const Mat4& renderedViewToClip)
 {

@@ -196,6 +196,47 @@ bool testLatewarpMatrixBuffer()
     return true;
 }
 
+bool testApplyZoomOutToProjection()
+{
+    const Mat4 proj = makePerspectiveLH(math::degToRad(90.0f), 16.0f / 9.0f, 0.1f, 1000.0f);
+    const Mat4 identityZero = math::applyZoomOutToProjection(proj, 0.0f);
+    const Mat4 identityNeg = math::applyZoomOutToProjection(proj, -0.5f);
+    if (!expectMatApprox(identityZero, proj, 1e-6f) || !expectMatApprox(identityNeg, proj, 1e-6f))
+    {
+        std::fprintf(stderr, "applyZoomOutToProjection should return proj unchanged for zoomOut <= 0\n");
+        return false;
+    }
+
+    const Mat4 zoomed = math::applyZoomOutToProjection(proj, 1.0f);
+    for (int i = 0; i < 16; ++i)
+    {
+        const float expected = (i == 0 || i == 5) ? (proj.m[i] * 0.5f) : proj.m[i];
+        if (!approx(zoomed.m[i], expected, 1e-6f))
+        {
+            std::fprintf(stderr, "zoomed proj mismatch at [%d]: got %.5f expected %.5f\n", i, zoomed.m[i], expected);
+            return false;
+        }
+    }
+
+    const Mat4 view = math::buildWorldToView({ 0.0f, 0.0f, 0.0f }, { 1.0f, 0.0f, 0.0f }, { 0.0f, 1.0f, 0.0f },
+                                             { 0.0f, 0.0f, 1.0f });
+    float buf[32] {};
+    if (!math::buildLatewarpMatrixBuffer(buf, view, zoomed, view, proj))
+    {
+        std::fprintf(stderr, "buildLatewarpMatrixBuffer failed with zoomed-out target projection\n");
+        return false;
+    }
+    Mat4 m {}, invM {};
+    std::memcpy(m.m, buf, sizeof(float) * 16);
+    std::memcpy(invM.m, buf + 16, sizeof(float) * 16);
+    if (!expectMatApprox(math::mat4Mul(m, invM), math::mat4Identity(), 1e-3f))
+    {
+        std::fprintf(stderr, "zoomed M * invM != I\n");
+        return false;
+    }
+    return true;
+}
+
 } // namespace
 
 int main()
@@ -205,6 +246,8 @@ int main()
     if (!testRotateCameraBasis())
         return 1;
     if (!testLatewarpMatrixBuffer())
+        return 1;
+    if (!testApplyZoomOutToProjection())
         return 1;
     std::printf("test_math: all tests passed\n");
     return 0;

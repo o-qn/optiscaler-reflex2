@@ -34,6 +34,10 @@ Mat4 buildWorldToView(const Vec3& pos, const Vec3& right, const Vec3& up, const 
 void rotateCameraBasis(const Vec3& right, const Vec3& up, const Vec3& fwd, float yawRad, float pitchRad, Vec3& outRight,
                        Vec3& outUp, Vec3& outFwd);
 
+// Widens the projection matrix FOV by scaling X/Y focal lengths by 1 / (1 + zoomOut)
+// for inspecting warped frame edges. Returns proj unchanged when zoomOut <= 0.
+Mat4 applyZoomOutToProjection(const Mat4& proj, float zoomOut);
+
 // Builds the 32-float Latewarp.MatrixBuffer payload:
 //   [0..15]  M = inverse(targetWorldToView * targetViewToClip) * (renderedWorldToView * renderedViewToClip)
 //   [16..31] inverse(M)
