@@ -157,11 +157,15 @@ class FrameWarpEngine
     uint32_t taggedDepthH_ = 0;
     uint32_t taggedDepthState_ = 0;
     uint32_t taggedDepthLifecycle_ = 0;
+    uint32_t taggedDepthFrameId_ = 0;
+    bool hasTaggedDepthFrameId_ = false;
     ID3D12Resource* taggedHudless_ = nullptr;
     uint32_t taggedHudlessW_ = 0;
     uint32_t taggedHudlessH_ = 0;
     uint32_t taggedHudlessState_ = 0;
     uint32_t taggedHudlessLifecycle_ = 0;
+    uint32_t taggedHudlessFrameId_ = 0;
+    bool hasTaggedHudlessFrameId_ = false;
 
     DepthSnapshot depthRing_[kSnapshotSlots] {};
     HudlessSnapshot hudlessRing_[kSnapshotSlots] {};

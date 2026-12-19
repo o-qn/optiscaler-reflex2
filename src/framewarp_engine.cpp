@@ -276,11 +276,15 @@ void FrameWarpEngine::shutdown()
     taggedDepthH_ = 0;
     taggedDepthState_ = 0;
     taggedDepthLifecycle_ = 0;
+    taggedDepthFrameId_ = 0;
+    hasTaggedDepthFrameId_ = false;
     taggedHudless_ = nullptr;
     taggedHudlessW_ = 0;
     taggedHudlessH_ = 0;
     taggedHudlessState_ = 0;
     taggedHudlessLifecycle_ = 0;
+    taggedHudlessFrameId_ = 0;
+    hasTaggedHudlessFrameId_ = false;
     lastDepthSlot_ = -1;
     lastHudlessSlot_ = -1;
     uiMaskInSrvState_ = false;
@@ -412,6 +416,14 @@ void FrameWarpEngine::onStreamlineResources(ID3D12Resource* depth, uint32_t dept
                                             uint32_t hudlessLifecycle)
 {
     std::scoped_lock lock(stateMutex_);
+    uint32_t snapFrameId = frameId;
+    if (snapFrameId == 0u)
+    {
+        CameraConstants latest {};
+        if (cameraTracker_.latestCamera(latest))
+            snapFrameId = latest.frameId;
+    }
+
     if (depth)
     {
         taggedDepth_ = depth;
@@ -419,6 +431,8 @@ void FrameWarpEngine::onStreamlineResources(ID3D12Resource* depth, uint32_t dept
         taggedDepthH_ = depthH;
         taggedDepthState_ = depthState;
         taggedDepthLifecycle_ = depthLifecycle;
+        taggedDepthFrameId_ = snapFrameId;
+        hasTaggedDepthFrameId_ = (snapFrameId != 0u);
     }
     if (hudless)
     {
@@ -427,19 +441,12 @@ void FrameWarpEngine::onStreamlineResources(ID3D12Resource* depth, uint32_t dept
         taggedHudlessH_ = hudlessH;
         taggedHudlessState_ = hudlessState;
         taggedHudlessLifecycle_ = hudlessLifecycle;
+        taggedHudlessFrameId_ = snapFrameId;
+        hasTaggedHudlessFrameId_ = (snapFrameId != 0u);
     }
 
-    if (!initialized_ || !config_.enabled || !cmdList)
+    if (!initialized_ || !config_.enabled || !cmdList || snapFrameId == 0u)
         return;
-
-    uint32_t snapFrameId = frameId;
-    if (snapFrameId == 0u)
-    {
-        CameraConstants latest {};
-        if (!cameraTracker_.latestCamera(latest))
-            return;
-        snapFrameId = latest.frameId;
-    }
 
     if (depth)
         snapshotDepthOnCmdList(cmdList, snapFrameId, depth, depthW, depthH, depthState);
@@ -454,10 +461,14 @@ void FrameWarpEngine::onStreamlineEvaluate(uint32_t frameId, ID3D12GraphicsComma
         return;
 
     const uint32_t slot = frameId % kSnapshotSlots;
-    if (taggedDepth_ && !(depthRing_[slot].valid && depthRing_[slot].frameId == frameId))
+    if (taggedDepth_ && hasTaggedDepthFrameId_ && taggedDepthFrameId_ == frameId &&
+        !(depthRing_[slot].valid && depthRing_[slot].frameId == frameId))
+    {
         snapshotDepthOnCmdList(cmdList, frameId, taggedDepth_, taggedDepthW_, taggedDepthH_, taggedDepthState_);
+    }
 
-    if (config_.useHudless && taggedHudless_ && taggedHudlessLifecycle_ != kResourceLifecycleValidUntilPresent &&
+    if (config_.useHudless && taggedHudless_ && hasTaggedHudlessFrameId_ && taggedHudlessFrameId_ == frameId &&
+        taggedHudlessLifecycle_ != kResourceLifecycleValidUntilPresent &&
         !(hudlessRing_[slot].valid && hudlessRing_[slot].frameId == frameId))
     {
         snapshotHudlessOnCmdList(cmdList, frameId, taggedHudless_, taggedHudlessState_);
@@ -1376,6 +1387,13 @@ bool FrameWarpEngine::onBeforePresent(ID3D12CommandQueue* queue, ID3D12Resource*
     ID3D12Resource* colourForWarp = colourCopy_;
     if (fgPhase.multiplier > 1u || !fgPhase.isSteady || fgPhase.isGenerated)
         hasValidFgApart_ = false;
+    if (hasTaggedHudlessFrameId_ && effectiveFrameId > taggedHudlessFrameId_ &&
+        (effectiveFrameId - taggedHudlessFrameId_) > 8u)
+    {
+        taggedHudless_ = nullptr;
+        hasTaggedHudlessFrameId_ = false;
+    }
+
     if (config_.useHudless && fgPhase.multiplier == 1u && fgPhase.isSteady && !fgPhase.isGenerated && auxHeap_ &&
         hudCoverPso_ && hudCoverRootSig_)
     {
@@ -1387,11 +1405,6 @@ bool FrameWarpEngine::onBeforePresent(ID3D12CommandQueue* queue, ID3D12Resource*
             {
                 hudSlot = static_cast<int>(snapSlot);
             }
-            else if (fgPhase.multiplier == 1u && lastHudlessSlot_ >= 0 && hudlessRing_[lastHudlessSlot_].valid &&
-                     hudlessRing_[lastHudlessSlot_].tex)
-            {
-                hudSlot = lastHudlessSlot_;
-            }
 
             bool validHudSlot = false;
             if (hudSlot >= 0)
@@ -1402,7 +1415,8 @@ bool FrameWarpEngine::onBeforePresent(ID3D12CommandQueue* queue, ID3D12Resource*
             }
 
             // Fallback for eValidUntilPresent HUD-less tags in 1x mode when no snapshot was taken earlier.
-            if (!validHudSlot && fgPhase.multiplier == 1u && taggedHudless_ &&
+            if (!validHudSlot && fgPhase.multiplier == 1u && taggedHudless_ && hasTaggedHudlessFrameId_ &&
+                taggedHudlessFrameId_ == effectiveFrameId &&
                 taggedHudlessLifecycle_ == kResourceLifecycleValidUntilPresent)
             {
                 const D3D12_RESOURCE_DESC hlDesc = taggedHudless_->GetDesc();
