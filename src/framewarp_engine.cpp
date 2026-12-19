@@ -1209,10 +1209,12 @@ bool FrameWarpEngine::onBeforePresent(ID3D12CommandQueue* queue, ID3D12Resource*
         return false;
     }
 
+    // Serialize access to shared GPU textures (colourCopy_, outputTex_, uiColorAlphaTex_,
+    // noWarpMaskTex_) and Latewarp's single feature handle across rapid-fire FG presents.
     FrameSlot& slot = slots_[presentCount_ % kPresentSlots];
-    if (slot.fenceValue > 0 && fence_->GetCompletedValue() < slot.fenceValue)
+    if (fenceValue_ > 0 && fence_->GetCompletedValue() < fenceValue_)
     {
-        fence_->SetEventOnCompletion(slot.fenceValue, static_cast<HANDLE>(fenceEvent_));
+        fence_->SetEventOnCompletion(fenceValue_, static_cast<HANDLE>(fenceEvent_));
         WaitForSingleObject(static_cast<HANDLE>(fenceEvent_), 100);
     }
 
@@ -1239,10 +1241,12 @@ bool FrameWarpEngine::onBeforePresent(ID3D12CommandQueue* queue, ID3D12Resource*
         depthInverted = true;
 
     // Optional first-person gun/hands exclusion mask (Latewarp.NoWarpMask).
+    // Restricted to exact-frame base depth in 1x mode so mismatched FG depth never masks the wrong silhouette.
     ID3D12Resource* noWarpMaskForEval = nullptr;
     uint32_t maskW = 0;
     uint32_t maskH = 0;
-    if (config_.gunMaskDistanceMeters > 0.01f && depthSlot >= 0 && gunMaskPso_ && gunMaskRootSig_ && auxHeap_ &&
+    if (config_.gunMaskDistanceMeters > 0.01f && !fgPhase.isGenerated && fgPhase.multiplier == 1u && depthSlot >= 0 &&
+        depthRing_[depthSlot].frameId == effectiveFrameId && gunMaskPso_ && gunMaskRootSig_ && auxHeap_ &&
         std::fabs(sourceCam.viewToClip.m[11] - 1.0f) < 1e-3f && std::fabs(sourceCam.viewToClip.m[14]) > 1e-6f)
     {
         const DepthSnapshot& d = depthRing_[depthSlot];
@@ -1281,10 +1285,15 @@ bool FrameWarpEngine::onBeforePresent(ID3D12CommandQueue* queue, ID3D12Resource*
         }
     }
 
-    // HUD separation: COVER (+ APART under FG) on base frames, UNHUD on generated frames.
+    // HUD separation: strictly steady 1x mode with exact frame/format match.
+    // Under External MFG (sl.dlss_g async present), HUD-less/APART/UNHUD can mismatch the presented
+    // backbuffer and cut/ghost multiple frames together, so keep the whole presented frame intact.
     bool useHudPairThisFrame = false;
     ID3D12Resource* colourForWarp = colourCopy_;
-    if (config_.useHudless && auxHeap_ && hudCoverPso_ && hudCoverRootSig_)
+    if (fgPhase.multiplier > 1u || !fgPhase.isSteady || fgPhase.isGenerated)
+        hasValidFgApart_ = false;
+    if (config_.useHudless && fgPhase.multiplier == 1u && fgPhase.isSteady && !fgPhase.isGenerated && auxHeap_ &&
+        hudCoverPso_ && hudCoverRootSig_)
     {
         if (!fgPhase.isGenerated)
         {
