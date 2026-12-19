@@ -1465,8 +1465,7 @@ bool FrameWarpEngine::onBeforePresent(ID3D12CommandQueue* queue, ID3D12Resource*
     status_.lastAnchorAgeMs =
         (presentNowUs > anchorMouseUs) ? static_cast<float>(presentNowUs - anchorMouseUs) / 1000.0f : 0.0f;
 
-    const uint64_t inputDelayUs =
-        static_cast<uint64_t>(std::clamp(config_.inputDelayMs, 0.0f, 30.0f) * 1000.0f);
+    const uint64_t inputDelayUs = static_cast<uint64_t>(std::clamp(config_.inputDelayMs, 0.0f, 30.0f) * 1000.0f);
     const auto computeAnchorDelta = [&](uint64_t nowUs, int32_t& outDx, int32_t& outDy, uint64_t* outEndUs)
     {
         const uint64_t totalBackUs = fgPhase.targetEarlierUs + inputDelayUs;
@@ -1792,9 +1791,9 @@ bool FrameWarpEngine::onBeforePresent(ID3D12CommandQueue* queue, ID3D12Resource*
 
     if (evalOk)
     {
-        const bool runEdgeBlur =
-            config_.edgeBlur && config_.edgeBlurStrength > 0.01f && edgeBlurPso_ && edgeBlurRootSig_ && auxHeap_ &&
-            ensureEdgeBlurTexture(width, height, static_cast<uint32_t>(bbDesc.Format));
+        const bool runEdgeBlur = config_.edgeBlur && config_.edgeBlurStrength > 0.01f && edgeBlurPso_ &&
+                                 edgeBlurRootSig_ && auxHeap_ &&
+                                 ensureEdgeBlurTexture(width, height, static_cast<uint32_t>(bbDesc.Format));
         if (runEdgeBlur)
         {
             if (!uiMaskInSrvState_)

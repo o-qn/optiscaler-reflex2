@@ -218,8 +218,8 @@ bool testApplyZoomOutToProjection()
         }
     }
 
-    const Mat4 view = math::buildWorldToView({ 0.0f, 0.0f, 0.0f }, { 1.0f, 0.0f, 0.0f }, { 0.0f, 1.0f, 0.0f },
-                                             { 0.0f, 0.0f, 1.0f });
+    const Mat4 view =
+        math::buildWorldToView({ 0.0f, 0.0f, 0.0f }, { 1.0f, 0.0f, 0.0f }, { 0.0f, 1.0f, 0.0f }, { 0.0f, 0.0f, 1.0f });
     float buf[32] {};
     if (!math::buildLatewarpMatrixBuffer(buf, view, zoomed, view, proj))
     {

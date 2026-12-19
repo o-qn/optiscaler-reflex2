@@ -292,8 +292,9 @@ FgPresentPhase FgCadenceTracker::observePresent(uint32_t latestCameraFrameId, ui
         }
         else
         {
-            const uint64_t unspacedSpanUs =
-                (timingMode == FgTimingMode::Original) ? idealSpanUs : (idealSpanUs - std::min(cycleSpanUs_, idealSpanUs));
+            const uint64_t unspacedSpanUs = (timingMode == FgTimingMode::Original)
+                                                ? idealSpanUs
+                                                : (idealSpanUs - std::min(cycleSpanUs_, idealSpanUs));
             targetEarlierUs = (unspacedSpanUs * static_cast<uint64_t>(confirmedMult_ - 1u - subIndex)) /
                               static_cast<uint64_t>(confirmedMult_ - 1u);
         }
