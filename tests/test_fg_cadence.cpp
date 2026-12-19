@@ -200,35 +200,117 @@ bool testBurstVsPacedTargetEarlierUs()
 
 bool testDynamicFgOverflow()
 {
+    // Burst 5x cadence: a 6th present should trigger overflow=true and isSteady=false.
     FgCadenceTracker tracker;
     uint64_t ts = 10000;
-    // Confirm 5x cadence over 4 frames.
     for (uint32_t f = 1; f <= 4; ++f)
     {
         for (int k = 0; k < 5; ++k)
         {
             tracker.observePresent(f, ts);
-            ts += 4000;
+            ts += (k < 4) ? 200 : 19200;
         }
     }
 
-    // Now simulate a 6th present arriving during the same frame (e.g. dynamic MFG 5x -> 6x).
     for (int k = 0; k < 5; ++k)
     {
         const FgPresentPhase p = tracker.observePresent(5, ts);
-        ts += 4000;
+        ts += (k < 4) ? 200 : 200;
         if (p.overflow)
         {
-            std::fprintf(stderr, "unexpected overflow at subframe %d\n", k);
+            std::fprintf(stderr, "unexpected overflow at burst subframe %d\n", k);
             return false;
         }
     }
     const FgPresentPhase extra = tracker.observePresent(5, ts);
     if (!extra.overflow || extra.isSteady)
     {
-        std::fprintf(stderr, "expected overflow=true and isSteady=false on 6th present in 5x cadence (ov=%d st=%d)\n",
+        std::fprintf(stderr, "expected overflow=true and isSteady=false on 6th burst present (ov=%d st=%d)\n",
                      extra.overflow ? 1 : 0, extra.isSteady ? 1 : 0);
         return false;
+    }
+    return true;
+}
+
+bool testSpacedMarkerJitter5x()
+{
+    FgCadenceTracker tracker;
+    uint64_t ts = 10000;
+    // Confirm paced 5x cadence (5ms subframes, 25ms base frame) over 5 frames.
+    for (uint32_t f = 1; f <= 5; ++f)
+    {
+        for (int k = 0; k < 5; ++k)
+        {
+            tracker.observePresent(f, ts);
+            ts += 5000;
+        }
+    }
+
+    // Early marker (4, 6): frame 6 gets 4 presents, then marker jumps to 7 on frame 6's real picture.
+    for (int k = 0; k < 4; ++k)
+    {
+        const FgPresentPhase p = tracker.observePresent(6, ts);
+        ts += 5000;
+        if (p.overflow || p.frameOffset != 0 || p.subIndex != static_cast<uint32_t>(k) || !p.isGenerated)
+        {
+            std::fprintf(stderr, "early-jitter setup mismatch at k=%d: ov=%d off=%d sub=%u gen=%d\n", k,
+                         p.overflow ? 1 : 0, p.frameOffset, p.subIndex, p.isGenerated ? 1 : 0);
+            return false;
+        }
+    }
+    // 5th physical present arrives tagged with frame 7 -> must map to frame 6's real picture (frameOffset = -1).
+    const FgPresentPhase earlyReal = tracker.observePresent(7, ts);
+    ts += 5000;
+    if (earlyReal.overflow || earlyReal.frameOffset != -1 || earlyReal.isGenerated || earlyReal.subIndex != 4)
+    {
+        std::fprintf(stderr, "early-jitter real mismatch: ov=%d off=%d sub=%u gen=%d\n", earlyReal.overflow ? 1 : 0,
+                     earlyReal.frameOffset, earlyReal.subIndex, earlyReal.isGenerated ? 1 : 0);
+        return false;
+    }
+    for (int k = 0; k < 5; ++k)
+    {
+        const FgPresentPhase p = tracker.observePresent(7, ts);
+        ts += 5000;
+        const bool wantGen = (k < 4);
+        if (p.overflow || p.frameOffset != 0 || p.subIndex != static_cast<uint32_t>(k) || p.isGenerated != wantGen)
+        {
+            std::fprintf(stderr, "early-jitter follow-up mismatch at k=%d: ov=%d off=%d sub=%u gen=%d\n", k,
+                         p.overflow ? 1 : 0, p.frameOffset, p.subIndex, p.isGenerated ? 1 : 0);
+            return false;
+        }
+    }
+
+    // Late marker (6, 4): frame 8 runs 6 presents; the 6th must map to frame 9's gen0 (frameOffset = +1).
+    for (int k = 0; k < 5; ++k)
+    {
+        const FgPresentPhase p = tracker.observePresent(8, ts);
+        ts += 5000;
+        if (p.overflow || p.frameOffset != 0 || p.subIndex != static_cast<uint32_t>(k))
+        {
+            std::fprintf(stderr, "late-jitter setup mismatch at k=%d: ov=%d off=%d sub=%u\n", k, p.overflow ? 1 : 0,
+                         p.frameOffset, p.subIndex);
+            return false;
+        }
+    }
+    const FgPresentPhase lateGen0 = tracker.observePresent(8, ts);
+    ts += 5000;
+    if (lateGen0.overflow || lateGen0.frameOffset != 1 || !lateGen0.isGenerated || lateGen0.subIndex != 0)
+    {
+        std::fprintf(stderr, "late-jitter 6th present mismatch: ov=%d off=%d sub=%u gen=%d\n",
+                     lateGen0.overflow ? 1 : 0, lateGen0.frameOffset, lateGen0.subIndex, lateGen0.isGenerated ? 1 : 0);
+        return false;
+    }
+    for (int k = 1; k < 5; ++k)
+    {
+        const FgPresentPhase p = tracker.observePresent(9, ts);
+        ts += 5000;
+        const bool wantGen = (k < 4);
+        if (p.overflow || p.frameOffset != 0 || p.subIndex != static_cast<uint32_t>(k) || p.isGenerated != wantGen)
+        {
+            std::fprintf(stderr, "late-jitter follow-up mismatch at k=%d: ov=%d off=%d sub=%u gen=%d\n", k,
+                         p.overflow ? 1 : 0, p.frameOffset, p.subIndex, p.isGenerated ? 1 : 0);
+            return false;
+        }
     }
     return true;
 }
@@ -267,6 +349,8 @@ int main()
     if (!testBurstVsPacedTargetEarlierUs())
         return 1;
     if (!testDynamicFgOverflow())
+        return 1;
+    if (!testSpacedMarkerJitter5x())
         return 1;
     if (!testInterpolateCamera())
         return 1;

@@ -30,6 +30,9 @@ void FgCadenceTracker::reset()
     pendingMatchStreak_ = 0;
     confirmedMult_ = 1;
     steadyCycles_ = 0;
+    continuousValid_ = false;
+    continuousStep_ = 0;
+    realignStreak_ = 0;
 }
 
 FgPresentPhase FgCadenceTracker::observePresent(uint32_t latestCameraFrameId, uint64_t timestampUs)
@@ -48,13 +51,20 @@ FgPresentPhase FgCadenceTracker::observePresent(uint32_t latestCameraFrameId, ui
         pendingMatchStreak_ = 0;
         confirmedMult_ = 1;
         steadyCycles_ = 0;
-        return FgPresentPhase { 1u, 0u, 1.0f, false, false, false, 0u };
+        continuousValid_ = false;
+        continuousStep_ = 0;
+        realignStreak_ = 0;
+        return FgPresentPhase { 1u, 0u, 1.0f, false, false, false, 0, 0u };
     }
 
     const uint64_t prevPresentUs = lastPresentUs_;
+    const uint64_t dt = (timestampUs > prevPresentUs) ? (timestampUs - prevPresentUs) : 0ull;
+    const bool newFrame = (latestCameraFrameId != currentFrameId_);
+    const int32_t frameAdvance = newFrame ? static_cast<int32_t>(latestCameraFrameId - currentFrameId_) : 0;
+    uint32_t completedCount = 0;
     lastPresentUs_ = timestampUs;
 
-    if (latestCameraFrameId != currentFrameId_)
+    if (newFrame)
     {
         if (cycleCount_ > 1u && prevPresentUs >= lastFrameStartUs_)
         {
@@ -63,65 +73,182 @@ FgPresentPhase FgCadenceTracker::observePresent(uint32_t latestCameraFrameId, ui
         }
         if (lastFrameStartUs_ != 0 && timestampUs > lastFrameStartUs_)
         {
-            const uint64_t dt = std::clamp<uint64_t>(timestampUs - lastFrameStartUs_, 2000ull, 100000ull);
-            baseFrameUs_ = (baseFrameUs_ * 3ull + dt) / 4ull;
+            const uint64_t frameDt = std::clamp<uint64_t>(timestampUs - lastFrameStartUs_, 2000ull, 100000ull);
+            baseFrameUs_ = (baseFrameUs_ * 3ull + frameDt) / 4ull;
         }
         lastFrameStartUs_ = timestampUs;
-
-        const uint32_t completedCount = std::clamp(cycleCount_, 1u, kMaxMultiplier);
+        completedCount = std::clamp(cycleCount_, 1u, kMaxMultiplier);
         if (completedCount == confirmedMult_)
             steadyCycles_ = std::min(steadyCycles_ + 1u, 1000u);
         else
             steadyCycles_ = 0u;
+    }
+    else
+    {
+        if (cycleCount_ < kMaxMultiplier + 2u)
+            ++cycleCount_;
+    }
 
-        if (completedCount == 1u)
+    // Advance the continuous spaced-present tracker BEFORE potentially changing confirmedMult_,
+    // so back-to-back marker jitter (e.g. 4,6 followed by 6,4 at fixed 5x) never falsely switches M.
+    uint64_t idealSpanUs = 0;
+    bool spacedCadence = false;
+    if (confirmedMult_ >= 2u)
+    {
+        idealSpanUs =
+            (baseFrameUs_ * static_cast<uint64_t>(confirmedMult_ - 1u)) / static_cast<uint64_t>(confirmedMult_);
+        const uint64_t subDt = std::max<uint64_t>(baseFrameUs_ / static_cast<uint64_t>(confirmedMult_), 1000ull);
+        spacedCadence = (cycleSpanUs_ * 2ull >= idealSpanUs);
+        const bool evenDelivery = spacedCadence && (dt * 3ull >= subDt * 2ull) && (dt * 2ull <= subDt * 3ull);
+
+        if (continuousValid_)
         {
-            if (confirmedMult_ != 1u)
-                cycleSpanUs_ = 0ull;
-            confirmedMult_ = 1u;
-            pendingMult_ = 1u;
-            pendingMatchStreak_ = 0;
+            if (evenDelivery && (frameAdvance == 0 || frameAdvance == 1))
+            {
+                continuousStep_ += (frameAdvance == 1) ? (1 - static_cast<int32_t>(confirmedMult_)) : 1;
+                if (continuousStep_ < 0 || continuousStep_ > static_cast<int32_t>(confirmedMult_ + 1u))
+                {
+                    continuousValid_ = false;
+                    continuousStep_ = 0;
+                    realignStreak_ = 0;
+                }
+                else if (newFrame)
+                {
+                    if (completedCount == confirmedMult_ && continuousStep_ != 1)
+                    {
+                        if (++realignStreak_ >= 6u)
+                        {
+                            continuousStep_ = 1;
+                            realignStreak_ = 0;
+                        }
+                    }
+                    else
+                    {
+                        realignStreak_ = 0;
+                    }
+                }
+            }
+            else
+            {
+                continuousValid_ = false;
+                continuousStep_ = 0;
+                realignStreak_ = 0;
+            }
+        }
+    }
+
+    if (newFrame)
+    {
+        if (!continuousValid_)
+        {
+            if (completedCount == 1u)
+            {
+                if (confirmedMult_ != 1u)
+                {
+                    cycleSpanUs_ = 0ull;
+                    continuousValid_ = false;
+                    continuousStep_ = 0;
+                    realignStreak_ = 0;
+                }
+                confirmedMult_ = 1u;
+                pendingMult_ = 1u;
+                pendingMatchStreak_ = 0;
+            }
+            else
+            {
+                if (completedCount == pendingMult_)
+                    ++pendingMatchStreak_;
+                else
+                {
+                    pendingMult_ = completedCount;
+                    pendingMatchStreak_ = 1;
+                }
+
+                if (pendingMatchStreak_ >= 2)
+                {
+                    if (confirmedMult_ != pendingMult_)
+                    {
+                        steadyCycles_ = 1u;
+                        cycleSpanUs_ = 0ull;
+                        continuousValid_ = false;
+                        continuousStep_ = 0;
+                        realignStreak_ = 0;
+                    }
+                    confirmedMult_ = pendingMult_;
+                }
+            }
         }
         else
         {
-            if (completedCount == pendingMult_)
-                ++pendingMatchStreak_;
-            else
-            {
-                pendingMult_ = completedCount;
-                pendingMatchStreak_ = 1;
-            }
-
-            if (pendingMatchStreak_ >= 2)
-            {
-                if (confirmedMult_ != pendingMult_)
-                {
-                    steadyCycles_ = 1u;
-                    cycleSpanUs_ = 0ull;
-                }
-                confirmedMult_ = pendingMult_;
-            }
+            pendingMult_ = confirmedMult_;
+            pendingMatchStreak_ = 0;
         }
 
         currentFrameId_ = latestCameraFrameId;
         cycleCount_ = 1;
     }
-    else
+
+    if (confirmedMult_ <= 1u)
     {
-        if (cycleCount_ < kMaxMultiplier)
-            ++cycleCount_;
+        const bool overflow = (cycleCount_ > confirmedMult_);
+        const bool isSteady = (steadyCycles_ >= 2u) && !overflow;
+        return FgPresentPhase { 1u, 0u, 1.0f, false, isSteady, overflow, 0, 0u };
     }
 
-    const bool overflow = (cycleCount_ > confirmedMult_);
-    const bool isSteady = (steadyCycles_ >= 2u) && !overflow;
-    if (confirmedMult_ <= 1u)
-        return FgPresentPhase { 1u, 0u, 1.0f, false, isSteady, overflow, 0u };
+    idealSpanUs = (baseFrameUs_ * static_cast<uint64_t>(confirmedMult_ - 1u)) / static_cast<uint64_t>(confirmedMult_);
+    spacedCadence = (cycleSpanUs_ * 2ull >= idealSpanUs);
 
-    const uint32_t subIndex = std::min(cycleCount_ - 1u, confirmedMult_ - 1u);
-    const float phaseT = std::clamp(static_cast<float>(subIndex + 1u) / static_cast<float>(confirmedMult_), 0.0f, 1.0f);
-    const bool isGenerated = (subIndex + 1u) < confirmedMult_;
-    const uint64_t idealSpanUs =
-        (baseFrameUs_ * static_cast<uint64_t>(confirmedMult_ - 1u)) / static_cast<uint64_t>(confirmedMult_);
+    if (!continuousValid_ && spacedCadence && newFrame && steadyCycles_ >= 2u)
+    {
+        continuousValid_ = true;
+        continuousStep_ = 1;
+        realignStreak_ = 0;
+    }
+
+    uint32_t subIndex = 0;
+    float phaseT = 1.0f;
+    bool isGenerated = false;
+    bool isSteady = false;
+    bool overflow = false;
+    int32_t frameOffset = 0;
+
+    if (continuousValid_)
+    {
+        overflow = false;
+        isSteady = true;
+        const int32_t m = static_cast<int32_t>(confirmedMult_);
+        if (continuousStep_ == 0)
+        {
+            frameOffset = -1;
+            subIndex = confirmedMult_ - 1u;
+            phaseT = 1.0f;
+            isGenerated = false;
+        }
+        else if (continuousStep_ <= m)
+        {
+            frameOffset = 0;
+            subIndex = static_cast<uint32_t>(continuousStep_ - 1);
+            phaseT = static_cast<float>(continuousStep_) / static_cast<float>(confirmedMult_);
+            isGenerated = (continuousStep_ < m);
+        }
+        else
+        {
+            frameOffset = 1;
+            subIndex = 0u;
+            phaseT = 1.0f / static_cast<float>(confirmedMult_);
+            isGenerated = true;
+        }
+    }
+    else
+    {
+        overflow = (cycleCount_ > confirmedMult_);
+        isSteady = (steadyCycles_ >= 2u) && !overflow;
+        frameOffset = 0;
+        subIndex = std::min(cycleCount_ - 1u, confirmedMult_ - 1u);
+        phaseT = std::clamp(static_cast<float>(subIndex + 1u) / static_cast<float>(confirmedMult_), 0.0f, 1.0f);
+        isGenerated = (subIndex + 1u) < confirmedMult_;
+    }
+
     const uint64_t clampedSpanUs = std::min(cycleSpanUs_, idealSpanUs);
     const uint64_t unspacedSpanUs = idealSpanUs - clampedSpanUs;
     const uint64_t targetEarlierUs = isGenerated
@@ -129,7 +256,8 @@ FgPresentPhase FgCadenceTracker::observePresent(uint32_t latestCameraFrameId, ui
                                                static_cast<uint64_t>(confirmedMult_ - 1u)
                                          : 0ull;
 
-    return FgPresentPhase { confirmedMult_, subIndex, phaseT, isGenerated, isSteady, overflow, targetEarlierUs };
+    return FgPresentPhase { confirmedMult_, subIndex, phaseT,      isGenerated,
+                            isSteady,       overflow, frameOffset, targetEarlierUs };
 }
 
 CameraConstants interpolateCamera(const CameraConstants& prevCam, const CameraConstants& curCam, float t)

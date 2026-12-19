@@ -15,6 +15,7 @@ struct FgPresentPhase
     bool isGenerated = false;
     bool isSteady = false;
     bool overflow = false;
+    int32_t frameOffset = 0;
     uint64_t targetEarlierUs = 0;
 };
 
@@ -47,6 +48,9 @@ class FgCadenceTracker
     uint32_t pendingMatchStreak_ = 0;
     uint32_t confirmedMult_ = 1;
     uint32_t steadyCycles_ = 0;
+    bool continuousValid_ = false;
+    int32_t continuousStep_ = 0;
+    uint32_t realignStreak_ = 0;
 };
 
 // Interpolates camera pose at phase t in [0, 1] between consecutive rendered frames
