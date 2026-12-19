@@ -76,13 +76,19 @@ jobs:
           if errorlevel 1 exit /b 1
           build\test_fg_cadence.exe
 
-      - name: Compile SM5.0 HUD diff HLSL shader
+      - name: Compile SM5.0 HLSL shaders
         shell: cmd
         run: |
           fxc /nologo /T cs_5_0 /E main /Fo build\hud_diff_cs.cso /Fh build\hud_diff_cs_bytecode.h /Vn kHudDiffCsBytecode shaders\hud_diff_cs.hlsl
+          if errorlevel 1 exit /b 1
+          fxc /nologo /T cs_5_0 /E main /Fo build\gun_mask_cs.cso /Fh build\gun_mask_cs_bytecode.h /Vn kGunMaskCsBytecode shaders\gun_mask_cs.hlsl
+          if errorlevel 1 exit /b 1
+          fxc /nologo /T cs_5_0 /E main /Fo build\fg_apart_cs.cso /Fh build\fg_apart_cs_bytecode.h /Vn kFgApartCsBytecode shaders\fg_apart_cs.hlsl
+          if errorlevel 1 exit /b 1
+          fxc /nologo /T cs_5_0 /E main /Fo build\fg_unhud_cs.cso /Fh build\fg_unhud_cs_bytecode.h /Vn kFgUnhudCsBytecode shaders\fg_unhud_cs.hlsl
 
-      - name: Upload HUD diff shader bytecode header
+      - name: Upload SM5.0 shader bytecode headers
         uses: actions/upload-artifact@v4
         with:
-          name: hud-diff-cs-bytecode
-          path: build/hud_diff_cs_bytecode.h
+          name: reflex2-shader-bytecodes
+          path: build/*_cs_bytecode.h
