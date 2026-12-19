@@ -13,13 +13,16 @@ namespace reflex2
 class MouseDeltaRing
 {
   public:
-    static constexpr size_t kCapacity = 256;
+    static constexpr size_t kCapacity = 2048;
 
     void clear()
     {
         writeSeq_.store(0, std::memory_order_release);
         totalX_.store(0, std::memory_order_release);
         totalY_.store(0, std::memory_order_release);
+        consumedSeq_.store(0, std::memory_order_release);
+        consumedTotalX_.store(0, std::memory_order_release);
+        consumedTotalY_.store(0, std::memory_order_release);
         for (auto& slot : slots_)
         {
             slot.seq.store(0, std::memory_order_relaxed);
@@ -27,10 +30,10 @@ class MouseDeltaRing
         }
     }
 
-    void push(int32_t dx, int32_t dy, uint64_t timestampUs)
+    uint64_t push(int32_t dx, int32_t dy, uint64_t timestampUs)
     {
         if (dx == 0 && dy == 0)
-            return;
+            return writeSeq_.load(std::memory_order_acquire);
 
         const int64_t newTotalX = totalX_.fetch_add(dx, std::memory_order_relaxed) + dx;
         const int64_t newTotalY = totalY_.fetch_add(dy, std::memory_order_relaxed) + dy;
@@ -40,7 +43,10 @@ class MouseDeltaRing
         slot.sample = MouseSample { dx, dy, timestampUs, newTotalX, newTotalY };
         slot.seq.store(seq, std::memory_order_release);
         writeSeq_.store(seq, std::memory_order_release);
+        return seq;
     }
+
+    uint64_t currentSeq() const { return writeSeq_.load(std::memory_order_acquire); }
 
     void currentTotals(int64_t& outX, int64_t& outY) const
     {
@@ -48,9 +54,66 @@ class MouseDeltaRing
         outY = totalY_.load(std::memory_order_acquire);
     }
 
-    // Returns cumulative mouse totals at or before targetUs.
-    // If all retained samples are newer than targetUs, reconstructs the total immediately before the oldest sample.
-    bool totalsAt(uint64_t targetUs, int64_t& outX, int64_t& outY) const
+    void markConsumed(uint64_t seq)
+    {
+        if (seq == 0)
+            return;
+
+        uint64_t prev = consumedSeq_.load(std::memory_order_acquire);
+        while (seq > prev && !consumedSeq_.compare_exchange_weak(prev, seq, std::memory_order_acq_rel))
+        {
+        }
+        if (seq <= prev)
+            return;
+
+        const Slot& slot = slots_[seq % kCapacity];
+        if (slot.seq.load(std::memory_order_acquire) == seq)
+        {
+            const MouseSample sample = slot.sample;
+            std::atomic_thread_fence(std::memory_order_acquire);
+            if (slot.seq.load(std::memory_order_acquire) == seq)
+            {
+                consumedTotalX_.store(sample.totalX, std::memory_order_release);
+                consumedTotalY_.store(sample.totalY, std::memory_order_release);
+                return;
+            }
+        }
+
+        consumedTotalX_.store(totalX_.load(std::memory_order_acquire), std::memory_order_release);
+        consumedTotalY_.store(totalY_.load(std::memory_order_acquire), std::memory_order_release);
+    }
+
+    void consumedSnapshot(uint64_t& outSeq, int64_t& outX, int64_t& outY) const
+    {
+        outSeq = consumedSeq_.load(std::memory_order_acquire);
+        if (outSeq == 0)
+        {
+            outX = 0;
+            outY = 0;
+            return;
+        }
+
+        const Slot& slot = slots_[outSeq % kCapacity];
+        if (slot.seq.load(std::memory_order_acquire) == outSeq)
+        {
+            const MouseSample sample = slot.sample;
+            std::atomic_thread_fence(std::memory_order_acquire);
+            if (slot.seq.load(std::memory_order_acquire) == outSeq)
+            {
+                outX = sample.totalX;
+                outY = sample.totalY;
+                return;
+            }
+        }
+
+        outX = consumedTotalX_.load(std::memory_order_acquire);
+        outY = consumedTotalY_.load(std::memory_order_acquire);
+    }
+
+    // Returns cumulative mouse totals at or before targetUs, never rewinding before minSeq.
+    // When minSeq == 0 and all retained samples are newer than targetUs, reconstructs the total
+    // immediately before the oldest sample.
+    bool totalsAt(uint64_t targetUs, uint64_t minSeq, int64_t& outX, int64_t& outY) const
     {
         outX = 0;
         outY = 0;
@@ -60,10 +123,22 @@ class MouseDeltaRing
 
         const uint64_t count = latestSeq < kCapacity ? latestSeq : kCapacity;
         const uint64_t firstSeq = latestSeq - count + 1;
+        const uint64_t stopSeq = (minSeq > firstSeq) ? minSeq : firstSeq;
+        if (stopSeq > latestSeq)
+        {
+            if (minSeq > 0)
+            {
+                outX = consumedTotalX_.load(std::memory_order_acquire);
+                outY = consumedTotalY_.load(std::memory_order_acquire);
+                return true;
+            }
+            return false;
+        }
+
         bool haveOldest = false;
         MouseSample oldest {};
 
-        for (uint64_t seq = latestSeq; seq >= firstSeq; --seq)
+        for (uint64_t seq = latestSeq; seq >= stopSeq; --seq)
         {
             const Slot& slot = slots_[seq % kCapacity];
             if (slot.seq.load(std::memory_order_acquire) != seq)
@@ -81,18 +156,32 @@ class MouseDeltaRing
                 outY = sample.totalY;
                 return true;
             }
-            if (seq == firstSeq)
+            if (seq == stopSeq)
                 break;
         }
 
+        if (minSeq > 0 && haveOldest)
+        {
+            outX = oldest.totalX;
+            outY = oldest.totalY;
+            return true;
+        }
         if (haveOldest)
         {
             outX = oldest.totalX - oldest.dx;
             outY = oldest.totalY - oldest.dy;
             return true;
         }
+        if (minSeq > 0)
+        {
+            outX = consumedTotalX_.load(std::memory_order_acquire);
+            outY = consumedTotalY_.load(std::memory_order_acquire);
+            return true;
+        }
         return false;
     }
+
+    bool totalsAt(uint64_t targetUs, int64_t& outX, int64_t& outY) const { return totalsAt(targetUs, 0, outX, outY); }
 
     void sumSince(uint64_t sinceUs, int32_t& outDx, int32_t& outDy) const
     {
@@ -158,6 +247,9 @@ class MouseDeltaRing
     std::atomic<uint64_t> writeSeq_ { 0 };
     std::atomic<int64_t> totalX_ { 0 };
     std::atomic<int64_t> totalY_ { 0 };
+    std::atomic<uint64_t> consumedSeq_ { 0 };
+    std::atomic<int64_t> consumedTotalX_ { 0 };
+    std::atomic<int64_t> consumedTotalY_ { 0 };
     std::array<Slot, kCapacity> slots_ {};
 };
 
