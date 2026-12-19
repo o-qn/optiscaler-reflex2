@@ -62,9 +62,10 @@ struct WarpConfig
     float sensitivityYawDegPerCount = 0.06f;   // Fallback horizontal sensitivity
     float sensitivityPitchDegPerCount = 0.06f; // Fallback vertical sensitivity
     bool invertY = false;
-    bool useHudless = true;          // Use Streamline HUD-less + diff alpha mask when available
-    float hudDiffThreshold = 0.03f;  // Pixel difference threshold for HUD mask
-    bool skipWhenCameraStill = true; // Pause in menus/dialogue when mouse moves but camera doesn't
+    bool useHudless = true;              // Use Streamline HUD-less + diff alpha mask when available
+    float hudDiffThreshold = 0.03f;      // Pixel difference threshold for HUD mask
+    float gunMaskDistanceMeters = 0.75f; // Exclude first-person weapon/hands nearer than this (0 disables)
+    bool skipWhenCameraStill = true;     // Pause in menus/dialogue when mouse moves but camera doesn't
     DepthInversionOverride depthInvertedOverride = DepthInversionOverride::Auto;
 };
 
@@ -90,6 +91,10 @@ struct WarpStatus
     uint32_t outputHeight = 0;
     uint32_t detectedFgMultiplier = 1;
     bool hudlessActive = false;
+    bool gunMaskActive = false;
+    bool usingDepthSnapshot = false;
+    bool yawTrusted = false;
+    bool pitchTrusted = false;
 
     float measuredYawDegPerCount = 0.0f;
     float measuredPitchDegPerCount = 0.0f;
@@ -106,6 +111,8 @@ struct MouseSample
     int32_t dx = 0;
     int32_t dy = 0;
     uint64_t timestampUs = 0;
+    int64_t totalX = 0;
+    int64_t totalY = 0;
 };
 
 } // namespace reflex2

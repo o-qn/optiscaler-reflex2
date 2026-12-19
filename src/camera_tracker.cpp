@@ -11,19 +11,10 @@ namespace reflex2
 namespace
 {
 
-constexpr float kMinCalibrationMouseCounts = 8.0f;
-constexpr float kMinCalibrationAngleDeg = 0.08f;
+constexpr float kMinCalibrationAngleDeg = 0.05f;
 constexpr float kMinStillMouseCounts = 12.0f;
 constexpr float kMaxStillAngleDeg = 0.04f;
 constexpr uint32_t kStillStreakToPause = 3;
-
-float updateEma(float current, float sample, uint32_t sampleCount)
-{
-    if (sampleCount == 0)
-        return sample;
-    const float alpha = std::max(0.10f, 1.0f / static_cast<float>(std::min(sampleCount + 1, 16u)));
-    return current * (1.0f - alpha) + sample * alpha;
-}
 
 } // namespace
 
@@ -36,13 +27,8 @@ void CameraTracker::reset()
     simStartRing_.fill(SimStartEntry {});
     simStartWriteIndex_ = 0;
     simStartCount_ = 0;
-    hasMeasuredYaw_ = false;
-    hasMeasuredPitch_ = false;
-    measuredYaw_ = 0.0f;
-    measuredPitch_ = 0.0f;
-    invertYDetected_ = false;
-    yawSamples_ = 0;
-    pitchSamples_ = 0;
+    yawAxis_ = AxisCalib {};
+    pitchAxis_ = AxisCalib {};
     stillMouseStreak_ = 0;
     cameraStillDuringMouse_ = false;
 }
@@ -59,21 +45,30 @@ void CameraTracker::recordCamera(const CameraConstants& cam)
         ++count_;
 }
 
-void CameraTracker::recordSimulationStart(uint32_t frameId, uint64_t timestampUs)
+void CameraTracker::recordSimulationStart(uint32_t frameId, uint64_t timestampUs, int64_t mouseX, int64_t mouseY,
+                                          bool hasMouse)
 {
     if (timestampUs == 0)
         return;
 
     std::scoped_lock lock(mutex_);
-    simStartRing_[simStartWriteIndex_] = SimStartEntry { frameId, timestampUs, true };
+    simStartRing_[simStartWriteIndex_] = SimStartEntry { frameId, timestampUs, mouseX, mouseY, hasMouse, true };
     simStartWriteIndex_ = (simStartWriteIndex_ + 1) % kSimStartRingSize;
     if (simStartCount_ < kSimStartRingSize)
         ++simStartCount_;
 }
 
-bool CameraTracker::findSimulationStart(uint32_t frameId, uint64_t& outTimestampUs) const
+bool CameraTracker::findSimulationStart(uint32_t frameId, uint64_t& outTimestampUs, int64_t* outMouseX,
+                                        int64_t* outMouseY, bool* outHasMouse) const
 {
     outTimestampUs = 0;
+    if (outMouseX)
+        *outMouseX = 0;
+    if (outMouseY)
+        *outMouseY = 0;
+    if (outHasMouse)
+        *outHasMouse = false;
+
     std::scoped_lock lock(mutex_);
     for (size_t i = 0; i < simStartCount_; ++i)
     {
@@ -81,6 +76,12 @@ bool CameraTracker::findSimulationStart(uint32_t frameId, uint64_t& outTimestamp
         if (simStartRing_[idx].valid && simStartRing_[idx].frameId == frameId)
         {
             outTimestampUs = simStartRing_[idx].timestampUs;
+            if (outMouseX)
+                *outMouseX = simStartRing_[idx].mouseX;
+            if (outMouseY)
+                *outMouseY = simStartRing_[idx].mouseY;
+            if (outHasMouse)
+                *outHasMouse = simStartRing_[idx].hasMouse;
             return true;
         }
     }
@@ -163,10 +164,66 @@ bool CameraTracker::latestTwoCameras(CameraConstants& outPrev, CameraConstants& 
     return false;
 }
 
+void CameraTracker::updateAxis(AxisCalib& axis, int32_t counts, float angleDeg)
+{
+    if (counts == 0)
+    {
+        // Camera turned without mouse input (cutscene, vehicle, gamepad): reduce trust.
+        if (std::fabs(angleDeg) > 0.6f)
+            axis.trust = std::max(0, axis.trust - kTrustCut);
+        return;
+    }
+
+    if (axis.known)
+    {
+        const float told = axis.perCount * static_cast<float>(counts);
+        const float within = 1.5f * std::fabs(axis.perCount) + 0.15f * std::fabs(told) + 0.08f;
+        if (std::fabs(angleDeg - told) <= within)
+            axis.trust = std::min(kTrustMax, axis.trust + 1);
+        else
+            axis.trust = std::max(0, axis.trust - kTrustCut);
+    }
+
+    const int32_t absCounts = std::abs(counts);
+    if (absCounts < 6 || absCounts > 4000 || std::fabs(angleDeg) < kMinCalibrationAngleDeg)
+        return;
+
+    const float sample = angleDeg / static_cast<float>(counts);
+    if (std::fabs(sample) < 0.0005f || std::fabs(sample) > 5.0f)
+        return;
+
+    axis.window[axis.next] = sample;
+    axis.next = (axis.next + 1) % kCalibWindowSize;
+    axis.count = std::min(kCalibWindowSize, axis.count + 1);
+    if (axis.count < 6)
+        return;
+
+    std::array<float, kCalibWindowSize> sorted {};
+    std::copy_n(axis.window.begin(), axis.count, sorted.begin());
+    std::sort(sorted.begin(), sorted.begin() + static_cast<ptrdiff_t>(axis.count));
+    const float mid = sorted[axis.count / 2];
+    int agree = 0;
+    for (size_t i = 0; i < axis.count; ++i)
+    {
+        if (std::fabs(sorted[i] - mid) <= 0.18f * std::fabs(mid))
+            ++agree;
+    }
+
+    if (std::fabs(mid) > 0.001f && agree * 10 >= static_cast<int>(axis.count) * 6)
+    {
+        axis.perCount = mid;
+        axis.known = true;
+    }
+}
+
 void CameraTracker::updateCalibration(const CameraConstants& prevCam, const CameraConstants& curCam, int32_t mouseDx,
                                       int32_t mouseDy)
 {
     if (!prevCam.valid || !curCam.valid)
+        return;
+
+    // Ignore zoom/ADS transitions where sensitivity scales with FOV.
+    if (curCam.fovYRad > 0.0f && prevCam.fovYRad > 0.0f && std::fabs(curCam.fovYRad - prevCam.fovYRad) > 1e-3f)
         return;
 
     // Ignore long pauses/hitches (>100 ms) so stalled mouse sums cannot poison calibration.
@@ -201,43 +258,14 @@ void CameraTracker::updateCalibration(const CameraConstants& prevCam, const Came
         return;
     }
 
-    if (absDx >= kMinCalibrationMouseCounts && absYaw >= kMinCalibrationAngleDeg)
+    if (absYaw >= kMinCalibrationAngleDeg || absPitch >= kMinCalibrationAngleDeg)
     {
-        // Only learn horizontal sensitivity when mouse direction matches camera yaw direction.
-        const bool sameSign = (mouseDx > 0 && yawDeg > 0.0f) || (mouseDx < 0 && yawDeg < 0.0f);
-        if (sameSign)
-        {
-            const float sample = absYaw / absDx;
-            if (sample >= 0.001f && sample <= 5.0f)
-            {
-                measuredYaw_ = updateEma(measuredYaw_, sample, yawSamples_);
-                ++yawSamples_;
-                hasMeasuredYaw_ = true;
-                stillMouseStreak_ = 0;
-                cameraStillDuringMouse_ = false;
-            }
-        }
+        stillMouseStreak_ = 0;
+        cameraStillDuringMouse_ = false;
     }
 
-    if (absDy >= kMinCalibrationMouseCounts && absPitch >= kMinCalibrationAngleDeg)
-    {
-        const float sample = absPitch / absDy;
-        if (sample >= 0.001f && sample <= 5.0f)
-        {
-            // Standard non-inverted mouse: negative dy (mouse moved up) increases pitch (look up).
-            const bool normalY = (mouseDy < 0 && pitchDeg > 0.0f) || (mouseDy > 0 && pitchDeg < 0.0f);
-            const bool invertedY = (mouseDy > 0 && pitchDeg > 0.0f) || (mouseDy < 0 && pitchDeg < 0.0f);
-            if (normalY || invertedY)
-            {
-                measuredPitch_ = updateEma(measuredPitch_, sample, pitchSamples_);
-                ++pitchSamples_;
-                hasMeasuredPitch_ = true;
-                invertYDetected_ = invertedY;
-                stillMouseStreak_ = 0;
-                cameraStillDuringMouse_ = false;
-            }
-        }
-    }
+    updateAxis(yawAxis_, mouseDx, yawDeg);
+    updateAxis(pitchAxis_, mouseDy, pitchDeg);
 }
 
 bool CameraTracker::computeTargetCamera(const CameraConstants& rendered, int32_t pendingDx, int32_t pendingDy,
@@ -260,22 +288,16 @@ bool CameraTracker::computeTargetCamera(const CameraConstants& rendered, int32_t
         return false;
     }
 
-    float yawSens = cfg.sensitivityYawDegPerCount;
-    float pitchSens = cfg.sensitivityPitchDegPerCount;
-    bool invertY = cfg.invertY;
+    float signedYawPerCount = cfg.sensitivityYawDegPerCount;
+    float signedPitchPerCount = cfg.invertY ? cfg.sensitivityPitchDegPerCount : -cfg.sensitivityPitchDegPerCount;
     bool stillPause = false;
 
     {
         std::scoped_lock lock(mutex_);
         if (cfg.autoSensitivity)
         {
-            if (hasMeasuredYaw_)
-                yawSens = measuredYaw_;
-            if (hasMeasuredPitch_)
-            {
-                pitchSens = measuredPitch_;
-                invertY = invertYDetected_;
-            }
+            signedYawPerCount = (yawAxis_.known && yawAxis_.trust >= kTrustOn) ? yawAxis_.perCount : 0.0f;
+            signedPitchPerCount = (pitchAxis_.known && pitchAxis_.trust >= kTrustOn) ? pitchAxis_.perCount : 0.0f;
         }
         stillPause = cfg.skipWhenCameraStill && cameraStillDuringMouse_;
     }
@@ -287,9 +309,8 @@ bool CameraTracker::computeTargetCamera(const CameraConstants& rendered, int32_t
     }
 
     const float scale = std::clamp(cfg.latencyReduction, 0.0f, 1.0f);
-    float rawYawDeg = static_cast<float>(pendingDx) * yawSens * scale;
-    const float pitchSign = invertY ? 1.0f : -1.0f;
-    float rawPitchDeg = static_cast<float>(pendingDy) * pitchSens * pitchSign * scale;
+    float rawYawDeg = static_cast<float>(pendingDx) * signedYawPerCount * scale;
+    float rawPitchDeg = static_cast<float>(pendingDy) * signedPitchPerCount * scale;
 
     const float maxAngle = std::clamp(cfg.maxAngleDeg, 0.5f, 45.0f);
     const float totalDeg = std::sqrt(rawYawDeg * rawYawDeg + rawPitchDeg * rawPitchDeg);
@@ -314,28 +335,118 @@ bool CameraTracker::computeTargetCamera(const CameraConstants& rendered, int32_t
     return true;
 }
 
+bool CameraTracker::computeTargetCameraFromAnchor(const CameraConstants& renderedFrom, const CameraConstants& anchorCam,
+                                                  int32_t anchorDx, int32_t anchorDy, const WarpConfig& cfg,
+                                                  CameraConstants& outTarget, float& outYawDeg, float& outPitchDeg,
+                                                  WarpPauseReason& outPauseReason) const
+{
+    outYawDeg = 0.0f;
+    outPitchDeg = 0.0f;
+    outPauseReason = WarpPauseReason::None;
+
+    if (!cfg.enabled)
+    {
+        outPauseReason = WarpPauseReason::Disabled;
+        return false;
+    }
+    if (!renderedFrom.valid || !anchorCam.valid)
+    {
+        outPauseReason = WarpPauseReason::NoCameraConstants;
+        return false;
+    }
+
+    const Vec3 rFrom = math::vec3Normalize(renderedFrom.right);
+    const Vec3 uFrom = math::vec3Normalize(renderedFrom.up);
+    const Vec3 fFrom = math::vec3Normalize(renderedFrom.fwd);
+    const Vec3 rAnc = math::vec3Normalize(anchorCam.right);
+    const Vec3 fAnc = math::vec3Normalize(anchorCam.fwd);
+
+    if (math::vec3Dot(fFrom, fAnc) > 0.99999f && math::vec3Dot(rFrom, rAnc) > 0.99999f)
+        return computeTargetCamera(renderedFrom, anchorDx, anchorDy, cfg, outTarget, outYawDeg, outPitchDeg,
+                                   outPauseReason);
+
+    const float scale = std::clamp(cfg.latencyReduction, 0.0f, 1.0f);
+    if (scale <= 1e-6f)
+    {
+        outTarget = renderedFrom;
+        return true;
+    }
+
+    // Compute the full target pose from the anchor frame (unscaled by latencyReduction).
+    WarpConfig fullCfg = cfg;
+    fullCfg.latencyReduction = 1.0f;
+    fullCfg.maxAngleDeg = 45.0f;
+    CameraConstants fullTarget {};
+    float unusedYaw = 0.0f;
+    float unusedPitch = 0.0f;
+    if (!computeTargetCamera(anchorCam, anchorDx, anchorDy, fullCfg, fullTarget, unusedYaw, unusedPitch,
+                             outPauseReason))
+    {
+        return false;
+    }
+
+    const Vec3 fFull = math::vec3Normalize(fullTarget.fwd);
+    const float fwdProj = std::max(0.01f, math::vec3Dot(fFull, fFrom));
+    float relYawDeg = math::radToDeg(std::atan2(math::vec3Dot(fFull, rFrom), fwdProj)) * scale;
+    float relPitchDeg = math::radToDeg(std::atan2(math::vec3Dot(fFull, uFrom), fwdProj)) * scale;
+
+    const float maxAngle = std::clamp(cfg.maxAngleDeg, 0.5f, 45.0f);
+    const float totalDeg = std::sqrt(relYawDeg * relYawDeg + relPitchDeg * relPitchDeg);
+    if (totalDeg > maxAngle && totalDeg > 1e-6f)
+    {
+        const float clampScale = maxAngle / totalDeg;
+        relYawDeg *= clampScale;
+        relPitchDeg *= clampScale;
+    }
+
+    outYawDeg = relYawDeg;
+    outPitchDeg = relPitchDeg;
+
+    outTarget = renderedFrom;
+    Vec3 newRight {}, newUp {}, newFwd {};
+    math::rotateCameraBasis(renderedFrom.right, renderedFrom.up, renderedFrom.fwd, math::degToRad(relYawDeg),
+                            math::degToRad(relPitchDeg), newRight, newUp, newFwd);
+    outTarget.right = newRight;
+    outTarget.up = newUp;
+    outTarget.fwd = newFwd;
+    outTarget.worldToView = math::buildWorldToView(renderedFrom.pos, newRight, newUp, newFwd);
+    return true;
+}
+
 bool CameraTracker::isPausedDueToStillCamera() const
 {
     std::scoped_lock lock(mutex_);
     return cameraStillDuringMouse_;
 }
 
+bool CameraTracker::isYawTrusted() const
+{
+    std::scoped_lock lock(mutex_);
+    return yawAxis_.known && yawAxis_.trust >= kTrustOn;
+}
+
+bool CameraTracker::isPitchTrusted() const
+{
+    std::scoped_lock lock(mutex_);
+    return pitchAxis_.known && pitchAxis_.trust >= kTrustOn;
+}
+
 float CameraTracker::measuredYawDegPerCount() const
 {
     std::scoped_lock lock(mutex_);
-    return measuredYaw_;
+    return std::fabs(yawAxis_.perCount);
 }
 
 float CameraTracker::measuredPitchDegPerCount() const
 {
     std::scoped_lock lock(mutex_);
-    return measuredPitch_;
+    return std::fabs(pitchAxis_.perCount);
 }
 
 bool CameraTracker::detectedInvertY() const
 {
     std::scoped_lock lock(mutex_);
-    return invertYDetected_;
+    return pitchAxis_.known && pitchAxis_.perCount > 0.0f;
 }
 
 } // namespace reflex2

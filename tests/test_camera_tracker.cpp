@@ -14,6 +14,7 @@ CameraConstants makeCam(uint32_t frameId, float yawDeg, float pitchDeg)
     CameraConstants cam {};
     cam.valid = true;
     cam.frameId = frameId;
+    cam.fovYRad = math::degToRad(75.0f);
     cam.pos = { 1.0f, 2.0f, 3.0f };
     Vec3 r {}, u {}, f {};
     math::rotateCameraBasis({ 1.0f, 0.0f, 0.0f }, { 0.0f, 1.0f, 0.0f }, { 0.0f, 0.0f, 1.0f }, math::degToRad(yawDeg),
@@ -51,11 +52,15 @@ bool testRingLookupAndFallback()
 bool testSimulationStartAndMouseWindowClamp()
 {
     CameraTracker tracker;
-    tracker.recordSimulationStart(42, 100000);
-    tracker.recordSimulationStart(43, 116667);
+    tracker.recordSimulationStart(42, 100000, 10, -4, true);
+    tracker.recordSimulationStart(43, 116667, 15, -2, true);
 
     uint64_t simTs = 0;
-    if (!tracker.findSimulationStart(42, simTs) || simTs != 100000)
+    int64_t mx = 0;
+    int64_t my = 0;
+    bool hasMouse = false;
+    if (!tracker.findSimulationStart(42, simTs, &mx, &my, &hasMouse) || simTs != 100000 || mx != 10 || my != -4 ||
+        !hasMouse)
     {
         std::fprintf(stderr, "failed simulation start lookup for frame 42\n");
         return false;
@@ -87,9 +92,27 @@ bool testSimulationStartAndMouseWindowClamp()
     return true;
 }
 
-bool testSensitivityAutoCalibration()
+bool testMedianTrustCalibrationAndAnchor()
 {
     CameraTracker tracker;
+    WarpConfig cfg {};
+    cfg.autoSensitivity = true;
+    cfg.latencyReduction = 1.0f;
+
+    CameraConstants base = makeCam(1, 0.0f, 0.0f);
+    CameraConstants target {};
+    float yawOut = 0.0f;
+    float pitchOut = 0.0f;
+    WarpPauseReason pause = WarpPauseReason::None;
+
+    // Untrusted calibration MUST produce 0 deg warp when autoSensitivity=true.
+    if (!tracker.computeTargetCamera(base, 50, -30, cfg, target, yawOut, pitchOut, pause) ||
+        std::fabs(yawOut) > 1e-4f || std::fabs(pitchOut) > 1e-4f || tracker.isYawTrusted() || tracker.isPitchTrusted())
+    {
+        std::fprintf(stderr, "expected untrusted calibration to emit 0 deg warp, got (%.3f, %.3f)\n", yawOut, pitchOut);
+        return false;
+    }
+
     constexpr float kTrueSens = 0.12f; // deg per count
     float yaw = 0.0f;
     float pitch = 0.0f;
@@ -114,6 +137,12 @@ bool testSensitivityAutoCalibration()
         prev = cur;
     }
 
+    if (!tracker.isYawTrusted() || !tracker.isPitchTrusted())
+    {
+        std::fprintf(stderr, "expected both axes to become trusted after 10 consistent samples\n");
+        return false;
+    }
+
     const float measYaw = tracker.measuredYawDegPerCount();
     const float measPitch = tracker.measuredPitchDegPerCount();
     if (std::fabs(measYaw - kTrueSens) > kTrueSens * 0.05f)
@@ -125,6 +154,49 @@ bool testSensitivityAutoCalibration()
     {
         std::fprintf(stderr, "pitch sensitivity calibration failed: got %.5f invert=%d\n", measPitch,
                      tracker.detectedInvertY() ? 1 : 0);
+        return false;
+    }
+
+    // Anchor test: anchorCam at yaw=0, interpolated renderedFrom at yaw=2, mouse turned +50 counts (6 deg from anchor).
+    // Full target is 6 deg -> relative to renderedFrom (2 deg) is +4 deg at latencyReduction=1.0, +2 deg at 0.5, 0 at
+    // 0.
+    const CameraConstants anchor = makeCam(100, 0.0f, 0.0f);
+    const CameraConstants mid = makeCam(100, 2.0f, 0.0f);
+
+    cfg.latencyReduction = 0.0f;
+    if (!tracker.computeTargetCameraFromAnchor(mid, anchor, 50, 0, cfg, target, yawOut, pitchOut, pause) ||
+        std::fabs(yawOut) > 1e-3f)
+    {
+        std::fprintf(stderr, "anchor warp lr=0.0 failed: got %.3f expected 0.0\n", yawOut);
+        return false;
+    }
+
+    cfg.latencyReduction = 0.5f;
+    if (!tracker.computeTargetCameraFromAnchor(mid, anchor, 50, 0, cfg, target, yawOut, pitchOut, pause) ||
+        std::fabs(yawOut - 2.0f) > 0.15f)
+    {
+        std::fprintf(stderr, "anchor warp lr=0.5 failed: got %.3f expected ~2.0\n", yawOut);
+        return false;
+    }
+
+    cfg.latencyReduction = 1.0f;
+    if (!tracker.computeTargetCameraFromAnchor(mid, anchor, 50, 0, cfg, target, yawOut, pitchOut, pause) ||
+        std::fabs(yawOut - 4.0f) > 0.2f)
+    {
+        std::fprintf(stderr, "anchor warp lr=1.0 failed: got %.3f expected ~4.0\n", yawOut);
+        return false;
+    }
+
+    // Sudden cutscene turn without mouse input should drop trust.
+    for (int i = 0; i < 4; ++i)
+    {
+        const CameraConstants c0 = makeCam(200 + i * 2, 0.0f, 0.0f);
+        const CameraConstants c1 = makeCam(201 + i * 2, 5.0f, 0.0f);
+        tracker.updateCalibration(c0, c1, 0, 0);
+    }
+    if (tracker.isYawTrusted())
+    {
+        std::fprintf(stderr, "expected yaw trust to drop after uncommanded camera turns\n");
         return false;
     }
     return true;
@@ -193,7 +265,7 @@ int main()
         return 1;
     if (!testSimulationStartAndMouseWindowClamp())
         return 1;
-    if (!testSensitivityAutoCalibration())
+    if (!testMedianTrustCalibrationAndAnchor())
         return 1;
     if (!testPauseGatingAndAngleClamp())
         return 1;

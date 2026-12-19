@@ -36,6 +36,30 @@ bool testSumSinceAndRange()
         std::fprintf(stderr, "latestTimestampUs mismatch\n");
         return false;
     }
+
+    int64_t tx = 0;
+    int64_t ty = 0;
+    ring.currentTotals(tx, ty);
+    if (tx != 20 || ty != 7)
+    {
+        std::fprintf(stderr, "currentTotals failed: got (%lld, %lld) expected (20, 7)\n", static_cast<long long>(tx),
+                     static_cast<long long>(ty));
+        return false;
+    }
+
+    if (!ring.totalsAt(2500, tx, ty) || tx != 15 || ty != 2)
+    {
+        std::fprintf(stderr, "totalsAt(2500) failed: got (%lld, %lld) expected (15, 2)\n", static_cast<long long>(tx),
+                     static_cast<long long>(ty));
+        return false;
+    }
+
+    if (!ring.totalsAt(500, tx, ty) || tx != 0 || ty != 0)
+    {
+        std::fprintf(stderr, "totalsAt(500) failed: got (%lld, %lld) expected (0, 0)\n", static_cast<long long>(tx),
+                     static_cast<long long>(ty));
+        return false;
+    }
     return true;
 }
 
