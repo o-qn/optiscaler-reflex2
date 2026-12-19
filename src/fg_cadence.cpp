@@ -48,7 +48,7 @@ FgPresentPhase FgCadenceTracker::observePresent(uint32_t latestCameraFrameId, ui
         pendingMatchStreak_ = 0;
         confirmedMult_ = 1;
         steadyCycles_ = 0;
-        return FgPresentPhase { 1u, 0u, 1.0f, false, false, 0u };
+        return FgPresentPhase { 1u, 0u, 1.0f, false, false, false, 0u };
     }
 
     const uint64_t prevPresentUs = lastPresentUs_;
@@ -112,9 +112,10 @@ FgPresentPhase FgCadenceTracker::observePresent(uint32_t latestCameraFrameId, ui
             ++cycleCount_;
     }
 
-    const bool isSteady = (steadyCycles_ >= 2u);
+    const bool overflow = (cycleCount_ > confirmedMult_);
+    const bool isSteady = (steadyCycles_ >= 2u) && !overflow;
     if (confirmedMult_ <= 1u)
-        return FgPresentPhase { 1u, 0u, 1.0f, false, isSteady, 0u };
+        return FgPresentPhase { 1u, 0u, 1.0f, false, isSteady, overflow, 0u };
 
     const uint32_t subIndex = std::min(cycleCount_ - 1u, confirmedMult_ - 1u);
     const float phaseT = std::clamp(static_cast<float>(subIndex + 1u) / static_cast<float>(confirmedMult_), 0.0f, 1.0f);
@@ -128,7 +129,7 @@ FgPresentPhase FgCadenceTracker::observePresent(uint32_t latestCameraFrameId, ui
                                                static_cast<uint64_t>(confirmedMult_ - 1u)
                                          : 0ull;
 
-    return FgPresentPhase { confirmedMult_, subIndex, phaseT, isGenerated, isSteady, targetEarlierUs };
+    return FgPresentPhase { confirmedMult_, subIndex, phaseT, isGenerated, isSteady, overflow, targetEarlierUs };
 }
 
 CameraConstants interpolateCamera(const CameraConstants& prevCam, const CameraConstants& curCam, float t)

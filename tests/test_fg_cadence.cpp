@@ -198,6 +198,41 @@ bool testBurstVsPacedTargetEarlierUs()
     return true;
 }
 
+bool testDynamicFgOverflow()
+{
+    FgCadenceTracker tracker;
+    uint64_t ts = 10000;
+    // Confirm 5x cadence over 4 frames.
+    for (uint32_t f = 1; f <= 4; ++f)
+    {
+        for (int k = 0; k < 5; ++k)
+        {
+            tracker.observePresent(f, ts);
+            ts += 4000;
+        }
+    }
+
+    // Now simulate a 6th present arriving during the same frame (e.g. dynamic MFG 5x -> 6x).
+    for (int k = 0; k < 5; ++k)
+    {
+        const FgPresentPhase p = tracker.observePresent(5, ts);
+        ts += 4000;
+        if (p.overflow)
+        {
+            std::fprintf(stderr, "unexpected overflow at subframe %d\n", k);
+            return false;
+        }
+    }
+    const FgPresentPhase extra = tracker.observePresent(5, ts);
+    if (!extra.overflow || extra.isSteady)
+    {
+        std::fprintf(stderr, "expected overflow=true and isSteady=false on 6th present in 5x cadence (ov=%d st=%d)\n",
+                     extra.overflow ? 1 : 0, extra.isSteady ? 1 : 0);
+        return false;
+    }
+    return true;
+}
+
 bool testInterpolateCamera()
 {
     const CameraConstants a = makeCam(1, 0.0f);
@@ -230,6 +265,8 @@ int main()
     if (!test4xCadence())
         return 1;
     if (!testBurstVsPacedTargetEarlierUs())
+        return 1;
+    if (!testDynamicFgOverflow())
         return 1;
     if (!testInterpolateCamera())
         return 1;

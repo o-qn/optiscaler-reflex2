@@ -90,6 +90,10 @@ struct WarpStatus
     uint32_t outputWidth = 0;
     uint32_t outputHeight = 0;
     uint32_t detectedFgMultiplier = 1;
+    float fgBaseMs = 0.0f;
+    float fgSpanMs = 0.0f;
+    float lastEarlierMs = 0.0f;
+    float lastAnchorAgeMs = 0.0f;
     bool hudlessActive = false;
     bool gunMaskActive = false;
     bool usingDepthSnapshot = false;

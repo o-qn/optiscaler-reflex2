@@ -1122,6 +1122,16 @@ bool FrameWarpEngine::onBeforePresent(ID3D12CommandQueue* queue, ID3D12Resource*
     const uint32_t cadenceFrameId = hasPresentingFrameId_ ? presentingFrameId_ : latestCam.frameId;
     const FgPresentPhase fgPhase = fgCadence_.observePresent(cadenceFrameId, presentNowUs);
     status_.detectedFgMultiplier = fgPhase.multiplier;
+    status_.fgBaseMs = static_cast<float>(fgCadence_.baseFrameIntervalUs()) / 1000.0f;
+    status_.fgSpanMs = static_cast<float>(fgCadence_.cycleSpanUs()) / 1000.0f;
+    status_.lastEarlierMs = static_cast<float>(fgPhase.targetEarlierUs) / 1000.0f;
+
+    if (fgPhase.overflow)
+    {
+        status_.pausedReason = WarpPauseReason::NoCameraConstants;
+        ++status_.skippedFrames;
+        return false;
+    }
 
     // Pick a frame-matched depth snapshot. Never read live game depth while FG is active.
     ID3D12Resource* depthTex = nullptr;
@@ -1219,11 +1229,8 @@ bool FrameWarpEngine::onBeforePresent(ID3D12CommandQueue* queue, ID3D12Resource*
         }
     }
 
-    int64_t targetMouseX = 0;
-    int64_t targetMouseY = 0;
-    uint64_t targetEndUs =
-        (presentNowUs > fgPhase.targetEarlierUs) ? (presentNowUs - fgPhase.targetEarlierUs) : presentNowUs;
-
+    uint64_t floorSeq = anchorMouseSeq;
+    uint64_t floorUs = anchorMouseUs;
     if (haveAnchorMouse)
     {
         if (presentNowUs > anchorMouseUs && (presentNowUs - anchorMouseUs) > 150000ull)
@@ -1233,8 +1240,6 @@ bool FrameWarpEngine::onBeforePresent(ID3D12CommandQueue* queue, ID3D12Resource*
             return false;
         }
 
-        uint64_t floorSeq = anchorMouseSeq;
-        uint64_t floorUs = anchorMouseUs;
         if (fgPhase.isGenerated && effectiveFrameId > 0)
         {
             uint64_t prevSimUs = 0;
@@ -1251,21 +1256,40 @@ bool FrameWarpEngine::onBeforePresent(ID3D12CommandQueue* queue, ID3D12Resource*
                                           static_cast<uint64_t>(fgPhase.multiplier);
             }
         }
-
-        if (targetEndUs < floorUs)
-            targetEndUs = floorUs;
-        rawInput_.ring().totalsAt(targetEndUs, floorSeq, targetMouseX, targetMouseY);
     }
-    else
+
+    status_.lastAnchorAgeMs =
+        (presentNowUs > anchorMouseUs) ? static_cast<float>(presentNowUs - anchorMouseUs) / 1000.0f : 0.0f;
+
+    const auto computeAnchorDelta = [&](uint64_t nowUs, int32_t& outDx, int32_t& outDy)
     {
-        const uint64_t windowStartUs =
-            CameraTracker::clampMouseWindowStartUs(anchorMouseUs, targetEndUs, config_.maxMouseWindowMs);
-        rawInput_.ring().totalsAt(windowStartUs, 0, anchorMouseX, anchorMouseY);
-        rawInput_.ring().totalsAt(targetEndUs, 0, targetMouseX, targetMouseY);
-    }
+        uint64_t endUs = (nowUs > fgPhase.targetEarlierUs) ? (nowUs - fgPhase.targetEarlierUs) : nowUs;
+        int64_t targetX = 0;
+        int64_t targetY = 0;
+        if (haveAnchorMouse)
+        {
+            if (endUs < floorUs)
+                endUs = floorUs;
+            rawInput_.ring().totalsAt(endUs, floorSeq, targetX, targetY);
+            outDx = static_cast<int32_t>(targetX - anchorMouseX);
+            outDy = static_cast<int32_t>(targetY - anchorMouseY);
+        }
+        else
+        {
+            const uint64_t startUs =
+                CameraTracker::clampMouseWindowStartUs(anchorMouseUs, endUs, config_.maxMouseWindowMs);
+            int64_t fallbackAnchorX = 0;
+            int64_t fallbackAnchorY = 0;
+            rawInput_.ring().totalsAt(startUs, 0, fallbackAnchorX, fallbackAnchorY);
+            rawInput_.ring().totalsAt(endUs, 0, targetX, targetY);
+            outDx = static_cast<int32_t>(targetX - fallbackAnchorX);
+            outDy = static_cast<int32_t>(targetY - fallbackAnchorY);
+        }
+    };
 
-    int32_t anchorDx = static_cast<int32_t>(targetMouseX - anchorMouseX);
-    int32_t anchorDy = static_cast<int32_t>(targetMouseY - anchorMouseY);
+    int32_t anchorDx = 0;
+    int32_t anchorDy = 0;
+    computeAnchorDelta(presentNowUs, anchorDx, anchorDy);
 
     CameraConstants targetCam {};
     float yawDeltaDeg = 0.0f;
@@ -1499,19 +1523,9 @@ bool FrameWarpEngine::onBeforePresent(ID3D12CommandQueue* queue, ID3D12Resource*
         }
     }
 
-    // Refresh pending mouse delta right before submitting EvaluateFeature.
-    const uint64_t evalNowUs = RawMouseInput::nowUs();
-    const uint64_t evalEndUs =
-        (evalNowUs > fgPhase.targetEarlierUs) ? (evalNowUs - fgPhase.targetEarlierUs) : evalNowUs;
-    const uint64_t evalStartUs =
-        CameraTracker::clampMouseWindowStartUs(anchorMouseUs, evalEndUs, config_.maxMouseWindowMs);
-    int64_t evalAnchorMx = anchorMouseX;
-    int64_t evalAnchorMy = anchorMouseY;
-    if (!haveAnchorMouse || anchorMouseUs < evalStartUs)
-        rawInput_.ring().totalsAt(evalStartUs, evalAnchorMx, evalAnchorMy);
-    rawInput_.ring().totalsAt(evalEndUs, targetMouseX, targetMouseY);
-    anchorDx = static_cast<int32_t>(targetMouseX - evalAnchorMx);
-    anchorDy = static_cast<int32_t>(targetMouseY - evalAnchorMy);
+    // Refresh pending mouse delta right before submitting EvaluateFeature, using the same
+    // anchor baseline and floorSeq/floorUs so generated and real frames stay locked together.
+    computeAnchorDelta(RawMouseInput::nowUs(), anchorDx, anchorDy);
     if (cameraTracker_.computeTargetCameraFromAnchor(sourceCam, anchorCam, anchorDx, anchorDy, config_, targetCam,
                                                      yawDeltaDeg, pitchDeltaDeg, pauseReason))
     {

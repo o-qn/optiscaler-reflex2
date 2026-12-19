@@ -14,6 +14,7 @@ struct FgPresentPhase
     float phaseT = 1.0f;
     bool isGenerated = false;
     bool isSteady = false;
+    bool overflow = false;
     uint64_t targetEarlierUs = 0;
 };
 
