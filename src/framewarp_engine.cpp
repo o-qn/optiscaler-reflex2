@@ -366,6 +366,8 @@ void FrameWarpEngine::shutdown()
     hostFgActive_.store(false, std::memory_order_release);
     turnLatencyEmaMs_ = 0.0f;
     nativeLatencyEmaMs_ = 0.0f;
+    pendingLatSample_ = PendingLatencySample {};
+    gpuQueueEmaMs_ = 0.0f;
     device_ = nullptr;
     initialized_ = false;
     status_ = WarpStatus {};
@@ -1262,7 +1264,9 @@ bool FrameWarpEngine::onBeforePresent(ID3D12CommandQueue* queue, ID3D12Resource*
             const uint64_t nowUs = RawMouseInput::nowUs();
             if (nowUs > anchorUs && (nowUs - anchorUs) <= 150000ull)
             {
-                const float sampleMs = std::clamp(static_cast<float>(nowUs - anchorUs) / 1000.0f, 0.0f, 200.0f);
+                const float ageMs = static_cast<float>(nowUs - anchorUs) / 1000.0f;
+                status_.lastAnchorAgeMs = ageMs;
+                const float sampleMs = std::clamp(ageMs + gpuQueueEmaMs_, 0.0f, 200.0f);
                 nativeLatencyEmaMs_ =
                     (nativeLatencyEmaMs_ <= 0.0f) ? sampleMs : (nativeLatencyEmaMs_ * 0.88f + sampleMs * 0.12f);
                 status_.nativeTurnLatencyMs = nativeLatencyEmaMs_;
@@ -1517,7 +1521,7 @@ bool FrameWarpEngine::onBeforePresent(ID3D12CommandQueue* queue, ID3D12Resource*
     const Vec3 zeroPos { 0.0f, 0.0f, 0.0f };
     const Mat4 centeredRenderedW2V = math::buildWorldToView(zeroPos, sourceCam.right, sourceCam.up, sourceCam.fwd);
     Mat4 centeredTargetW2V = math::buildWorldToView(zeroPos, targetCam.right, targetCam.up, targetCam.fwd);
-    Mat4 targetProj = math::applyZoomOutToProjection(targetCam.viewToClip, config_.debugZoomOut);
+    Mat4 targetProj = math::applyProjectionZoom(targetCam.viewToClip, config_.overscanZoomIn, config_.debugZoomOut);
 
     float matrixPayload[32] {};
     if (!math::buildLatewarpMatrixBuffer(matrixPayload, centeredTargetW2V, targetProj, centeredRenderedW2V,
@@ -1541,10 +1545,56 @@ bool FrameWarpEngine::onBeforePresent(ID3D12CommandQueue* queue, ID3D12Resource*
     // Serialize access to shared GPU textures (colourCopy_, outputTex_, uiColorAlphaTex_,
     // noWarpMaskTex_) and Latewarp's single feature handle across rapid-fire FG presents.
     FrameSlot& slot = slots_[presentCount_ % kPresentSlots];
-    if (fenceValue_ > 0 && fence_->GetCompletedValue() < fenceValue_)
+    const bool needWait = (fenceValue_ > 0 && fence_->GetCompletedValue() < fenceValue_);
+    if (needWait)
     {
         fence_->SetEventOnCompletion(fenceValue_, static_cast<HANDLE>(fenceEvent_));
         WaitForSingleObject(static_cast<HANDLE>(fenceEvent_), 100);
+    }
+
+    // Complete pending GPU-fence latency sample without adding any extra wait.
+    if (pendingLatSample_.valid && fence_->GetCompletedValue() >= pendingLatSample_.fenceValue)
+    {
+        const uint64_t afterWaitUs = RawMouseInput::nowUs();
+        uint64_t gpuDoneUs = afterWaitUs;
+        if (needWait && pendingLatSample_.fenceValue == fenceValue_)
+        {
+            const float execMs = std::clamp(static_cast<float>(afterWaitUs > pendingLatSample_.submitUs
+                                                                   ? afterWaitUs - pendingLatSample_.submitUs
+                                                                   : 0ull) /
+                                                1000.0f,
+                                            0.2f, 80.0f);
+            gpuQueueEmaMs_ = (gpuQueueEmaMs_ <= 0.0f) ? execMs : (gpuQueueEmaMs_ * 0.85f + execMs * 0.15f);
+        }
+        else
+        {
+            const uint64_t elapsedUs =
+                (afterWaitUs > pendingLatSample_.submitUs) ? (afterWaitUs - pendingLatSample_.submitUs) : 0ull;
+            const uint64_t estExecUs =
+                (gpuQueueEmaMs_ > 0.1f) ? std::min<uint64_t>(elapsedUs, static_cast<uint64_t>(gpuQueueEmaMs_ * 1000.0f))
+                                        : (elapsedUs / 2ull);
+            gpuDoneUs = pendingLatSample_.submitUs + estExecUs;
+        }
+
+        if (pendingLatSample_.hasMotion)
+        {
+            const float nativeMs = std::clamp(static_cast<float>(gpuDoneUs > pendingLatSample_.anchorMouseUs
+                                                                     ? gpuDoneUs - pendingLatSample_.anchorMouseUs
+                                                                     : 0ull) /
+                                                  1000.0f,
+                                              0.0f, 200.0f);
+            const float warpMs = std::clamp(static_cast<float>(gpuDoneUs > pendingLatSample_.effectiveUsedUs
+                                                                   ? gpuDoneUs - pendingLatSample_.effectiveUsedUs
+                                                                   : 0ull) /
+                                                1000.0f,
+                                            0.0f, nativeMs);
+            nativeLatencyEmaMs_ =
+                (nativeLatencyEmaMs_ <= 0.0f) ? nativeMs : (nativeLatencyEmaMs_ * 0.88f + nativeMs * 0.12f);
+            turnLatencyEmaMs_ = (turnLatencyEmaMs_ <= 0.0f) ? warpMs : (turnLatencyEmaMs_ * 0.88f + warpMs * 0.12f);
+            status_.nativeTurnLatencyMs = nativeLatencyEmaMs_;
+            status_.turnLatencyMs = turnLatencyEmaMs_;
+        }
+        pendingLatSample_.valid = false;
     }
 
     if (FAILED(slot.alloc->Reset()) || FAILED(cmdList_->Reset(slot.alloc, nullptr)))
@@ -1747,7 +1797,7 @@ bool FrameWarpEngine::onBeforePresent(ID3D12CommandQueue* queue, ID3D12Resource*
                                                      yawDeltaDeg, pitchDeltaDeg, pauseReason))
     {
         centeredTargetW2V = math::buildWorldToView(zeroPos, targetCam.right, targetCam.up, targetCam.fwd);
-        targetProj = math::applyZoomOutToProjection(targetCam.viewToClip, config_.debugZoomOut);
+        targetProj = math::applyProjectionZoom(targetCam.viewToClip, config_.overscanZoomIn, config_.debugZoomOut);
         math::buildLatewarpMatrixBuffer(matrixPayload, centeredTargetW2V, targetProj, centeredRenderedW2V,
                                         sourceCam.viewToClip);
     }
@@ -1877,25 +1927,17 @@ bool FrameWarpEngine::onBeforePresent(ID3D12CommandQueue* queue, ID3D12Resource*
     }
 
     const uint64_t submitDoneUs = RawMouseInput::nowUs();
-    if (haveAnchorMouse && (anchorDx != 0 || anchorDy != 0))
-    {
-        const float nativeMs =
-            std::clamp(static_cast<float>(submitDoneUs > anchorMouseUs ? submitDoneUs - anchorMouseUs : 0ull) / 1000.0f,
-                       0.0f, 200.0f);
-        const double lr = std::clamp(static_cast<double>(config_.latencyReduction), 0.0, 1.0);
-        const uint64_t effectiveUsedUs =
-            (finalEndUs > anchorMouseUs)
-                ? (anchorMouseUs + static_cast<uint64_t>(static_cast<double>(finalEndUs - anchorMouseUs) * lr))
-                : anchorMouseUs;
-        const float warpMs = std::clamp(
-            static_cast<float>(submitDoneUs > effectiveUsedUs ? submitDoneUs - effectiveUsedUs : 0ull) / 1000.0f, 0.0f,
-            nativeMs);
-        nativeLatencyEmaMs_ =
-            (nativeLatencyEmaMs_ <= 0.0f) ? nativeMs : (nativeLatencyEmaMs_ * 0.88f + nativeMs * 0.12f);
-        turnLatencyEmaMs_ = (turnLatencyEmaMs_ <= 0.0f) ? warpMs : (turnLatencyEmaMs_ * 0.88f + warpMs * 0.12f);
-        status_.nativeTurnLatencyMs = nativeLatencyEmaMs_;
-        status_.turnLatencyMs = turnLatencyEmaMs_;
-    }
+    const double lr = std::clamp(static_cast<double>(config_.latencyReduction), 0.0, 1.0);
+    const uint64_t effectiveUsedUs =
+        (finalEndUs > anchorMouseUs)
+            ? (anchorMouseUs + static_cast<uint64_t>(static_cast<double>(finalEndUs - anchorMouseUs) * lr))
+            : anchorMouseUs;
+    pendingLatSample_.fenceValue = slot.fenceValue;
+    pendingLatSample_.submitUs = submitDoneUs;
+    pendingLatSample_.anchorMouseUs = anchorMouseUs;
+    pendingLatSample_.effectiveUsedUs = effectiveUsedUs;
+    pendingLatSample_.hasMotion = haveAnchorMouse && (anchorDx != 0 || anchorDy != 0);
+    pendingLatSample_.valid = true;
 
     status_.pausedReason = WarpPauseReason::None;
     status_.warpedThisFrame = true;

@@ -217,6 +217,17 @@ class FrameWarpEngine
     uint32_t maskTexHeight_ = 0;
     float turnLatencyEmaMs_ = 0.0f;
     float nativeLatencyEmaMs_ = 0.0f;
+    struct PendingLatencySample
+    {
+        uint64_t fenceValue = 0;
+        uint64_t submitUs = 0;
+        uint64_t anchorMouseUs = 0;
+        uint64_t effectiveUsedUs = 0;
+        bool hasMotion = false;
+        bool valid = false;
+    };
+    PendingLatencySample pendingLatSample_ {};
+    float gpuQueueEmaMs_ = 0.0f;
     std::atomic<bool> hostFgActive_ { false };
     std::atomic<bool> liveMouseActive_ { false };
     bool initialized_ = false;
