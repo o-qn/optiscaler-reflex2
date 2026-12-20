@@ -34,6 +34,11 @@ Mat4 buildWorldToView(const Vec3& pos, const Vec3& right, const Vec3& up, const 
 void rotateCameraBasis(const Vec3& right, const Vec3& up, const Vec3& fwd, float yawRad, float pitchRad, Vec3& outRight,
                        Vec3& outUp, Vec3& outFwd);
 
+// Scales X/Y projection focal lengths by (1 + overscanZoomIn) / (1 + debugZoomOut).
+// overscanZoomIn in [0, 0.25] narrows aimed FOV so Frame Warp pulls real rendered margin
+// pixels instead of inpainting edges; debugZoomOut in [0, 2.0] widens aimed FOV for inspection.
+Mat4 applyProjectionZoom(const Mat4& proj, float overscanZoomIn, float debugZoomOut);
+
 // Widens the projection matrix FOV by scaling X/Y focal lengths by 1 / (1 + zoomOut)
 // for inspecting warped frame edges. Returns proj unchanged when zoomOut <= 0.
 Mat4 applyZoomOutToProjection(const Mat4& proj, float zoomOut);

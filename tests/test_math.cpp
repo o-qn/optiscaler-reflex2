@@ -237,6 +237,54 @@ bool testApplyZoomOutToProjection()
     return true;
 }
 
+bool testApplyProjectionZoom()
+{
+    const Mat4 proj = makePerspectiveLH(math::degToRad(90.0f), 16.0f / 9.0f, 0.1f, 1000.0f);
+    const Mat4 zoomedIn = math::applyProjectionZoom(proj, 0.10f, 0.0f);
+    for (int i = 0; i < 16; ++i)
+    {
+        const float expected = (i == 0 || i == 5) ? (proj.m[i] * 1.10f) : proj.m[i];
+        if (!approx(zoomedIn.m[i], expected, 1e-5f))
+        {
+            std::fprintf(stderr, "overscan proj mismatch at [%d]: got %.5f expected %.5f\n", i, zoomedIn.m[i],
+                         expected);
+            return false;
+        }
+    }
+
+    const Mat4 cancelled = math::applyProjectionZoom(proj, 0.10f, 0.10f);
+    if (!expectMatApprox(cancelled, proj, 1e-6f))
+    {
+        std::fprintf(stderr, "matching overscanZoomIn and debugZoomOut should cancel to proj\n");
+        return false;
+    }
+
+    const Mat4 clamped = math::applyProjectionZoom(proj, 1.0f, 0.0f);
+    if (!approx(clamped.m[0], proj.m[0] * 1.25f, 1e-5f) || !approx(clamped.m[5], proj.m[5] * 1.25f, 1e-5f))
+    {
+        std::fprintf(stderr, "overscanZoomIn upper clamp should cap scale at 1.25\n");
+        return false;
+    }
+
+    const Mat4 view =
+        math::buildWorldToView({ 0.0f, 0.0f, 0.0f }, { 1.0f, 0.0f, 0.0f }, { 0.0f, 1.0f, 0.0f }, { 0.0f, 0.0f, 1.0f });
+    float buf[32] {};
+    if (!math::buildLatewarpMatrixBuffer(buf, view, zoomedIn, view, proj))
+    {
+        std::fprintf(stderr, "buildLatewarpMatrixBuffer failed with overscan target projection\n");
+        return false;
+    }
+    Mat4 m {}, invM {};
+    std::memcpy(m.m, buf, sizeof(float) * 16);
+    std::memcpy(invM.m, buf + 16, sizeof(float) * 16);
+    if (!expectMatApprox(math::mat4Mul(m, invM), math::mat4Identity(), 1e-3f))
+    {
+        std::fprintf(stderr, "overscan M * invM != I\n");
+        return false;
+    }
+    return true;
+}
+
 } // namespace
 
 int main()
@@ -248,6 +296,8 @@ int main()
     if (!testLatewarpMatrixBuffer())
         return 1;
     if (!testApplyZoomOutToProjection())
+        return 1;
+    if (!testApplyProjectionZoom())
         return 1;
     std::printf("test_math: all tests passed\n");
     return 0;
