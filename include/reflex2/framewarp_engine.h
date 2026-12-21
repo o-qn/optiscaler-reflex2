@@ -35,6 +35,7 @@ class FrameWarpEngine
   public:
     static constexpr uint32_t kSnapshotSlots = 4;
     static constexpr uint32_t kPresentSlots = 4;
+    static constexpr uint64_t kRetireAfterPresents = 60;
 
     FrameWarpEngine() = default;
     ~FrameWarpEngine();

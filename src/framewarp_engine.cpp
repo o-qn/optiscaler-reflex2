@@ -20,7 +20,6 @@ namespace
 {
 
 constexpr uint32_t kResourceLifecycleValidUntilPresent = 1u;
-constexpr uint64_t kRetireAfterPresents = 60u;
 
 // Descriptor layout inside auxHeap_ (38 descriptors total):
 //   [0..11]  (4 x 3): COVER     for hudlessRing_[s] (colourCopy_, hudlessRing_[s], uiColorAlphaTex_)
