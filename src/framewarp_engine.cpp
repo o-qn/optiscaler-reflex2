@@ -505,7 +505,7 @@ void FrameWarpEngine::onStreamlineResources(ID3D12Resource* depth, uint32_t dept
 
     if (depth)
     {
-        taggedDepth_ = depth;
+        setTaggedResource(taggedDepth_, depth);
         taggedDepthW_ = depthW;
         taggedDepthH_ = depthH;
         taggedDepthState_ = depthState;
@@ -515,7 +515,7 @@ void FrameWarpEngine::onStreamlineResources(ID3D12Resource* depth, uint32_t dept
     }
     if (hudless)
     {
-        taggedHudless_ = hudless;
+        setTaggedResource(taggedHudless_, hudless);
         taggedHudlessW_ = hudlessW;
         taggedHudlessH_ = hudlessH;
         taggedHudlessState_ = hudlessState;
@@ -554,19 +554,32 @@ void FrameWarpEngine::onStreamlineEvaluate(uint32_t frameId, ID3D12GraphicsComma
     }
 }
 
-void FrameWarpEngine::retireResource(ID3D12Resource* res)
+void FrameWarpEngine::setTaggedResource(ID3D12Resource*& slot, ID3D12Resource* incoming)
+{
+    if (slot == incoming)
+        return;
+    if (slot)
+        retireResource(slot, 4u);
+    slot = incoming;
+    if (slot)
+        slot->AddRef();
+}
+
+void FrameWarpEngine::retireResource(ID3D12Resource* res, uint64_t delayPresents)
 {
     if (!res)
         return;
-    retiredResources_.push_back(RetiredResource { res, presentCount_ + kRetireAfterPresents });
+    retiredResources_.push_back(RetiredResource { res, presentCount_ + delayPresents, fenceValue_ });
 }
 
 void FrameWarpEngine::flushRetiredResources(bool forceAll)
 {
+    const uint64_t completedFence = fence_ ? fence_->GetCompletedValue() : fenceValue_;
     size_t write = 0;
     for (size_t i = 0; i < retiredResources_.size(); ++i)
     {
-        if (forceAll || presentCount_ >= retiredResources_[i].retireAtPresent)
+        if (forceAll || (presentCount_ >= retiredResources_[i].retireAtPresent &&
+                         completedFence >= retiredResources_[i].retireFenceValue))
         {
             if (retiredResources_[i].res)
                 retiredResources_[i].res->Release();
@@ -1171,6 +1184,8 @@ void FrameWarpEngine::snapshotHudlessOnCmdList(ID3D12GraphicsCommandList* cmdLis
 
 void FrameWarpEngine::releaseD3D12Resources()
 {
+    setTaggedResource(taggedDepth_, nullptr);
+    setTaggedResource(taggedHudless_, nullptr);
     flushRetiredResources(true);
     for (uint32_t i = 0; i < kSnapshotSlots; ++i)
     {
@@ -1675,7 +1690,7 @@ bool FrameWarpEngine::onBeforePresent(ID3D12CommandQueue* queue, ID3D12Resource*
     if (hasTaggedHudlessFrameId_ && targetFrameId > taggedHudlessFrameId_ &&
         (targetFrameId - taggedHudlessFrameId_) > 8u)
     {
-        taggedHudless_ = nullptr;
+        setTaggedResource(taggedHudless_, nullptr);
         hasTaggedHudlessFrameId_ = false;
     }
 

@@ -116,6 +116,7 @@ class FrameWarpEngine
     {
         ID3D12Resource* res = nullptr;
         uint64_t retireAtPresent = 0;
+        uint64_t retireFenceValue = 0;
     };
 
     bool ensureCommandObjects();
@@ -134,7 +135,8 @@ class FrameWarpEngine
     void updateAuxMaskDescriptors(uint32_t slot);
     void updateAuxEdgeBlurDescriptors();
     void rebuildAllAuxDescriptors();
-    void retireResource(ID3D12Resource* res);
+    void setTaggedResource(ID3D12Resource*& slot, ID3D12Resource* incoming);
+    void retireResource(ID3D12Resource* res, uint64_t delayPresents = kRetireAfterPresents);
     void flushRetiredResources(bool forceAll);
     void releaseD3D12Resources();
 
