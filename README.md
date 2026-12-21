@@ -48,9 +48,6 @@ g++ -std=c++20 -Wall -Wextra -Werror -Iinclude src/raw_input_win32.cpp tests/tes
 g++ -std=c++20 -Wall -Wextra -Werror -Iinclude src/math.cpp src/fg_cadence.cpp tests/test_fg_cadence.cpp -o test_fg_cadence && ./test_fg_cadence
 ```
 
-## Credits
+## Inspiration
 
-The NGX feature 15 parameter names, `Latewarp.MatrixBuffer` layout, Streamline camera matching, and pause heuristics draw from two MIT-licensed projects:
-
-- [chasmlol/reflex2-framewarp-reshade](https://github.com/chasmlol/reflex2-framewarp-reshade)
-- [JeanueOW/reflex2warp](https://github.com/JeanueOW/reflex2warp)
+Inspired by earlier ReShade-based Reflex 2 Frame Warp projects ([chasmlol/reflex2-framewarp-reshade](https://github.com/chasmlol/reflex2-framewarp-reshade) and [JeanueOW/reflex2warp](https://github.com/JeanueOW/reflex2warp)).
