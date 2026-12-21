@@ -484,6 +484,8 @@ void FrameWarpEngine::onSimulationStart(uint32_t frameId)
 void FrameWarpEngine::onPresentStart(uint32_t frameId)
 {
     std::scoped_lock lock(stateMutex_);
+    if (hasPresentingFrameId_ && presentingFrameId_ == frameId)
+        return;
     presentingFrameId_ = frameId;
     hasPresentingFrameId_ = true;
 }

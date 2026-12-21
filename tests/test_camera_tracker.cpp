@@ -275,6 +275,34 @@ bool testPauseGatingAndAngleClamp()
     return true;
 }
 
+bool testDuplicateSimulationStartIgnored()
+{
+    CameraTracker tracker;
+    tracker.recordSimulationStart(77, 100000, 10, -5, true, 1);
+    tracker.recordSimulationStart(77, 105000, 42, -19, true, 9);
+
+    uint64_t ts = 0;
+    int64_t mx = 0;
+    int64_t my = 0;
+    uint64_t seq = 0;
+    bool hasMouse = false;
+    if (!tracker.findSimulationStart(77, ts, &mx, &my, &hasMouse, &seq))
+    {
+        std::fprintf(stderr, "duplicate marker test: expected simulation start entry for frame 77\n");
+        return false;
+    }
+    if (ts != 100000 || mx != 10 || my != -5 || !hasMouse || seq != 1)
+    {
+        std::fprintf(stderr,
+                     "duplicate marker test: expected first sample (100000, 10, -5, seq=1), got (%llu, %lld, %lld, "
+                     "seq=%llu)\n",
+                     static_cast<unsigned long long>(ts), static_cast<long long>(mx), static_cast<long long>(my),
+                     static_cast<unsigned long long>(seq));
+        return false;
+    }
+    return true;
+}
+
 } // namespace
 
 int main()
@@ -286,6 +314,8 @@ int main()
     if (!testMedianTrustCalibrationAndAnchor())
         return 1;
     if (!testPauseGatingAndAngleClamp())
+        return 1;
+    if (!testDuplicateSimulationStartIgnored())
         return 1;
     std::printf("test_camera_tracker: all tests passed\n");
     return 0;

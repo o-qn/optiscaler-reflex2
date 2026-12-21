@@ -52,6 +52,13 @@ void CameraTracker::recordSimulationStart(uint32_t frameId, uint64_t timestampUs
         return;
 
     std::scoped_lock lock(mutex_);
+    for (size_t i = 0; i < simStartCount_; ++i)
+    {
+        const size_t idx = (simStartWriteIndex_ + kSimStartRingSize - 1 - i) % kSimStartRingSize;
+        if (simStartRing_[idx].valid && simStartRing_[idx].frameId == frameId)
+            return;
+    }
+
     simStartRing_[simStartWriteIndex_] =
         SimStartEntry { frameId, timestampUs, mouseX, mouseY, mouseSeq, hasMouse, true };
     simStartWriteIndex_ = (simStartWriteIndex_ + 1) % kSimStartRingSize;
