@@ -4,6 +4,7 @@
 #include "reflex2/fg_cadence.h"
 #include "reflex2/latewarp_ngx.h"
 #include "reflex2/raw_input.h"
+#include "reflex2/temporal_hud.h"
 #include "reflex2/types.h"
 
 #include <atomic>
@@ -88,6 +89,8 @@ class FrameWarpEngine
         ID3D12CommandAllocator* alloc = nullptr;
         ID3D12Resource* matrixBuf = nullptr;
         uint8_t* matrixMap = nullptr;
+        ID3D12Resource* temporalMatrixBuf = nullptr;
+        uint8_t* temporalMatrixMap = nullptr;
         uint64_t fenceValue = 0;
     };
 
@@ -123,6 +126,7 @@ class FrameWarpEngine
     bool ensureCommandObjects();
     bool ensureTextures(uint32_t width, uint32_t height, uint32_t dxgiFormat);
     bool ensureGunMaskTexture(uint32_t width, uint32_t height);
+    bool ensureTemporalHudTextures(uint32_t width, uint32_t height, uint32_t dxgiFormat);
     bool ensureEdgeBlurTexture(uint32_t width, uint32_t height, uint32_t dxgiFormat);
     bool ensureDepthSnapshot(uint32_t slot, uint32_t width, uint32_t height, uint32_t readableFormat, uint32_t flags);
     bool ensureHudlessSnapshot(uint32_t slot, uint32_t width, uint32_t height, uint32_t rawFormat);
@@ -134,6 +138,8 @@ class FrameWarpEngine
     void updateAuxColorDescriptors(uint32_t slot);
     void updateAuxUnhudDescriptors();
     void updateAuxMaskDescriptors(uint32_t slot);
+    void updateAuxTemporalUpdateDescriptors();
+    void updateAuxTemporalMaskDescriptors();
     void updateAuxEdgeBlurDescriptors();
     void rebuildAllAuxDescriptors();
     void setTaggedResource(ID3D12Resource*& slot, ID3D12Resource* incoming);
@@ -142,6 +148,7 @@ class FrameWarpEngine
     void releaseD3D12Resources();
 
     CameraTracker cameraTracker_;
+    TemporalHudTracker temporalHud_;
     FgCadenceTracker fgCadence_;
     RawMouseInput rawInput_;
     LatewarpSession latewarp_;
@@ -191,6 +198,8 @@ class FrameWarpEngine
     ID3D12Resource* fgApartTex_ = nullptr;
     ID3D12Resource* fgSceneTex_ = nullptr;
     ID3D12Resource* noWarpMaskTex_ = nullptr;
+    ID3D12Resource* prevBackbuffer_ = nullptr;
+    ID3D12Resource* temporalHudConf_[2] {};
     ID3D12Resource* edgeBlurTex_ = nullptr;
     ID3D12Resource* outputTex_ = nullptr;
 
@@ -204,6 +213,10 @@ class FrameWarpEngine
     ID3D12PipelineState* fgUnhudPso_ = nullptr;
     ID3D12RootSignature* edgeBlurRootSig_ = nullptr;
     ID3D12PipelineState* edgeBlurPso_ = nullptr;
+    ID3D12RootSignature* temporalHudUpdateRootSig_ = nullptr;
+    ID3D12PipelineState* temporalHudUpdatePso_ = nullptr;
+    ID3D12RootSignature* temporalHudMaskRootSig_ = nullptr;
+    ID3D12PipelineState* temporalHudMaskPso_ = nullptr;
     ID3D12DescriptorHeap* auxHeap_ = nullptr;
 
     bool uiMaskInSrvState_ = false;
@@ -218,6 +231,10 @@ class FrameWarpEngine
     uint32_t edgeBlurFormat_ = 0;
     uint32_t maskTexWidth_ = 0;
     uint32_t maskTexHeight_ = 0;
+    uint32_t temporalHudW_ = 0;
+    uint32_t temporalHudH_ = 0;
+    uint32_t temporalHudFormat_ = 0;
+    uint32_t temporalHudPing_ = 0;
     float turnLatencyEmaMs_ = 0.0f;
     float nativeLatencyEmaMs_ = 0.0f;
     struct PendingLatencySample

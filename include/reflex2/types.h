@@ -71,6 +71,7 @@ struct WarpConfig
     float sensitivityPitchDegPerCount = 0.06f; // Fallback vertical sensitivity
     bool invertY = false;
     bool useHudless = true;              // Use Streamline HUD-less + diff alpha mask when available
+    bool autoStaticHud = true;           // Temporally lock static HUD in 1x when HUD-less is unavailable
     float hudDiffThreshold = 0.03f;      // Pixel difference threshold for HUD mask
     float gunMaskDistanceMeters = 0.75f; // Exclude first-person weapon/hands nearer than this (0 disables)
     bool edgeBlur = false;               // Soften exposed/inpainted screen edges during fast turns
@@ -108,6 +109,7 @@ struct WarpStatus
     float lastEarlierMs = 0.0f;
     float lastAnchorAgeMs = 0.0f;
     bool hudlessActive = false;
+    bool temporalHudActive = false;
     bool gunMaskActive = false;
     bool edgeBlurActive = false;
     bool usingDepthSnapshot = false;

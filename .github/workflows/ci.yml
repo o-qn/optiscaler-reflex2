@@ -37,10 +37,12 @@ jobs:
           g++ -std=c++20 -Wall -Wextra -Werror -Iinclude src/math.cpp src/camera_tracker.cpp tests/test_camera_tracker.cpp -o build/test_camera
           g++ -std=c++20 -Wall -Wextra -Werror -Iinclude src/raw_input_win32.cpp tests/test_raw_input.cpp -o build/test_raw_input
           g++ -std=c++20 -Wall -Wextra -Werror -Iinclude src/math.cpp src/fg_cadence.cpp tests/test_fg_cadence.cpp -o build/test_fg_cadence
+          g++ -std=c++20 -Wall -Wextra -Werror -Iinclude src/math.cpp src/temporal_hud.cpp tests/test_temporal_hud.cpp -o build/test_temporal_hud
           ./build/test_math
           ./build/test_camera
           ./build/test_raw_input
           ./build/test_fg_cadence
+          ./build/test_temporal_hud
 
   windows-msvc:
     name: Windows MSVC Static Lib & HLSL Build
@@ -56,9 +58,9 @@ jobs:
         shell: cmd
         run: |
           if not exist build mkdir build
-          cl /nologo /std:c++20 /W4 /WX /EHsc /Iinclude /Fo:build\ /c src\math.cpp src\camera_tracker.cpp src\raw_input_win32.cpp src\fg_cadence.cpp src\latewarp_ngx_d3d12.cpp src\framewarp_engine.cpp
+          cl /nologo /std:c++20 /W4 /WX /EHsc /Iinclude /Fo:build\ /c src\math.cpp src\camera_tracker.cpp src\raw_input_win32.cpp src\fg_cadence.cpp src\temporal_hud.cpp src\latewarp_ngx_d3d12.cpp src\framewarp_engine.cpp
           if errorlevel 1 exit /b 1
-          lib /nologo /OUT:build\reflex2.lib build\math.obj build\camera_tracker.obj build\raw_input_win32.obj build\fg_cadence.obj build\latewarp_ngx_d3d12.obj build\framewarp_engine.obj
+          lib /nologo /OUT:build\reflex2.lib build\math.obj build\camera_tracker.obj build\raw_input_win32.obj build\fg_cadence.obj build\temporal_hud.obj build\latewarp_ngx_d3d12.obj build\framewarp_engine.obj
           if errorlevel 1 exit /b 1
           cl /nologo /std:c++20 /W4 /WX /EHsc /Iinclude tests\test_math.cpp build\reflex2.lib /Fe:build\test_math.exe
           if errorlevel 1 exit /b 1
@@ -68,6 +70,8 @@ jobs:
           if errorlevel 1 exit /b 1
           cl /nologo /std:c++20 /W4 /WX /EHsc /Iinclude tests\test_fg_cadence.cpp build\reflex2.lib /Fe:build\test_fg_cadence.exe
           if errorlevel 1 exit /b 1
+          cl /nologo /std:c++20 /W4 /WX /EHsc /Iinclude tests\test_temporal_hud.cpp build\reflex2.lib /Fe:build\test_temporal_hud.exe
+          if errorlevel 1 exit /b 1
           build\test_math.exe
           if errorlevel 1 exit /b 1
           build\test_camera.exe
@@ -75,6 +79,8 @@ jobs:
           build\test_raw_input.exe
           if errorlevel 1 exit /b 1
           build\test_fg_cadence.exe
+          if errorlevel 1 exit /b 1
+          build\test_temporal_hud.exe
 
       - name: Compile SM5.0 HLSL shaders
         shell: cmd
