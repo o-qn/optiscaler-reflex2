@@ -88,6 +88,10 @@ jobs:
           fxc /nologo /T cs_5_0 /E main /Fo build\fg_unhud_cs.cso /Fh build\fg_unhud_cs_bytecode.h /Vn kFgUnhudCsBytecode shaders\fg_unhud_cs.hlsl
           if errorlevel 1 exit /b 1
           fxc /nologo /T cs_5_0 /E main /Fo build\edge_blur_cs.cso /Fh build\edge_blur_cs_bytecode.h /Vn kEdgeBlurCsBytecode shaders\edge_blur_cs.hlsl
+          if errorlevel 1 exit /b 1
+          fxc /nologo /T cs_5_0 /E main /Fo build\temporal_hud_update_cs.cso /Fh build\temporal_hud_update_cs_bytecode.h /Vn kTemporalHudUpdateCsBytecode shaders\temporal_hud_update_cs.hlsl
+          if errorlevel 1 exit /b 1
+          fxc /nologo /T cs_5_0 /E main /Fo build\temporal_hud_mask_cs.cso /Fh build\temporal_hud_mask_cs_bytecode.h /Vn kTemporalHudMaskCsBytecode shaders\temporal_hud_mask_cs.hlsl
 
       - name: Upload SM5.0 shader bytecode headers
         uses: actions/upload-artifact@v4
