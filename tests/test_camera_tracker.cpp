@@ -462,6 +462,50 @@ bool testEasedCameraToleranceAndSmoothFade()
     return true;
 }
 
+bool testOrbitPivotAndFovScaling()
+{
+    CameraTracker tracker;
+    constexpr float kTruePivot = 3.6f;
+    CameraConstants prev {};
+    for (int i = 0; i < 12; ++i)
+    {
+        const float yawDeg = static_cast<float>(i) * 3.0f;
+        CameraConstants c = makeCam(static_cast<uint32_t>(100 + i), yawDeg, 0.0f);
+        // Camera orbits at radius kTruePivot around origin.
+        c.pos = { -c.fwd.x * kTruePivot, -c.fwd.y * kTruePivot, -c.fwd.z * kTruePivot };
+        if (i > 0)
+            tracker.updateCalibration(prev, c, 25, 0);
+        prev = c;
+    }
+    if (tracker.pivotSampleCount() < 5 || std::fabs(tracker.estimatedPivotDistance() - kTruePivot) > 0.2f)
+    {
+        std::fprintf(stderr, "orbit pivot test failed: samples=%u dist=%.3f expected %.3f\n",
+                     tracker.pivotSampleCount(), tracker.estimatedPivotDistance(), kTruePivot);
+        return false;
+    }
+
+    // FOV-scaled max angle: narrow ~45 deg hFOV halves 10 deg cap to ~5 deg.
+    WarpConfig cfg {};
+    cfg.maxAngleDeg = 10.0f;
+    cfg.fovScaledMaxAngle = true;
+    CameraConstants narrow = makeCam(200, 0.0f, 0.0f);
+    narrow.viewToClip.m[0] = 1.0f / std::tan(math::degToRad(22.5f)); // 45 deg hFOV
+    const float narrowCap = CameraTracker::effectiveMaxAngleDeg(narrow, cfg, 1.0f);
+    if (std::fabs(narrowCap - 5.0f) > 0.1f)
+    {
+        std::fprintf(stderr, "FOV-scaled max angle failed: got %.3f expected 5.0\n", narrowCap);
+        return false;
+    }
+    // Reversal scale reduces cap further.
+    const float revCap = CameraTracker::effectiveMaxAngleDeg(narrow, cfg, 0.5f);
+    if (std::fabs(revCap - 2.5f) > 0.1f)
+    {
+        std::fprintf(stderr, "reversal-scaled max angle failed: got %.3f expected 2.5\n", revCap);
+        return false;
+    }
+    return true;
+}
+
 bool testDuplicateSimulationStartIgnored()
 {
     CameraTracker tracker;
@@ -507,6 +551,8 @@ int main()
     if (!testAngleCalibrationPath())
         return 1;
     if (!testEasedCameraToleranceAndSmoothFade())
+        return 1;
+    if (!testOrbitPivotAndFovScaling())
         return 1;
     if (!testDuplicateSimulationStartIgnored())
         return 1;

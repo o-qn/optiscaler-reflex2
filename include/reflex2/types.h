@@ -79,13 +79,18 @@ struct WarpConfig
     bool invertY = false;
     bool useHudless = true;              // Use Streamline HUD-less + diff alpha mask when available
     bool autoStaticHud = true;           // Temporally lock static HUD in 1x when HUD-less is unavailable
+    bool thirdPersonCharMask = false;    // Protect foreground 3rd-person character via depth + MV NoWarpMask
+    float thirdPersonPivotMeters = 0.0f; // 0 = auto-estimate orbit pivot distance from camera translation
     float hudDiffThreshold = 0.03f;      // Pixel difference threshold for HUD mask
     float gunMaskDistanceMeters = 0.75f; // Exclude first-person weapon/hands nearer than this (0 disables)
-    bool edgeBlur = false;               // Soften exposed/inpainted screen edges during fast turns
-    float edgeBlurStrength = 0.5f;       // [0.1..1.5] inward blur reach scale
+    bool edgeBlur = false;               // Narrow-strip post-warp edge reflection (excludes HUD & masks)
+    float edgeBlurStrength = 0.5f;       // [0.1..1.5] inward reflection reach scale
     uint32_t mirrorEdgePadPx = 0;        // [0..128] mirrored border padding (0 = off, multiples of 8)
     float overscanZoomIn = 0.0f;         // [0..0.25] narrow aimed FOV to pull real rendered margin pixels
     float debugZoomOut = 0.0f;           // [0..1.0] widen aimed FOV to inspect warp edges (non-persistent)
+    float drawAhead = 0.0f;              // [0..1.5] lead game camera via Raw Input (0 = off; offline SP only)
+    bool drawAheadVertical = false;      // Opt-in vertical Draw Ahead lead
+    bool fovScaledMaxAngle = true;       // Scale max warp angle by horizontal FOV relative to 90 deg
     FgTimingMode fgTimingMode = FgTimingMode::Auto;
     CameraSourceMode cameraSource = CameraSourceMode::Auto;
     float manualFovDeg = 0.0f;       // 0 = auto from Streamline/FSR/XeSS (60 deg fallback)
@@ -121,6 +126,7 @@ struct WarpStatus
     bool hudlessActive = false;
     bool temporalHudActive = false;
     bool gunMaskActive = false;
+    bool charMaskActive = false;
     bool edgeBlurActive = false;
     bool mirrorEdgePadActive = false;
     bool usingDepthSnapshot = false;
@@ -129,6 +135,7 @@ struct WarpStatus
     bool liveMouseActive = false;
     bool usingUniversalCamera = false;
     bool hasMotionVectors = false;
+    bool drawAheadActive = false;
 
     float turnLatencyMs = 0.0f;
     float nativeTurnLatencyMs = 0.0f;
@@ -136,6 +143,9 @@ struct WarpStatus
     float measuredPitchDegPerCount = 0.0f;
     float lastYawDeltaDeg = 0.0f;
     float lastPitchDeltaDeg = 0.0f;
+    float detectedPivotMeters = 0.0f;
+    int32_t drawAheadLeadX = 0;
+    int32_t drawAheadLeadY = 0;
 
     uint64_t warpedFrames = 0;
     uint64_t skippedFrames = 0;
@@ -151,6 +161,8 @@ struct MouseSample
     uint64_t timestampUs = 0;
     int64_t totalX = 0;
     int64_t totalY = 0;
+    uint64_t travelX = 0;
+    uint64_t travelY = 0;
 };
 
 struct UpscalerFrameInputs

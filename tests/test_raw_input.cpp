@@ -154,6 +154,48 @@ bool testConsumedSequenceAndFloor()
     return true;
 }
 
+bool testTravelLeadAndLatestSamples()
+{
+    MouseDeltaRing ring;
+    const uint64_t s1 = ring.push(10, -4, 1000);
+    const uint64_t s2 = ring.push(-6, 4, 2000);
+    ring.markConsumed(s2, 5, -2);
+
+    int64_t lx = 0;
+    int64_t ly = 0;
+    ring.consumedLead(lx, ly);
+    if (lx != 5 || ly != -2)
+    {
+        std::fprintf(stderr, "consumedLead mismatch: got (%lld, %lld)\n", static_cast<long long>(lx),
+                     static_cast<long long>(ly));
+        return false;
+    }
+
+    uint64_t cSeq = 0;
+    int64_t cx = 0;
+    int64_t cy = 0;
+    uint64_t tx = 0;
+    uint64_t ty = 0;
+    ring.consumedTravelSnapshot(cSeq, cx, cy, tx, ty);
+    if (cSeq != s2 || cx != 4 || cy != 0 || tx != 16 || ty != 8)
+    {
+        std::fprintf(stderr, "consumedTravelSnapshot mismatch: seq=%llu tot=(%lld,%lld) trv=(%llu,%llu)\n",
+                     static_cast<unsigned long long>(cSeq), static_cast<long long>(cx), static_cast<long long>(cy),
+                     static_cast<unsigned long long>(tx), static_cast<unsigned long long>(ty));
+        return false;
+    }
+
+    MouseSample latest[4] {};
+    const size_t got = ring.latestSamples(latest, 4);
+    if (got != 2 || latest[0].dx != -6 || latest[1].dx != 10 || latest[0].travelX != 16)
+    {
+        std::fprintf(stderr, "latestSamples mismatch: got=%zu\n", got);
+        return false;
+    }
+    (void) s1;
+    return true;
+}
+
 } // namespace
 
 int main()
@@ -163,6 +205,8 @@ int main()
     if (!testWrapAround())
         return 1;
     if (!testConsumedSequenceAndFloor())
+        return 1;
+    if (!testTravelLeadAndLatestSamples())
         return 1;
     std::printf("test_raw_input: all tests passed\n");
     return 0;

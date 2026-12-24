@@ -1,6 +1,7 @@
 #pragma once
 
 #include "reflex2/camera_tracker.h"
+#include "reflex2/draw_ahead.h"
 #include "reflex2/fg_cadence.h"
 #include "reflex2/latewarp_ngx.h"
 #include "reflex2/mv_camera.h"
@@ -52,8 +53,15 @@ class FrameWarpEngine
 
     void onRawMouseDelta(int32_t dx, int32_t dy);
     uint64_t onRawMouseArrived(int32_t dx, int32_t dy);
-    void onRawMouseConsumed(uint64_t seq);
+    void onRawMouseConsumed(uint64_t seq, int64_t leadTotalX = 0, int64_t leadTotalY = 0);
     uint64_t currentRawMouseSeq() const;
+
+    // Draw Ahead lead prediction (safe to call from the Raw Input thread without waiting on GPU).
+    void computeDrawAheadPacketDelta(int32_t rawDx, int32_t rawDy, int32_t& outAddDx, int32_t& outAddDy,
+                                     int64_t& outLeadTotalX, int64_t& outLeadTotalY);
+    bool pollDrawAheadSettle(int32_t& outSettleDx, int32_t& outSettleDy, int64_t& outLeadTotalX,
+                             int64_t& outLeadTotalY);
+    void resetDrawAheadLead();
 
     void setConfig(const WarpConfig& cfg);
     WarpConfig config() const;
@@ -96,6 +104,8 @@ class FrameWarpEngine
         uint8_t* matrixMap = nullptr;
         ID3D12Resource* temporalMatrixBuf = nullptr;
         uint8_t* temporalMatrixMap = nullptr;
+        ID3D12Resource* charMaskCbBuf = nullptr;
+        uint8_t* charMaskCbMap = nullptr;
         ID3D12Resource* mvProbeReadback = nullptr;
         uint8_t* mvProbeMap = nullptr;
         uint64_t mvProbeFenceValue = 0;
@@ -172,6 +182,8 @@ class FrameWarpEngine
     bool ensureCommandObjects();
     bool ensureTextures(uint32_t width, uint32_t height, uint32_t dxgiFormat);
     bool ensureGunMaskTexture(uint32_t width, uint32_t height);
+    bool ensureCharacterMaskTexture(uint32_t width, uint32_t height);
+    void retireCharacterMaskTexture();
     bool ensureTemporalHudTextures(uint32_t width, uint32_t height, uint32_t dxgiFormat);
     bool ensureEdgeBlurTexture(uint32_t width, uint32_t height, uint32_t dxgiFormat);
     bool ensureMirrorPadTextures(uint32_t width, uint32_t height, uint32_t padPx, uint32_t dxgiFormat,
@@ -215,6 +227,27 @@ class FrameWarpEngine
     WarpConfig config_ {};
     WarpStatus status_ {};
 
+    struct DrawAheadRuntimeState
+    {
+        float share = 0.0f;
+        bool vertical = false;
+        bool liveMouse = false;
+        bool paused = true;
+        bool yawTrusted = false;
+        bool pitchTrusted = false;
+        float signedYawDegPerCount = 0.0f;
+        float signedPitchDegPerCount = 0.0f;
+        float maxAngleDeg = 20.0f;
+        float reachSec = 0.0f;
+        float inputDelaySec = 0.0f;
+        uint64_t lastWarpedUs = 0;
+    };
+    mutable std::mutex drawAheadMutex_;
+    DrawAheadRuntimeState drawAheadState_ {};
+    DrawAheadHand drawAheadHand_ {};
+    int64_t drawAheadLeadX_ = 0;
+    int64_t drawAheadLeadY_ = 0;
+
     CameraConstants prevCalibCam_ {};
     bool hasPrevCalibCam_ = false;
     uint64_t prevCalibTimestampUs_ = 0;
@@ -229,6 +262,8 @@ class FrameWarpEngine
     int64_t upscalerAnchorMouseX_ = 0;
     int64_t upscalerAnchorMouseY_ = 0;
     uint64_t upscalerAnchorMouseSeq_ = 0;
+    uint64_t upscalerAnchorTravelX_ = 0;
+    uint64_t upscalerAnchorTravelY_ = 0;
     int64_t prevUpscalerConsumedX_ = 0;
     int64_t prevUpscalerConsumedY_ = 0;
     int64_t prevUpscalerArrivedX_ = 0;
@@ -278,6 +313,7 @@ class FrameWarpEngine
     ID3D12Resource* fgApartTex_ = nullptr;
     ID3D12Resource* fgSceneTex_ = nullptr;
     ID3D12Resource* noWarpMaskTex_ = nullptr;
+    ID3D12Resource* characterMaskTex_ = nullptr;
     ID3D12Resource* prevBackbuffer_ = nullptr;
     ID3D12Resource* temporalHudConf_[2] {};
     ID3D12Resource* mvProbeTex_ = nullptr;
@@ -312,6 +348,8 @@ class FrameWarpEngine
     ID3D12PipelineState* mirrorPadRgbaPso_ = nullptr;
     ID3D12RootSignature* mirrorPadRRootSig_ = nullptr;
     ID3D12PipelineState* mirrorPadRPso_ = nullptr;
+    ID3D12RootSignature* charMaskRootSig_ = nullptr;
+    ID3D12PipelineState* charMaskPso_ = nullptr;
     ID3D12DescriptorHeap* auxHeap_ = nullptr;
 
     bool uiMaskInSrvState_ = false;
@@ -334,6 +372,8 @@ class FrameWarpEngine
     uint32_t paddedMaskH_ = 0;
     uint32_t maskTexWidth_ = 0;
     uint32_t maskTexHeight_ = 0;
+    uint32_t charMaskW_ = 0;
+    uint32_t charMaskH_ = 0;
     uint32_t temporalHudW_ = 0;
     uint32_t temporalHudH_ = 0;
     uint32_t temporalHudFormat_ = 0;

@@ -1,5 +1,6 @@
 #include "reflex2/framewarp_engine.h"
 
+#include "reflex2/character_mask_cs_bytecode.h"
 #include "reflex2/depth_extract_cs_bytecode.h"
 #include "reflex2/edge_blur_cs_bytecode.h"
 #include "reflex2/fg_apart_cs_bytecode.h"
@@ -27,30 +28,33 @@ namespace
 
 constexpr uint32_t kResourceLifecycleValidUntilPresent = 1u;
 
-// Descriptor layout inside auxHeap_ (136 descriptors total):
-//   [0..11]  (4 x 3):   COVER                for hudlessRing_[s] (colourCopy_, hudlessRing_[s], uiColorAlphaTex_)
-//   [12..23] (4 x 3):   APART                for hudlessRing_[s] (colourCopy_, hudlessRing_[s], fgApartTex_)
-//   [24..26] (1 x 3):   UNHUD                                    (colourCopy_, fgApartTex_, fgSceneTex_)
-//   [27..34] (4 x 2):   MASK                 for depthRing_[s]   (depthRing_[s], noWarpMaskTex_)
-//   [35..37] (1 x 3):   EDGE_BLUR                                (outputTex_, uiColorAlphaTex_, edgeBlurTex_)
-//   [38..45] (2 x 4):   TEMPORAL_UPDATE      for ping {0, 1}     (colourCopy_, prevBackbuffer_, conf[ping],
-//   conf[1-ping]) [46..69] (2x4x3):   TEMPORAL_MASK        for writeIdx, slot  (conf[writeIdx], depthRing_[s],
-//   noWarpMaskTex_) [70..75] (2 x 3):   TEMPORAL_MASK_NODEP  for writeIdx        (conf[writeIdx], conf[writeIdx],
-//   noWarpMaskTex_) [76..87] (4 x 3):   MV_PROBE             for mvRing_[s]      (mvRing_[s], depthRing_[s],
-//   mvProbeTex_) [88..95] (4 x 2):   DEPTH_EXTRACT        for depthRing_[s]   (rawTex plane0 SRV, tex R32F UAV)
-//   [96..135](4x5x2):   MIRROR_PAD           for present slot    (colour, backbuffer, ui, depth, noWarpMask)
+// Descriptor layout inside auxHeap_ (168 descriptors total):
+//   [0..11]   (4 x 3):   COVER                for hudlessRing_[s] (colourCopy_, hudlessRing_[s], uiColorAlphaTex_)
+//   [12..23]  (4 x 3):   APART                for hudlessRing_[s] (colourCopy_, hudlessRing_[s], fgApartTex_)
+//   [24..26]  (1 x 3):   UNHUD                                    (colourCopy_, fgApartTex_, fgSceneTex_)
+//   [27..34]  (4 x 2):   MASK                 for depthRing_[s]   (depthRing_[s], noWarpMaskTex_)
+//   [35..37]  (1 x 3):   (reserved legacy edge blur slot; dynamic edge blur uses [152..167])
+//   [38..45]  (2 x 4):   TEMPORAL_UPDATE      for ping {0, 1}     (colourCopy_, prevBackbuffer_, conf[ping],
+//   conf[1-ping]) [46..69]  (2x4x3):   TEMPORAL_MASK        for writeIdx, slot  (conf[writeIdx], depthRing_[s],
+//   noWarpMaskTex_) [70..75]  (2 x 3):   TEMPORAL_MASK_NODEP  for writeIdx        (conf[writeIdx], conf[writeIdx],
+//   noWarpMaskTex_) [76..87]  (4 x 3):   MV_PROBE             for mvRing_[s]      (mvRing_[s], depthRing_[s],
+//   mvProbeTex_) [88..95]  (4 x 2):   DEPTH_EXTRACT        for depthRing_[s]   (rawTex plane0 SRV, tex R32F UAV)
+//   [96..135] (4x5x2):   MIRROR_PAD           for present slot    (colour, backbuffer, ui, depth, noWarpMask)
+//   [136..151](4 x 4):   CHAR_MASK            for present slot    (depth, mv, existingMask, characterMaskTex_)
+//   [152..167](4 x 4):   EDGE_BLUR_DYN        for present slot    (outputTex_, uiColorAlphaTex_, mask, edgeBlurTex_)
 constexpr uint32_t kCoverBaseDesc = 0u;
 constexpr uint32_t kApartBaseDesc = 12u;
 constexpr uint32_t kUnhudBaseDesc = 24u;
 constexpr uint32_t kMaskBaseDesc = 27u;
-constexpr uint32_t kEdgeBlurBaseDesc = 35u;
 constexpr uint32_t kTemporalUpdateBaseDesc = 38u;
 constexpr uint32_t kTemporalMaskBaseDesc = 46u;
 constexpr uint32_t kTemporalMaskNoDepthBaseDesc = 70u;
 constexpr uint32_t kMvProbeBaseDesc = 76u;
 constexpr uint32_t kDepthExtractBaseDesc = 88u;
 constexpr uint32_t kMirrorPadBaseDesc = 96u;
-constexpr uint32_t kAuxHeapDescriptors = 136u;
+constexpr uint32_t kCharMaskBaseDesc = 136u;
+constexpr uint32_t kEdgeBlurDynBaseDesc = 152u;
+constexpr uint32_t kAuxHeapDescriptors = 168u;
 constexpr uint32_t kMvProbeRowPitch = 256u;
 constexpr uint32_t kMvProbeBufferBytes = kMvProbeRowPitch * 8u;
 
@@ -333,7 +337,7 @@ bool createCbvComputePass(ID3D12Device* device, PfnSerializeRootSig serializeRoo
 bool createEdgeBlurPass(ID3D12Device* device, PfnSerializeRootSig serializeRootSig, const void* bytecode,
                         size_t bytecodeSize, ID3D12RootSignature*& outRootSig, ID3D12PipelineState*& outPso)
 {
-    return createCbvComputePass(device, serializeRootSig, 2u, 8u, bytecode, bytecodeSize, outRootSig, outPso);
+    return createCbvComputePass(device, serializeRootSig, 3u, 8u, bytecode, bytecodeSize, outRootSig, outPso);
 }
 
 } // namespace
@@ -419,6 +423,15 @@ void FrameWarpEngine::shutdown()
     upscalerAnchorMouseX_ = 0;
     upscalerAnchorMouseY_ = 0;
     upscalerAnchorMouseSeq_ = 0;
+    upscalerAnchorTravelX_ = 0;
+    upscalerAnchorTravelY_ = 0;
+    {
+        std::scoped_lock daLock(drawAheadMutex_);
+        drawAheadState_ = DrawAheadRuntimeState {};
+        drawAheadHand_ = DrawAheadHand {};
+        drawAheadLeadX_ = 0;
+        drawAheadLeadY_ = 0;
+    }
     prevUpscalerConsumedX_ = 0;
     prevUpscalerConsumedY_ = 0;
     prevUpscalerArrivedX_ = 0;
@@ -508,7 +521,128 @@ uint64_t FrameWarpEngine::onRawMouseArrived(int32_t dx, int32_t dy)
     return rawInput_.ring().push(dx, dy, RawMouseInput::nowUs());
 }
 
-void FrameWarpEngine::onRawMouseConsumed(uint64_t seq) { rawInput_.ring().markConsumed(seq); }
+void FrameWarpEngine::onRawMouseConsumed(uint64_t seq, int64_t leadTotalX, int64_t leadTotalY)
+{
+    rawInput_.ring().markConsumed(seq, leadTotalX, leadTotalY);
+}
+
+void FrameWarpEngine::computeDrawAheadPacketDelta(int32_t rawDx, int32_t rawDy, int32_t& outAddDx, int32_t& outAddDy,
+                                                  int64_t& outLeadTotalX, int64_t& outLeadTotalY)
+{
+    (void) rawDx;
+    (void) rawDy;
+    outAddDx = 0;
+    outAddDy = 0;
+
+    std::scoped_lock lock(drawAheadMutex_);
+    const DrawAheadRuntimeState& st = drawAheadState_;
+    const uint64_t nowUs = RawMouseInput::nowUs();
+    const bool active = st.share > 0.0f && st.liveMouse && !st.paused && st.reachSec >= 0.001f &&
+                        st.reachSec <= 0.200f && st.lastWarpedUs > 0u && nowUs >= st.lastWarpedUs &&
+                        (nowUs - st.lastWarpedUs) <= 250000ull && (st.yawTrusted || (st.vertical && st.pitchTrusted));
+    const double horizonSec =
+        active ? std::max(0.0, static_cast<double>(st.reachSec * st.share) - static_cast<double>(st.inputDelaySec))
+               : 0.0;
+
+    if (!active || horizonSec <= 0.0)
+    {
+        outAddDx = static_cast<int32_t>(-drawAheadLeadX_);
+        outAddDy = static_cast<int32_t>(-drawAheadLeadY_);
+        drawAheadLeadX_ = 0;
+        drawAheadLeadY_ = 0;
+        outLeadTotalX = 0;
+        outLeadTotalY = 0;
+        return;
+    }
+
+    MouseSample samples[64] {};
+    const size_t n = rawInput_.ring().latestSamples(samples, 64u);
+    if (n == 0u)
+    {
+        outLeadTotalX = drawAheadLeadX_;
+        outLeadTotalY = drawAheadLeadY_;
+        return;
+    }
+
+    observeDrawAhead(drawAheadHand_, samples, n);
+    const double sinceSec =
+        (nowUs > drawAheadHand_.latestUs) ? (static_cast<double>(nowUs - drawAheadHand_.latestUs) * 1e-6) : 0.0;
+    if (drawAheadRests(drawAheadHand_, sinceSec))
+    {
+        outAddDx = static_cast<int32_t>(-drawAheadLeadX_);
+        outAddDy = static_cast<int32_t>(-drawAheadLeadY_);
+        drawAheadLeadX_ = 0;
+        drawAheadLeadY_ = 0;
+        outLeadTotalX = 0;
+        outLeadTotalY = 0;
+        return;
+    }
+
+    const auto computeAxisTarget = [&](const DrawAheadAxis& axis, float signedDegPerCount) -> int64_t
+    {
+        const double absDeg = std::fabs(static_cast<double>(signedDegPerCount));
+        if (!std::isfinite(absDeg) || absDeg < 1e-4)
+            return 0;
+        const double undoCounts = static_cast<double>(st.maxAngleDeg) / absDeg;
+        const double maxDeg = std::min(20.0, static_cast<double>(st.maxAngleDeg) * 1.5);
+        const double maxLeadCounts = maxDeg / absDeg;
+        return std::llround(predictDrawAheadAxis(axis, sinceSec, horizonSec, undoCounts, maxLeadCounts));
+    };
+
+    const int64_t targetX = st.yawTrusted ? computeAxisTarget(drawAheadHand_.x, st.signedYawDegPerCount) : 0;
+    const int64_t targetY =
+        (st.vertical && st.pitchTrusted) ? computeAxisTarget(drawAheadHand_.y, st.signedPitchDegPerCount) : 0;
+
+    outAddDx = static_cast<int32_t>(targetX - drawAheadLeadX_);
+    outAddDy = static_cast<int32_t>(targetY - drawAheadLeadY_);
+    drawAheadLeadX_ = targetX;
+    drawAheadLeadY_ = targetY;
+    outLeadTotalX = drawAheadLeadX_;
+    outLeadTotalY = drawAheadLeadY_;
+}
+
+bool FrameWarpEngine::pollDrawAheadSettle(int32_t& outSettleDx, int32_t& outSettleDy, int64_t& outLeadTotalX,
+                                          int64_t& outLeadTotalY)
+{
+    outSettleDx = 0;
+    outSettleDy = 0;
+    outLeadTotalX = 0;
+    outLeadTotalY = 0;
+
+    std::scoped_lock lock(drawAheadMutex_);
+    if (drawAheadLeadX_ == 0 && drawAheadLeadY_ == 0)
+        return false;
+
+    const DrawAheadRuntimeState& st = drawAheadState_;
+    const uint64_t nowUs = RawMouseInput::nowUs();
+    const bool active = st.share > 0.0f && st.liveMouse && !st.paused && st.reachSec >= 0.001f &&
+                        st.reachSec <= 0.200f && st.lastWarpedUs > 0u && nowUs >= st.lastWarpedUs &&
+                        (nowUs - st.lastWarpedUs) <= 250000ull;
+    const double sinceSec =
+        (nowUs > drawAheadHand_.latestUs) ? (static_cast<double>(nowUs - drawAheadHand_.latestUs) * 1e-6) : 0.0;
+    if (!active || drawAheadRests(drawAheadHand_, sinceSec))
+    {
+        outSettleDx = static_cast<int32_t>(-drawAheadLeadX_);
+        outSettleDy = static_cast<int32_t>(-drawAheadLeadY_);
+        drawAheadLeadX_ = 0;
+        drawAheadLeadY_ = 0;
+        outLeadTotalX = 0;
+        outLeadTotalY = 0;
+        return true;
+    }
+
+    outLeadTotalX = drawAheadLeadX_;
+    outLeadTotalY = drawAheadLeadY_;
+    return false;
+}
+
+void FrameWarpEngine::resetDrawAheadLead()
+{
+    std::scoped_lock lock(drawAheadMutex_);
+    drawAheadLeadX_ = 0;
+    drawAheadLeadY_ = 0;
+    drawAheadHand_ = DrawAheadHand {};
+}
 
 uint64_t FrameWarpEngine::currentRawMouseSeq() const { return rawInput_.ring().currentSeq(); }
 
@@ -567,16 +701,22 @@ void FrameWarpEngine::onSimulationStart(uint32_t frameId)
     int64_t mx = 0;
     int64_t my = 0;
     uint64_t seq = 0;
+    uint64_t tx = 0;
+    uint64_t ty = 0;
+    int64_t leadX = 0;
+    int64_t leadY = 0;
     if (liveMouseActive_.load(std::memory_order_acquire))
     {
-        rawInput_.ring().consumedSnapshot(seq, mx, my);
+        rawInput_.ring().consumedTravelSnapshot(seq, mx, my, tx, ty);
+        rawInput_.ring().consumedLead(leadX, leadY);
     }
     else
     {
-        rawInput_.ring().currentTotals(mx, my);
+        rawInput_.ring().currentTotalsAndTravel(mx, my, tx, ty);
         seq = rawInput_.ring().currentSeq();
     }
-    cameraTracker_.recordSimulationStart(frameId, RawMouseInput::nowUs(), mx, my, true, seq);
+    // Include injected Draw Ahead lead in the frame's baseline so calibration and warp match the drawn view.
+    cameraTracker_.recordSimulationStart(frameId, RawMouseInput::nowUs(), mx + leadX, my + leadY, true, seq, tx, ty);
 }
 
 void FrameWarpEngine::onPresentStart(uint32_t frameId)
@@ -601,7 +741,8 @@ void FrameWarpEngine::onUpscalerInputs(const UpscalerFrameInputs& in, ID3D12Grap
     const bool needCameraAndMv = (config_.cameraSource == CameraSourceMode::Universal) ||
                                  (config_.cameraSource == CameraSourceMode::Auto && !streamlineCamFresh);
     const bool needDepth = (config_.cameraSource == CameraSourceMode::Universal) || !streamlineDepthFresh;
-    if (!needCameraAndMv && !needDepth)
+    const bool needMvOnly = !needCameraAndMv && config_.thirdPersonCharMask;
+    if (!needCameraAndMv && !needDepth && !needMvOnly)
         return;
 
     const uint32_t slot = in.frameId % kSnapshotSlots;
@@ -614,7 +755,15 @@ void FrameWarpEngine::onUpscalerInputs(const UpscalerFrameInputs& in, ID3D12Grap
     }
 
     if (!needCameraAndMv)
+    {
+        if (needMvOnly && in.mv)
+        {
+            snapshotMvOnCmdList(cmdList, in, slot, 0, 0, 0, 0, 0);
+            if (mvRing_[slot].valid && mvRing_[slot].tex)
+                lastUpscalerMvSlot_ = static_cast<int>(slot);
+        }
         return;
+    }
 
     const uint64_t nowUs = RawMouseInput::nowUs();
     const uint32_t w = (in.outputW != 0u) ? in.outputW : ((in.renderW != 0u) ? in.renderW : 1920u);
@@ -629,13 +778,16 @@ void FrameWarpEngine::onUpscalerInputs(const UpscalerFrameInputs& in, ID3D12Grap
     int64_t curConsumedX = 0;
     int64_t curConsumedY = 0;
     uint64_t curConsumedSeq = 0;
+    uint64_t curConsumedTravelX = 0;
+    uint64_t curConsumedTravelY = 0;
     if (liveMouseActive_.load(std::memory_order_acquire))
     {
-        rawInput_.ring().consumedSnapshot(curConsumedSeq, curConsumedX, curConsumedY);
+        rawInput_.ring().consumedTravelSnapshot(curConsumedSeq, curConsumedX, curConsumedY, curConsumedTravelX,
+                                                curConsumedTravelY);
     }
     else
     {
-        rawInput_.ring().currentTotals(curConsumedX, curConsumedY);
+        rawInput_.ring().currentTotalsAndTravel(curConsumedX, curConsumedY, curConsumedTravelX, curConsumedTravelY);
         curConsumedSeq = rawInput_.ring().currentSeq();
     }
 
@@ -669,6 +821,8 @@ void FrameWarpEngine::onUpscalerInputs(const UpscalerFrameInputs& in, ID3D12Grap
     upscalerAnchorMouseX_ = curConsumedX;
     upscalerAnchorMouseY_ = curConsumedY;
     upscalerAnchorMouseSeq_ = curConsumedSeq;
+    upscalerAnchorTravelX_ = curConsumedTravelX;
+    upscalerAnchorTravelY_ = curConsumedTravelY;
     hasUpscalerAnchor_ = true;
 
     latestUpscalerCam_ =
@@ -840,6 +994,21 @@ bool FrameWarpEngine::ensureCommandObjects()
                 return false;
             }
         }
+        if (!slots_[i].charMaskCbBuf)
+        {
+            if (FAILED(device_->CreateCommittedResource(&uploadHeap, D3D12_HEAP_FLAG_NONE, &bufDesc,
+                                                        D3D12_RESOURCE_STATE_GENERIC_READ, nullptr,
+                                                        IID_PPV_ARGS(&slots_[i].charMaskCbBuf))))
+            {
+                return false;
+            }
+            if (FAILED(slots_[i].charMaskCbBuf->Map(0, &readRange, reinterpret_cast<void**>(&slots_[i].charMaskCbMap))))
+            {
+                safeRelease(slots_[i].charMaskCbBuf);
+                slots_[i].charMaskCbMap = nullptr;
+                return false;
+            }
+        }
         if (!slots_[i].mvProbeReadback)
         {
             const D3D12_HEAP_PROPERTIES readbackHeap = makeHeapProps(D3D12_HEAP_TYPE_READBACK);
@@ -889,7 +1058,7 @@ bool FrameWarpEngine::ensureAuxPipelines()
 {
     if (auxHeap_ && hudCoverPso_ && gunMaskPso_ && fgApartPso_ && fgUnhudPso_ && edgeBlurPso_ &&
         temporalHudUpdatePso_ && temporalHudMaskPso_ && mvProbePso_ && depthExtractPso_ && mirrorPadRgbaPso_ &&
-        mirrorPadRPso_)
+        mirrorPadRPso_ && charMaskPso_)
         return true;
 
     HMODULE d3d12Mod = GetModuleHandleW(L"d3d12.dll");
@@ -953,6 +1122,11 @@ bool FrameWarpEngine::ensureAuxPipelines()
     {
         createComputePass(device_, serializeRootSig, 1u, kMirrorPadRCsBytecode, sizeof(kMirrorPadRCsBytecode),
                           mirrorPadRRootSig_, mirrorPadRPso_, 8u);
+    }
+    if (!charMaskPso_)
+    {
+        createCbvComputePass(device_, serializeRootSig, 3u, 16u, kCharacterMaskCsBytecode,
+                             sizeof(kCharacterMaskCsBytecode), charMaskRootSig_, charMaskPso_);
     }
 
     if (!auxHeap_)
@@ -1106,40 +1280,7 @@ void FrameWarpEngine::updateAuxMaskDescriptors(uint32_t slot)
 
 void FrameWarpEngine::updateAuxEdgeBlurDescriptors()
 {
-    if (!device_ || !auxHeap_)
-        return;
-
-    const UINT inc = device_->GetDescriptorHandleIncrementSize(D3D12_DESCRIPTOR_HEAP_TYPE_CBV_SRV_UAV);
-    D3D12_CPU_DESCRIPTOR_HANDLE cpu = auxHeap_->GetCPUDescriptorHandleForHeapStart();
-    cpu.ptr += static_cast<SIZE_T>(kEdgeBlurBaseDesc) * inc;
-
-    if (outputTex_ && texFormat_ != 0u)
-    {
-        D3D12_SHADER_RESOURCE_VIEW_DESC srv {};
-        srv.Format = makeReadableColorFormat(static_cast<DXGI_FORMAT>(texFormat_));
-        srv.ViewDimension = D3D12_SRV_DIMENSION_TEXTURE2D;
-        srv.Shader4ComponentMapping = D3D12_DEFAULT_SHADER_4_COMPONENT_MAPPING;
-        srv.Texture2D.MipLevels = 1;
-        device_->CreateShaderResourceView(outputTex_, &srv, cpu);
-    }
-    cpu.ptr += inc;
-    if (uiColorAlphaTex_)
-    {
-        D3D12_SHADER_RESOURCE_VIEW_DESC srv {};
-        srv.Format = DXGI_FORMAT_R8G8B8A8_UNORM;
-        srv.ViewDimension = D3D12_SRV_DIMENSION_TEXTURE2D;
-        srv.Shader4ComponentMapping = D3D12_DEFAULT_SHADER_4_COMPONENT_MAPPING;
-        srv.Texture2D.MipLevels = 1;
-        device_->CreateShaderResourceView(uiColorAlphaTex_, &srv, cpu);
-    }
-    cpu.ptr += inc;
-    if (edgeBlurTex_ && edgeBlurFormat_ != 0u)
-    {
-        D3D12_UNORDERED_ACCESS_VIEW_DESC uav {};
-        uav.Format = makeReadableColorFormat(static_cast<DXGI_FORMAT>(edgeBlurFormat_));
-        uav.ViewDimension = D3D12_UAV_DIMENSION_TEXTURE2D;
-        device_->CreateUnorderedAccessView(edgeBlurTex_, nullptr, &uav, cpu);
-    }
+    // Dynamic 4-descriptor edge-reflection tables are written per present slot at kEdgeBlurDynBaseDesc.
 }
 
 void FrameWarpEngine::updateAuxTemporalUpdateDescriptors()
@@ -1488,6 +1629,8 @@ bool FrameWarpEngine::ensureGunMaskTexture(uint32_t width, uint32_t height)
     noWarpMaskTex_ = nullptr;
     maskTexWidth_ = 0;
     maskTexHeight_ = 0;
+    charMaskW_ = 0;
+    charMaskH_ = 0;
 
     const D3D12_HEAP_PROPERTIES defaultHeap = makeHeapProps(D3D12_HEAP_TYPE_DEFAULT);
     const D3D12_RESOURCE_DESC desc =
@@ -1586,6 +1729,38 @@ bool FrameWarpEngine::ensureEdgeBlurTexture(uint32_t width, uint32_t height, uin
     edgeBlurH_ = height;
     edgeBlurFormat_ = dxgiFormat;
     updateAuxEdgeBlurDescriptors();
+    return true;
+}
+
+void FrameWarpEngine::retireCharacterMaskTexture()
+{
+    if (!characterMaskTex_)
+        return;
+    retireResource(characterMaskTex_);
+    characterMaskTex_ = nullptr;
+    charMaskW_ = 0u;
+    charMaskH_ = 0u;
+}
+
+bool FrameWarpEngine::ensureCharacterMaskTexture(uint32_t width, uint32_t height)
+{
+    if (width == 0u || height == 0u)
+        return false;
+    if (characterMaskTex_ && charMaskW_ == width && charMaskH_ == height)
+        return true;
+
+    retireCharacterMaskTexture();
+    const D3D12_HEAP_PROPERTIES defaultHeap = makeHeapProps(D3D12_HEAP_TYPE_DEFAULT);
+    const D3D12_RESOURCE_DESC desc =
+        makeTex2DDesc(width, height, DXGI_FORMAT_R8_UNORM, D3D12_RESOURCE_FLAG_ALLOW_UNORDERED_ACCESS);
+    if (FAILED(device_->CreateCommittedResource(&defaultHeap, D3D12_HEAP_FLAG_NONE, &desc,
+                                                D3D12_RESOURCE_STATE_NON_PIXEL_SHADER_RESOURCE, nullptr,
+                                                IID_PPV_ARGS(&characterMaskTex_))))
+    {
+        return false;
+    }
+    charMaskW_ = width;
+    charMaskH_ = height;
     return true;
 }
 
@@ -2114,6 +2289,12 @@ void FrameWarpEngine::releaseD3D12Resources()
             slots_[i].temporalMatrixMap = nullptr;
         }
         safeRelease(slots_[i].temporalMatrixBuf);
+        if (slots_[i].charMaskCbBuf && slots_[i].charMaskCbMap)
+        {
+            slots_[i].charMaskCbBuf->Unmap(0, nullptr);
+            slots_[i].charMaskCbMap = nullptr;
+        }
+        safeRelease(slots_[i].charMaskCbBuf);
         if (slots_[i].mvProbeReadback && slots_[i].mvProbeMap)
         {
             D3D12_RANGE emptyRange { 0, 0 };
@@ -2131,6 +2312,7 @@ void FrameWarpEngine::releaseD3D12Resources()
     safeRelease(fgApartTex_);
     safeRelease(fgSceneTex_);
     safeRelease(noWarpMaskTex_);
+    safeRelease(characterMaskTex_);
     safeRelease(prevBackbuffer_);
     safeRelease(temporalHudConf_[0]);
     safeRelease(temporalHudConf_[1]);
@@ -2166,6 +2348,8 @@ void FrameWarpEngine::releaseD3D12Resources()
     safeRelease(mirrorPadRgbaRootSig_);
     safeRelease(mirrorPadRPso_);
     safeRelease(mirrorPadRRootSig_);
+    safeRelease(charMaskPso_);
+    safeRelease(charMaskRootSig_);
     safeRelease(cmdList_);
     safeRelease(fence_);
     if (fenceEvent_)
@@ -2190,6 +2374,8 @@ void FrameWarpEngine::releaseD3D12Resources()
     paddedMaskH_ = 0;
     maskTexWidth_ = 0;
     maskTexHeight_ = 0;
+    charMaskW_ = 0;
+    charMaskH_ = 0;
     temporalHudW_ = 0;
     temporalHudH_ = 0;
     temporalHudFormat_ = 0;
@@ -2213,11 +2399,14 @@ bool FrameWarpEngine::onBeforePresent(ID3D12CommandQueue* queue, ID3D12Resource*
     status_.hudlessActive = false;
     status_.temporalHudActive = false;
     status_.gunMaskActive = false;
+    status_.charMaskActive = false;
     status_.edgeBlurActive = false;
     status_.mirrorEdgePadActive = false;
     status_.usingDepthSnapshot = false;
     status_.usingUniversalCamera = false;
     status_.hasMotionVectors = false;
+    status_.drawAheadActive = false;
+    status_.detectedPivotMeters = cameraTracker_.estimatedPivotDistance();
 
     if (!initialized_ || !status_.ngxReady)
     {
@@ -2250,6 +2439,11 @@ bool FrameWarpEngine::onBeforePresent(ID3D12CommandQueue* queue, ID3D12Resource*
             }
         }
         temporalHud_.reset();
+        {
+            std::scoped_lock daLock(drawAheadMutex_);
+            drawAheadState_.paused = true;
+            drawAheadState_.share = 0.0f;
+        }
         status_.pausedReason = WarpPauseReason::Disabled;
         ++status_.skippedFrames;
         return false;
@@ -2459,14 +2653,19 @@ bool FrameWarpEngine::onBeforePresent(ID3D12CommandQueue* queue, ID3D12Resource*
     int64_t anchorMouseX = 0;
     int64_t anchorMouseY = 0;
     uint64_t anchorMouseSeq = 0;
+    uint64_t anchorTravelX = 0;
+    uint64_t anchorTravelY = 0;
     bool haveAnchorMouse = false;
     {
         uint64_t simUs = 0;
         int64_t simMx = 0;
         int64_t simMy = 0;
         uint64_t simSeq = 0;
+        uint64_t simTrvX = 0;
+        uint64_t simTrvY = 0;
         bool simHasM = false;
-        if (cameraTracker_.findSimulationStart(anchorCam.frameId, simUs, &simMx, &simMy, &simHasM, &simSeq))
+        if (cameraTracker_.findSimulationStart(anchorCam.frameId, simUs, &simMx, &simMy, &simHasM, &simSeq, &simTrvX,
+                                               &simTrvY))
         {
             anchorMouseUs = simUs;
             if (simHasM)
@@ -2474,6 +2673,8 @@ bool FrameWarpEngine::onBeforePresent(ID3D12CommandQueue* queue, ID3D12Resource*
                 anchorMouseX = simMx;
                 anchorMouseY = simMy;
                 anchorMouseSeq = simSeq;
+                anchorTravelX = simTrvX;
+                anchorTravelY = simTrvY;
                 haveAnchorMouse = true;
             }
         }
@@ -2483,6 +2684,8 @@ bool FrameWarpEngine::onBeforePresent(ID3D12CommandQueue* queue, ID3D12Resource*
             anchorMouseX = upscalerAnchorMouseX_;
             anchorMouseY = upscalerAnchorMouseY_;
             anchorMouseSeq = upscalerAnchorMouseSeq_;
+            anchorTravelX = upscalerAnchorTravelX_;
+            anchorTravelY = upscalerAnchorTravelY_;
             haveAnchorMouse = true;
         }
     }
@@ -2521,19 +2724,31 @@ bool FrameWarpEngine::onBeforePresent(ID3D12CommandQueue* queue, ID3D12Resource*
         (presentNowUs > anchorMouseUs) ? static_cast<float>(presentNowUs - anchorMouseUs) / 1000.0f : 0.0f;
 
     const uint64_t inputDelayUs = static_cast<uint64_t>(std::clamp(config_.inputDelayMs, 0.0f, 30.0f) * 1000.0f);
-    const auto computeAnchorDelta = [&](uint64_t nowUs, int32_t& outDx, int32_t& outDy, uint64_t* outEndUs)
+    const auto computeAnchorDelta =
+        [&](uint64_t nowUs, int32_t& outDx, int32_t& outDy, uint64_t* outEndUs, float* outReversalScale)
     {
         const uint64_t totalBackUs = fgPhase.targetEarlierUs + inputDelayUs;
         uint64_t endUs = (nowUs > totalBackUs) ? (nowUs - totalBackUs) : nowUs;
         int64_t targetX = 0;
         int64_t targetY = 0;
+        float revScale = 1.0f;
         if (haveAnchorMouse)
         {
             if (endUs < floorUs)
                 endUs = floorUs;
-            rawInput_.ring().totalsAt(endUs, floorSeq, targetX, targetY);
+            uint64_t targetTravelX = 0;
+            uint64_t targetTravelY = 0;
+            rawInput_.ring().totalsAndTravelAt(endUs, floorSeq, targetX, targetY, targetTravelX, targetTravelY);
             outDx = static_cast<int32_t>(targetX - anchorMouseX);
             outDy = static_cast<int32_t>(targetY - anchorMouseY);
+            if (targetTravelX >= anchorTravelX && targetTravelY >= anchorTravelY)
+            {
+                const double trvMag = std::hypot(static_cast<double>(targetTravelX - anchorTravelX),
+                                                 static_cast<double>(targetTravelY - anchorTravelY));
+                const double netMag = std::hypot(static_cast<double>(outDx), static_cast<double>(outDy));
+                if (trvMag > netMag + 4.0)
+                    revScale = std::clamp(static_cast<float>(netMag / std::max(1.0, trvMag)), 0.35f, 1.0f);
+            }
         }
         else
         {
@@ -2548,22 +2763,29 @@ bool FrameWarpEngine::onBeforePresent(ID3D12CommandQueue* queue, ID3D12Resource*
         }
         if (outEndUs)
             *outEndUs = endUs;
+        if (outReversalScale)
+            *outReversalScale = revScale;
     };
 
     int32_t anchorDx = 0;
     int32_t anchorDy = 0;
     uint64_t finalEndUs = presentNowUs;
-    computeAnchorDelta(presentNowUs, anchorDx, anchorDy, &finalEndUs);
+    float reversalScale = 1.0f;
+    computeAnchorDelta(presentNowUs, anchorDx, anchorDy, &finalEndUs, &reversalScale);
 
     CameraConstants targetCam {};
     float yawDeltaDeg = 0.0f;
     float pitchDeltaDeg = 0.0f;
     WarpPauseReason pauseReason = WarpPauseReason::None;
     if (!cameraTracker_.computeTargetCameraFromAnchor(sourceCam, anchorCam, anchorDx, anchorDy, config_, targetCam,
-                                                      yawDeltaDeg, pitchDeltaDeg, pauseReason))
+                                                      yawDeltaDeg, pitchDeltaDeg, pauseReason, reversalScale))
     {
         if (pauseReason == WarpPauseReason::CameraStillDuringMouse)
             temporalHud_.reset();
+        {
+            std::scoped_lock daLock(drawAheadMutex_);
+            drawAheadState_.paused = true;
+        }
         status_.pausedReason = pauseReason;
         ++status_.skippedFrames;
         return false;
@@ -2996,6 +3218,140 @@ bool FrameWarpEngine::onBeforePresent(ID3D12CommandQueue* queue, ID3D12Resource*
         }
     }
 
+    // Third-person character protection mask (depth silhouette + optional MV residual).
+    const uint32_t presentSlotIdx = static_cast<uint32_t>(presentCount_ % kPresentSlots);
+    if (!config_.thirdPersonCharMask)
+    {
+        retireCharacterMaskTexture();
+    }
+    else if (!hostFgActive && !fgPhase.isGenerated && depthSlot >= 0 && charMaskPso_ && charMaskRootSig_ && auxHeap_ &&
+             slot.charMaskCbBuf && slot.charMaskCbMap &&
+             (depthRing_[depthSlot].format == static_cast<uint32_t>(DXGI_FORMAT_R32_FLOAT) ||
+              depthRing_[depthSlot].format == static_cast<uint32_t>(DXGI_FORMAT_R16_UNORM)) &&
+             std::fabs(sourceCam.viewToClip.m[11] - 1.0f) < 1e-3f && std::fabs(sourceCam.viewToClip.m[14]) > 1e-6f)
+    {
+        const float pivotDist =
+            (config_.thirdPersonPivotMeters >= 0.4f) ? config_.thirdPersonPivotMeters : status_.detectedPivotMeters;
+        const DepthSnapshot& d = depthRing_[depthSlot];
+        const uint32_t dSubW = (depthW > 0u && depthW <= d.width) ? depthW : d.width;
+        const uint32_t dSubH = (depthH > 0u && depthH <= d.height) ? depthH : d.height;
+        const uint32_t outMaskW = noWarpMaskForEval ? maskW : dSubW;
+        const uint32_t outMaskH = noWarpMaskForEval ? maskH : dSubH;
+        if (pivotDist >= 0.4f && outMaskW > 0u && outMaskH > 0u && ensureCharacterMaskTexture(outMaskW, outMaskH))
+        {
+            Mat4 toPrevClip = math::mat4Identity();
+            bool hasMvForCharMask = false;
+            const int charMvSlot = (mvSlot >= 0) ? mvSlot : lastUpscalerMvSlot_;
+            CameraConstants prevCam {};
+            CameraConstants curCam {};
+            if (charMvSlot >= 0 && mvRing_[charMvSlot].valid && mvRing_[charMvSlot].tex &&
+                cameraTracker_.findCameraPair(targetFrameId, prevCam, curCam))
+            {
+                const Mat4 curW2V = math::buildWorldToView(zeroPos, curCam.right, curCam.up, curCam.fwd);
+                const Vec3 prevPosRel = math::vec3Sub(prevCam.pos, curCam.pos);
+                const Mat4 prevW2V = math::buildWorldToView(prevPosRel, prevCam.right, prevCam.up, prevCam.fwd);
+                const Mat4 vpCur = math::mat4Mul(curW2V, curCam.viewToClip);
+                const Mat4 vpPrev = math::mat4Mul(prevW2V, prevCam.viewToClip);
+                Mat4 invVpCur {};
+                if (math::mat4Inverse(vpCur, invVpCur))
+                {
+                    toPrevClip = math::mat4Mul(invVpCur, vpPrev);
+                    hasMvForCharMask = true;
+                }
+            }
+            std::memcpy(slot.charMaskCbMap, toPrevClip.m, sizeof(toPrevClip.m));
+
+            const uint32_t baseDesc = kCharMaskBaseDesc + presentSlotIdx * 4u;
+            D3D12_CPU_DESCRIPTOR_HANDLE cpu = auxHeap_->GetCPUDescriptorHandleForHeapStart();
+            cpu.ptr += static_cast<SIZE_T>(baseDesc) * descInc;
+
+            const DXGI_FORMAT depthFmt = static_cast<DXGI_FORMAT>(d.format);
+            D3D12_SHADER_RESOURCE_VIEW_DESC depthSrv {};
+            depthSrv.Format = depthFmt;
+            depthSrv.ViewDimension = D3D12_SRV_DIMENSION_TEXTURE2D;
+            depthSrv.Shader4ComponentMapping = D3D12_DEFAULT_SHADER_4_COMPONENT_MAPPING;
+            depthSrv.Texture2D.MipLevels = 1;
+            device_->CreateShaderResourceView(depthTex, &depthSrv, cpu);
+
+            cpu.ptr += descInc;
+            D3D12_SHADER_RESOURCE_VIEW_DESC mvSrv = depthSrv;
+            if (hasMvForCharMask)
+            {
+                mvSrv.Format = makeReadableColorFormat(static_cast<DXGI_FORMAT>(mvRing_[charMvSlot].format));
+                device_->CreateShaderResourceView(mvRing_[charMvSlot].tex, &mvSrv, cpu);
+            }
+            else
+            {
+                device_->CreateShaderResourceView(depthTex, &depthSrv, cpu);
+            }
+
+            cpu.ptr += descInc;
+            const bool hasExisting = (noWarpMaskForEval != nullptr);
+            if (hasExisting)
+            {
+                D3D12_SHADER_RESOURCE_VIEW_DESC exSrv = depthSrv;
+                exSrv.Format = DXGI_FORMAT_R8_UNORM;
+                device_->CreateShaderResourceView(noWarpMaskForEval, &exSrv, cpu);
+            }
+            else
+            {
+                device_->CreateShaderResourceView(depthTex, &depthSrv, cpu);
+            }
+
+            cpu.ptr += descInc;
+            D3D12_UNORDERED_ACCESS_VIEW_DESC outUav {};
+            outUav.Format = DXGI_FORMAT_R8_UNORM;
+            outUav.ViewDimension = D3D12_UAV_DIMENSION_TEXTURE2D;
+            device_->CreateUnorderedAccessView(characterMaskTex_, nullptr, &outUav, cpu);
+
+            D3D12_GPU_DESCRIPTOR_HANDLE charGpu = heapGpuStart;
+            charGpu.ptr += static_cast<UINT64>(baseDesc) * descInc;
+
+            pushTransition(cmdList_, characterMaskTex_, D3D12_RESOURCE_STATE_NON_PIXEL_SHADER_RESOURCE,
+                           D3D12_RESOURCE_STATE_UNORDERED_ACCESS);
+            ID3D12DescriptorHeap* heaps[] = { auxHeap_ };
+            cmdList_->SetDescriptorHeaps(1, heaps);
+            cmdList_->SetComputeRootSignature(charMaskRootSig_);
+            cmdList_->SetPipelineState(charMaskPso_);
+            cmdList_->SetComputeRootConstantBufferView(0, slot.charMaskCbBuf->GetGPUVirtualAddress());
+
+            const float projM10 = sourceCam.viewToClip.m[10];
+            const float projM14 = sourceCam.viewToClip.m[14];
+            const float mvScaleX = hasMvForCharMask ? mvRing_[charMvSlot].mvScaleX : 1.0f;
+            const float mvScaleY = hasMvForCharMask ? mvRing_[charMvSlot].mvScaleY : 1.0f;
+            const float hasMvFlag = hasMvForCharMask ? 1.0f : 0.0f;
+            const float hasExFlag = hasExisting ? 1.0f : 0.0f;
+            const float dilation = 2.0f;
+            uint32_t cmConsts[16] {};
+            cmConsts[0] = outMaskW;
+            cmConsts[1] = outMaskH;
+            cmConsts[2] = dSubW;
+            cmConsts[3] = dSubH;
+            cmConsts[4] = hasMvForCharMask ? mvRing_[charMvSlot].mvW : 0u;
+            cmConsts[5] = hasMvForCharMask ? mvRing_[charMvSlot].mvH : 0u;
+            cmConsts[6] = hasExisting ? maskW : 0u;
+            cmConsts[7] = hasExisting ? maskH : 0u;
+            std::memcpy(&cmConsts[8], &projM10, sizeof(float));
+            std::memcpy(&cmConsts[9], &projM14, sizeof(float));
+            std::memcpy(&cmConsts[10], &pivotDist, sizeof(float));
+            std::memcpy(&cmConsts[11], &mvScaleX, sizeof(float));
+            std::memcpy(&cmConsts[12], &mvScaleY, sizeof(float));
+            std::memcpy(&cmConsts[13], &hasMvFlag, sizeof(float));
+            std::memcpy(&cmConsts[14], &hasExFlag, sizeof(float));
+            std::memcpy(&cmConsts[15], &dilation, sizeof(float));
+            cmdList_->SetComputeRoot32BitConstants(1, 16, cmConsts, 0);
+            cmdList_->SetComputeRootDescriptorTable(2, charGpu);
+            cmdList_->Dispatch((outMaskW + 15u) / 16u, (outMaskH + 15u) / 16u, 1u);
+            pushTransition(cmdList_, characterMaskTex_, D3D12_RESOURCE_STATE_UNORDERED_ACCESS,
+                           D3D12_RESOURCE_STATE_NON_PIXEL_SHADER_RESOURCE);
+
+            noWarpMaskForEval = characterMaskTex_;
+            maskW = outMaskW;
+            maskH = outMaskH;
+            status_.charMaskActive = true;
+        }
+    }
+
     // Dispatch lightweight 8x8 motion-vector camera probe in Universal mode so sensitivity
     // auto-calibrates and still-camera menu pause works without Streamline constants.
     bool submitMvProbe = false;
@@ -3094,9 +3450,9 @@ bool FrameWarpEngine::onBeforePresent(ID3D12CommandQueue* queue, ID3D12Resource*
         renderedProjForWarp.m[5] *= invPadScaleY;
     }
 
-    computeAnchorDelta(RawMouseInput::nowUs(), anchorDx, anchorDy, &finalEndUs);
+    computeAnchorDelta(RawMouseInput::nowUs(), anchorDx, anchorDy, &finalEndUs, &reversalScale);
     if (cameraTracker_.computeTargetCameraFromAnchor(sourceCam, anchorCam, anchorDx, anchorDy, config_, targetCam,
-                                                     yawDeltaDeg, pitchDeltaDeg, pauseReason))
+                                                     yawDeltaDeg, pitchDeltaDeg, pauseReason, reversalScale))
     {
         centeredTargetW2V = math::buildWorldToView(zeroPos, targetCam.right, targetCam.up, targetCam.fwd);
         targetProj = math::applyProjectionZoom(targetCam.viewToClip, config_.overscanZoomIn, config_.debugZoomOut);
@@ -3113,7 +3469,6 @@ bool FrameWarpEngine::onBeforePresent(ID3D12CommandQueue* queue, ID3D12Resource*
 
     if (useMirrorPad)
     {
-        const uint32_t presentSlotIdx = static_cast<uint32_t>(presentCount_ % kPresentSlots);
         const float colorScaleX = static_cast<float>(paddedW_) / static_cast<float>(width);
         const float colorScaleY = static_cast<float>(paddedH_) / static_cast<float>(height);
         const float depthScaleX = static_cast<float>(paddedDepthW_) / static_cast<float>(depthSubW);
@@ -3277,17 +3632,57 @@ bool FrameWarpEngine::onBeforePresent(ID3D12CommandQueue* queue, ID3D12Resource*
             cmdList_->SetPipelineState(edgeBlurPso_);
             cmdList_->SetComputeRootConstantBufferView(0, slot.matrixBuf->GetGPUVirtualAddress());
 
+            const uint32_t edgeBaseDesc = kEdgeBlurDynBaseDesc + presentSlotIdx * 4u;
+            D3D12_CPU_DESCRIPTOR_HANDLE eCpu = auxHeap_->GetCPUDescriptorHandleForHeapStart();
+            eCpu.ptr += static_cast<SIZE_T>(edgeBaseDesc) * descInc;
+
+            D3D12_SHADER_RESOURCE_VIEW_DESC picSrv {};
+            picSrv.Format = bbComparableFmt;
+            picSrv.ViewDimension = D3D12_SRV_DIMENSION_TEXTURE2D;
+            picSrv.Shader4ComponentMapping = D3D12_DEFAULT_SHADER_4_COMPONENT_MAPPING;
+            picSrv.Texture2D.MipLevels = 1;
+            device_->CreateShaderResourceView(outputTex_, &picSrv, eCpu);
+
+            eCpu.ptr += descInc;
+            D3D12_SHADER_RESOURCE_VIEW_DESC covSrv = picSrv;
+            covSrv.Format = DXGI_FORMAT_R8G8B8A8_UNORM;
+            device_->CreateShaderResourceView(uiColorAlphaTex_, &covSrv, eCpu);
+
+            eCpu.ptr += descInc;
+            if (noWarpMaskForEval)
+            {
+                D3D12_SHADER_RESOURCE_VIEW_DESC mSrv = picSrv;
+                mSrv.Format = DXGI_FORMAT_R8_UNORM;
+                device_->CreateShaderResourceView(noWarpMaskForEval, &mSrv, eCpu);
+            }
+            else
+            {
+                device_->CreateShaderResourceView(uiColorAlphaTex_, &covSrv, eCpu);
+            }
+
+            eCpu.ptr += descInc;
+            D3D12_UNORDERED_ACCESS_VIEW_DESC outUav {};
+            outUav.Format = makeReadableColorFormat(static_cast<DXGI_FORMAT>(edgeBlurFormat_));
+            outUav.ViewDimension = D3D12_UAV_DIMENSION_TEXTURE2D;
+            device_->CreateUnorderedAccessView(edgeBlurTex_, nullptr, &outUav, eCpu);
+
             const float farZ = depthInverted ? 0.0f : 1.0f;
             const float strength = std::clamp(config_.edgeBlurStrength, 0.1f, 1.5f);
             const float hasCover = useHudPairThisFrame ? 1.0f : 0.0f;
+            const float hasMask = noWarpMaskForEval ? 1.0f : 0.0f;
+            const float mWf = static_cast<float>(noWarpMaskForEval ? maskW : 0u);
+            const float mHf = static_cast<float>(noWarpMaskForEval ? maskH : 0u);
             uint32_t blurConsts[8] {};
             blurConsts[0] = width;
             blurConsts[1] = height;
             std::memcpy(&blurConsts[2], &farZ, sizeof(float));
             std::memcpy(&blurConsts[3], &strength, sizeof(float));
             std::memcpy(&blurConsts[4], &hasCover, sizeof(float));
+            std::memcpy(&blurConsts[5], &hasMask, sizeof(float));
+            std::memcpy(&blurConsts[6], &mWf, sizeof(float));
+            std::memcpy(&blurConsts[7], &mHf, sizeof(float));
             D3D12_GPU_DESCRIPTOR_HANDLE blurGpu {};
-            blurGpu.ptr = heapGpuStart.ptr + static_cast<UINT64>(kEdgeBlurBaseDesc) * descInc;
+            blurGpu.ptr = heapGpuStart.ptr + static_cast<UINT64>(edgeBaseDesc) * descInc;
             cmdList_->SetComputeRoot32BitConstants(1, 8, blurConsts, 0);
             cmdList_->SetComputeRootDescriptorTable(2, blurGpu);
             cmdList_->Dispatch((width + 7u) / 8u, (height + 7u) / 8u, 1u);
@@ -3378,6 +3773,25 @@ bool FrameWarpEngine::onBeforePresent(ID3D12CommandQueue* queue, ID3D12Resource*
     status_.lastYawDeltaDeg = yawDeltaDeg;
     status_.lastPitchDeltaDeg = pitchDeltaDeg;
     ++status_.warpedFrames;
+
+    {
+        std::scoped_lock daLock(drawAheadMutex_);
+        drawAheadState_.share = std::clamp(config_.drawAhead, 0.0f, 1.5f);
+        drawAheadState_.vertical = config_.drawAheadVertical;
+        drawAheadState_.liveMouse = liveMouse;
+        drawAheadState_.paused = false;
+        drawAheadState_.yawTrusted = cameraTracker_.isYawTrusted();
+        drawAheadState_.pitchTrusted = cameraTracker_.isPitchTrusted();
+        drawAheadState_.signedYawDegPerCount = cameraTracker_.signedYawDegPerCount();
+        drawAheadState_.signedPitchDegPerCount = cameraTracker_.signedPitchDegPerCount();
+        drawAheadState_.maxAngleDeg = CameraTracker::effectiveMaxAngleDeg(sourceCam, config_, 1.0f);
+        drawAheadState_.reachSec = std::clamp(status_.lastAnchorAgeMs * 0.001f, 0.0f, 0.25f);
+        drawAheadState_.inputDelaySec = std::clamp(config_.inputDelayMs, 0.0f, 30.0f) * 0.001f;
+        drawAheadState_.lastWarpedUs = submitDoneUs;
+        status_.drawAheadLeadX = static_cast<int32_t>(drawAheadLeadX_);
+        status_.drawAheadLeadY = static_cast<int32_t>(drawAheadLeadY_);
+        status_.drawAheadActive = drawAheadState_.share > 0.0f && (drawAheadLeadX_ != 0 || drawAheadLeadY_ != 0);
+    }
     return true;
 }
 

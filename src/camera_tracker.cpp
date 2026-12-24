@@ -30,6 +30,7 @@ void CameraTracker::reset()
     simStartCount_ = 0;
     yawAxis_ = AxisCalib {};
     pitchAxis_ = AxisCalib {};
+    resetPivotLocked();
     stillMouseFrames_ = 0;
     stillMouseAccum_ = 0.0f;
     cameraStillDuringMouse_ = false;
@@ -48,7 +49,7 @@ void CameraTracker::recordCamera(const CameraConstants& cam)
 }
 
 void CameraTracker::recordSimulationStart(uint32_t frameId, uint64_t timestampUs, int64_t mouseX, int64_t mouseY,
-                                          bool hasMouse, uint64_t mouseSeq)
+                                          bool hasMouse, uint64_t mouseSeq, uint64_t travelX, uint64_t travelY)
 {
     if (timestampUs == 0)
         return;
@@ -62,14 +63,15 @@ void CameraTracker::recordSimulationStart(uint32_t frameId, uint64_t timestampUs
     }
 
     simStartRing_[simStartWriteIndex_] =
-        SimStartEntry { frameId, timestampUs, mouseX, mouseY, mouseSeq, hasMouse, true };
+        SimStartEntry { frameId, timestampUs, mouseX, mouseY, mouseSeq, travelX, travelY, hasMouse, true };
     simStartWriteIndex_ = (simStartWriteIndex_ + 1) % kSimStartRingSize;
     if (simStartCount_ < kSimStartRingSize)
         ++simStartCount_;
 }
 
 bool CameraTracker::findSimulationStart(uint32_t frameId, uint64_t& outTimestampUs, int64_t* outMouseX,
-                                        int64_t* outMouseY, bool* outHasMouse, uint64_t* outMouseSeq) const
+                                        int64_t* outMouseY, bool* outHasMouse, uint64_t* outMouseSeq,
+                                        uint64_t* outTravelX, uint64_t* outTravelY) const
 {
     outTimestampUs = 0;
     if (outMouseX)
@@ -80,6 +82,10 @@ bool CameraTracker::findSimulationStart(uint32_t frameId, uint64_t& outTimestamp
         *outHasMouse = false;
     if (outMouseSeq)
         *outMouseSeq = 0;
+    if (outTravelX)
+        *outTravelX = 0;
+    if (outTravelY)
+        *outTravelY = 0;
 
     std::scoped_lock lock(mutex_);
     for (size_t i = 0; i < simStartCount_; ++i)
@@ -96,6 +102,10 @@ bool CameraTracker::findSimulationStart(uint32_t frameId, uint64_t& outTimestamp
                 *outHasMouse = simStartRing_[idx].hasMouse;
             if (outMouseSeq)
                 *outMouseSeq = simStartRing_[idx].mouseSeq;
+            if (outTravelX)
+                *outTravelX = simStartRing_[idx].travelX;
+            if (outTravelY)
+                *outTravelY = simStartRing_[idx].travelY;
             return true;
         }
     }
@@ -283,6 +293,74 @@ void CameraTracker::updateAxis(AxisCalib& axis, int32_t counts, float angleDeg)
     }
 }
 
+void CameraTracker::resetPivotLocked()
+{
+    pivotWindow_.fill(0.0f);
+    pivotNext_ = 0;
+    pivotCount_ = 0;
+    pivotMeters_ = 0.0f;
+}
+
+void CameraTracker::updatePivot(const CameraConstants& prevCam, const CameraConstants& curCam)
+{
+    if (!prevCam.valid || !curCam.valid)
+        return;
+
+    if (prevCam.fovYRad > 0.0f && curCam.fovYRad > 0.0f && std::fabs(curCam.fovYRad - prevCam.fovYRad) > 0.005f)
+    {
+        std::scoped_lock lock(mutex_);
+        resetPivotLocked();
+        return;
+    }
+
+    if (curCam.timestampUs > prevCam.timestampUs && (curCam.timestampUs - prevCam.timestampUs) > 100000ull)
+        return;
+
+    const Vec3 prevFwd = math::vec3Normalize(prevCam.fwd);
+    const Vec3 curFwd = math::vec3Normalize(curCam.fwd);
+    const float fwdDot = math::vec3Dot(prevFwd, curFwd);
+    if (fwdDot <= 0.25f)
+    {
+        std::scoped_lock lock(mutex_);
+        resetPivotLocked();
+        return;
+    }
+
+    const float turnDeg = math::radToDeg(std::acos(std::clamp(fwdDot, -1.0f, 1.0f)));
+    if (turnDeg < 0.3f || turnDeg > 30.0f)
+        return;
+
+    // For an orbiting camera rotating around pos + D * fwd:
+    //   prevPos - curPos ~= D * (curFwd - prevFwd)
+    const Vec3 dP = math::vec3Sub(prevCam.pos, curCam.pos);
+    const Vec3 dF = math::vec3Sub(curFwd, prevFwd);
+    const float dP2 = math::vec3Dot(dP, dP);
+    const float dF2 = math::vec3Dot(dF, dF);
+    if (dP2 < 1e-6f || dF2 < 1e-6f)
+        return;
+
+    const float dist = math::vec3Dot(dP, dF) / dF2;
+    if (!std::isfinite(dist) || dist < 0.4f || dist > 15.0f)
+        return;
+
+    const Vec3 res = math::vec3Sub(dP, math::vec3Scale(dF, dist));
+    if (math::vec3Dot(res, res) > 0.15f * dP2 + 0.01f)
+        return;
+
+    std::scoped_lock lock(mutex_);
+    pivotWindow_[pivotNext_] = dist;
+    pivotNext_ = (pivotNext_ + 1) % kPivotWindowSize;
+    pivotCount_ = std::min(kPivotWindowSize, pivotCount_ + 1);
+    if (pivotCount_ >= 5)
+    {
+        std::array<float, kPivotWindowSize> sorted {};
+        std::copy_n(pivotWindow_.begin(), pivotCount_, sorted.begin());
+        std::nth_element(sorted.begin(), sorted.begin() + static_cast<ptrdiff_t>(pivotCount_ / 2),
+                         sorted.begin() + static_cast<ptrdiff_t>(pivotCount_));
+        pivotMeters_ = sorted[pivotCount_ / 2];
+    }
+}
+
 void CameraTracker::updateCalibration(const CameraConstants& prevCam, const CameraConstants& curCam, int32_t mouseDx,
                                       int32_t mouseDy, int32_t arrivedDx, int32_t arrivedDy)
 {
@@ -291,7 +369,14 @@ void CameraTracker::updateCalibration(const CameraConstants& prevCam, const Came
 
     // Ignore zoom/ADS transitions where sensitivity scales with FOV.
     if (curCam.fovYRad > 0.0f && prevCam.fovYRad > 0.0f && std::fabs(curCam.fovYRad - prevCam.fovYRad) > 1e-3f)
+    {
+        if (std::fabs(curCam.fovYRad - prevCam.fovYRad) > 0.005f)
+        {
+            std::scoped_lock lock(mutex_);
+            resetPivotLocked();
+        }
         return;
+    }
 
     // Ignore long pauses/hitches (>100 ms) so stalled mouse sums cannot poison calibration.
     if (curCam.timestampUs > prevCam.timestampUs && (curCam.timestampUs - prevCam.timestampUs) > 100000ull)
@@ -304,13 +389,18 @@ void CameraTracker::updateCalibration(const CameraConstants& prevCam, const Came
 
     const float fwdProj = math::vec3Dot(curFwd, prevFwd);
     if (fwdProj <= 0.25f)
+    {
+        std::scoped_lock lock(mutex_);
+        resetPivotLocked();
         return; // Huge camera cut/teleported view: ignore for calibration.
+    }
 
     const float yawDeg = math::radToDeg(std::atan2(math::vec3Dot(curFwd, prevRight), fwdProj));
     const float pitchDeg = math::radToDeg(std::atan2(math::vec3Dot(curFwd, prevUp), fwdProj));
     const uint64_t dtUs =
         (curCam.timestampUs > prevCam.timestampUs) ? (curCam.timestampUs - prevCam.timestampUs) : 0ull;
     updateCalibrationFromAngles(yawDeg, pitchDeg, mouseDx, mouseDy, arrivedDx, arrivedDy, dtUs);
+    updatePivot(prevCam, curCam);
 }
 
 void CameraTracker::updateCalibrationFromAngles(float yawDeg, float pitchDeg, int32_t mouseDx, int32_t mouseDy,
@@ -362,9 +452,21 @@ void CameraTracker::updateCalibrationFromAngles(float yawDeg, float pitchDeg, in
     updateAxis(pitchAxis_, mouseDy, pitchDeg);
 }
 
+float CameraTracker::effectiveMaxAngleDeg(const CameraConstants& cam, const WarpConfig& cfg, float reversalScale)
+{
+    float maxAngle = std::clamp(cfg.maxAngleDeg, 0.5f, 45.0f);
+    if (cfg.fovScaledMaxAngle && std::isfinite(cam.viewToClip.m[0]) && std::fabs(cam.viewToClip.m[0]) > 1e-4f)
+    {
+        const float hFovDeg = 2.0f * math::radToDeg(std::atan(1.0f / std::fabs(cam.viewToClip.m[0])));
+        maxAngle *= std::clamp(hFovDeg / 90.0f, 0.4f, 1.0f);
+    }
+    maxAngle *= std::clamp(reversalScale, 0.35f, 1.0f);
+    return maxAngle;
+}
+
 bool CameraTracker::computeTargetCamera(const CameraConstants& rendered, int32_t pendingDx, int32_t pendingDy,
                                         const WarpConfig& cfg, CameraConstants& outTarget, float& outYawDeg,
-                                        float& outPitchDeg, WarpPauseReason& outPauseReason) const
+                                        float& outPitchDeg, WarpPauseReason& outPauseReason, float reversalScale) const
 {
     outYawDeg = 0.0f;
     outPitchDeg = 0.0f;
@@ -406,7 +508,7 @@ bool CameraTracker::computeTargetCamera(const CameraConstants& rendered, int32_t
     float rawYawDeg = static_cast<float>(pendingDx) * signedYawPerCount * scale;
     float rawPitchDeg = static_cast<float>(pendingDy) * signedPitchPerCount * scale;
 
-    const float maxAngle = std::clamp(cfg.maxAngleDeg, 0.5f, 45.0f);
+    const float maxAngle = effectiveMaxAngleDeg(rendered, cfg, reversalScale);
     const float totalDeg = std::sqrt(rawYawDeg * rawYawDeg + rawPitchDeg * rawPitchDeg);
     if (totalDeg > maxAngle && totalDeg > 1e-6f)
     {
@@ -432,7 +534,7 @@ bool CameraTracker::computeTargetCamera(const CameraConstants& rendered, int32_t
 bool CameraTracker::computeTargetCameraFromAnchor(const CameraConstants& renderedFrom, const CameraConstants& anchorCam,
                                                   int32_t anchorDx, int32_t anchorDy, const WarpConfig& cfg,
                                                   CameraConstants& outTarget, float& outYawDeg, float& outPitchDeg,
-                                                  WarpPauseReason& outPauseReason) const
+                                                  WarpPauseReason& outPauseReason, float reversalScale) const
 {
     outYawDeg = 0.0f;
     outPitchDeg = 0.0f;
@@ -457,7 +559,7 @@ bool CameraTracker::computeTargetCameraFromAnchor(const CameraConstants& rendere
 
     if (math::vec3Dot(fFrom, fAnc) > 0.99999f && math::vec3Dot(rFrom, rAnc) > 0.99999f)
         return computeTargetCamera(renderedFrom, anchorDx, anchorDy, cfg, outTarget, outYawDeg, outPitchDeg,
-                                   outPauseReason);
+                                   outPauseReason, reversalScale);
 
     const float scale = std::clamp(cfg.latencyReduction, 0.0f, 1.0f);
     if (scale <= 1e-6f)
@@ -484,7 +586,7 @@ bool CameraTracker::computeTargetCameraFromAnchor(const CameraConstants& rendere
     float relYawDeg = math::radToDeg(std::atan2(math::vec3Dot(fFull, rFrom), fwdProj)) * scale;
     float relPitchDeg = math::radToDeg(std::atan2(math::vec3Dot(fFull, uFrom), fwdProj)) * scale;
 
-    const float maxAngle = std::clamp(cfg.maxAngleDeg, 0.5f, 45.0f);
+    const float maxAngle = effectiveMaxAngleDeg(renderedFrom, cfg, reversalScale);
     const float totalDeg = std::sqrt(relYawDeg * relYawDeg + relPitchDeg * relPitchDeg);
     if (totalDeg > maxAngle && totalDeg > 1e-6f)
     {
@@ -553,6 +655,18 @@ bool CameraTracker::detectedInvertY() const
 {
     std::scoped_lock lock(mutex_);
     return pitchAxis_.known && pitchAxis_.perCount > 0.0f;
+}
+
+float CameraTracker::estimatedPivotDistance() const
+{
+    std::scoped_lock lock(mutex_);
+    return pivotMeters_;
+}
+
+uint32_t CameraTracker::pivotSampleCount() const
+{
+    std::scoped_lock lock(mutex_);
+    return static_cast<uint32_t>(pivotCount_);
 }
 
 } // namespace reflex2

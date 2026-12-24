@@ -15,6 +15,7 @@ class CameraTracker
     static constexpr size_t kRingSize = 32;
     static constexpr size_t kSimStartRingSize = 64;
     static constexpr size_t kCalibWindowSize = 15;
+    static constexpr size_t kPivotWindowSize = 25;
     static constexpr int kTrustOn = 3;
     static constexpr int kTrustMax = 12;
     static constexpr int kTrustCut = 3;
@@ -23,10 +24,11 @@ class CameraTracker
 
     void recordCamera(const CameraConstants& cam);
     void recordSimulationStart(uint32_t frameId, uint64_t timestampUs, int64_t mouseX = 0, int64_t mouseY = 0,
-                               bool hasMouse = false, uint64_t mouseSeq = 0);
+                               bool hasMouse = false, uint64_t mouseSeq = 0, uint64_t travelX = 0,
+                               uint64_t travelY = 0);
     bool findSimulationStart(uint32_t frameId, uint64_t& outTimestampUs, int64_t* outMouseX = nullptr,
-                             int64_t* outMouseY = nullptr, bool* outHasMouse = nullptr,
-                             uint64_t* outMouseSeq = nullptr) const;
+                             int64_t* outMouseY = nullptr, bool* outHasMouse = nullptr, uint64_t* outMouseSeq = nullptr,
+                             uint64_t* outTravelX = nullptr, uint64_t* outTravelY = nullptr) const;
 
     // Clamps mouse integration lookback start timestamp so queued/stalled frames never overshoot.
     static uint64_t clampMouseWindowStartUs(uint64_t frameTimestampUs, uint64_t targetEndUs, float maxWindowMs);
@@ -47,17 +49,20 @@ class CameraTracker
     void updateCalibrationFromAngles(float yawDeg, float pitchDeg, int32_t mouseDx, int32_t mouseDy,
                                      int32_t arrivedDx = 0, int32_t arrivedDy = 0, uint64_t dtUs = 16667ull);
 
+    // Effective maximum warp angle after optional FOV scaling and reversal travel clamping.
+    static float effectiveMaxAngleDeg(const CameraConstants& cam, const WarpConfig& cfg, float reversalScale = 1.0f);
+
     // Produces the target camera by rotating rendered camera by pending raw mouse deltas.
     bool computeTargetCamera(const CameraConstants& rendered, int32_t pendingDx, int32_t pendingDy,
                              const WarpConfig& cfg, CameraConstants& outTarget, float& outYawDeg, float& outPitchDeg,
-                             WarpPauseReason& outPauseReason) const;
+                             WarpPauseReason& outPauseReason, float reversalScale = 1.0f) const;
 
     // Produces the target camera relative to renderedFrom using an anchor frame's cumulative mouse delta
     // (used for interpolated FG subframes so turns stay spaced cleanly relative to the real frame).
     bool computeTargetCameraFromAnchor(const CameraConstants& renderedFrom, const CameraConstants& anchorCam,
                                        int32_t anchorDx, int32_t anchorDy, const WarpConfig& cfg,
                                        CameraConstants& outTarget, float& outYawDeg, float& outPitchDeg,
-                                       WarpPauseReason& outPauseReason) const;
+                                       WarpPauseReason& outPauseReason, float reversalScale = 1.0f) const;
 
     bool isPausedDueToStillCamera() const;
     bool isYawTrusted() const;
@@ -67,6 +72,8 @@ class CameraTracker
     float signedYawDegPerCount() const;
     float signedPitchDegPerCount() const;
     bool detectedInvertY() const;
+    float estimatedPivotDistance() const;
+    uint32_t pivotSampleCount() const;
 
   private:
     struct AxisCalib
@@ -86,12 +93,16 @@ class CameraTracker
         int64_t mouseX = 0;
         int64_t mouseY = 0;
         uint64_t mouseSeq = 0;
+        uint64_t travelX = 0;
+        uint64_t travelY = 0;
         bool hasMouse = false;
         bool valid = false;
     };
 
     static float axisConfidence(const AxisCalib& axis);
     static void updateAxis(AxisCalib& axis, int32_t counts, float angleDeg);
+    void resetPivotLocked();
+    void updatePivot(const CameraConstants& prevCam, const CameraConstants& curCam);
 
     mutable std::mutex mutex_;
     std::array<CameraConstants, kRingSize> ring_ {};
@@ -104,6 +115,11 @@ class CameraTracker
 
     AxisCalib yawAxis_ {};
     AxisCalib pitchAxis_ {};
+
+    std::array<float, kPivotWindowSize> pivotWindow_ {};
+    size_t pivotNext_ = 0;
+    size_t pivotCount_ = 0;
+    float pivotMeters_ = 0.0f;
 
     uint32_t stillMouseFrames_ = 0;
     float stillMouseAccum_ = 0.0f;
