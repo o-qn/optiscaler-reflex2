@@ -48,7 +48,7 @@ inline void observeDrawAhead(DrawAheadHand& hand, const MouseSample* newestFirst
                                   ? (static_cast<double>(newest.timestampUs - hand.latestUs) * 1e-6)
                                   : 0.0;
     const double keep =
-        (hand.latestUs != 0u) ? std::exp(-std::max(0.0, dtFromPrev) / draw_ahead_detail::kMemorySec) : 0.0;
+        (hand.latestUs != 0u) ? std::exp(-(std::max) (0.0, dtFromPrev) / draw_ahead_detail::kMemorySec) : 0.0;
 
     double s[5] { 1.0, 0.0, 0.0, 0.0, 0.0 };
     double px[3] {};
@@ -105,7 +105,7 @@ inline void observeDrawAhead(DrawAheadHand& hand, const MouseSample* newestFirst
         a.brake *= keep;
         if (!curve)
         {
-            a.speed = -moved / std::max(span, draw_ahead_detail::kWindowSec / 3.0);
+            a.speed = -moved / (std::max) (span, draw_ahead_detail::kWindowSec / 3.0);
             a.accel = 0.0;
             return;
         }
@@ -114,7 +114,7 @@ inline void observeDrawAhead(DrawAheadHand& hand, const MouseSample* newestFirst
         a.speed = (s[0] * (p[1] - bend * s[3]) - s[1] * (p[0] - bend * s[2])) / (line * draw_ahead_detail::kWindowSec);
         a.accel = 2.0 * bend / (draw_ahead_detail::kWindowSec * draw_ahead_detail::kWindowSec);
         // Require two consecutive fits to confirm hard braking so one delayed report cannot poison brake.
-        a.brake = std::max(a.brake, std::min(before, std::fabs(a.accel)));
+        a.brake = (std::max) (a.brake, (std::min) (before, std::fabs(a.accel)));
     };
 
     fit(hand.x, px, dx);
@@ -125,7 +125,7 @@ inline void observeDrawAhead(DrawAheadHand& hand, const MouseSample* newestFirst
 
 inline bool drawAheadRests(const DrawAheadHand& hand, double sinceSec)
 {
-    return (hand.latestUs == 0u) || (sinceSec > std::max(0.005, 2.0 * hand.intervalSec));
+    return (hand.latestUs == 0u) || (sinceSec > (std::max) (0.005, 2.0 * hand.intervalSec));
 }
 
 // Predicts how far one axis will travel over horizonSec (counts), bounded by braking stopping distance + undoCounts.
@@ -133,8 +133,8 @@ inline double predictDrawAheadAxis(const DrawAheadAxis& a, double sinceSec, doub
                                    double maxLeadCounts)
 {
     const double side = (a.speed < 0.0) ? -1.0 : 1.0;
-    const double slowing = std::max(0.0, -side * a.accel);
-    const double v = std::fabs(a.speed) - slowing * std::max(0.0, sinceSec);
+    const double slowing = (std::max) (0.0, -side * a.accel);
+    const double v = std::fabs(a.speed) - slowing * (std::max) (0.0, sinceSec);
     if (!(v > 0.0 && horizonSec > 0.0 && maxLeadCounts > 0.0))
         return 0.0;
 
@@ -142,10 +142,10 @@ inline double predictDrawAheadAxis(const DrawAheadAxis& a, double sinceSec, doub
     const double t = (slowing * horizonSec > v) ? (v / slowing) : horizonSec;
     const double coast = (v - 0.5 * slowing * t) * t;
 
-    const double brake = std::max(a.brake, v / draw_ahead_detail::kSlowStopSec);
-    const double reaction = draw_ahead_detail::kReactionSec * (1.0 - std::min(1.0, slowing / brake));
+    const double brake = (std::max) (a.brake, v / draw_ahead_detail::kSlowStopSec);
+    const double reaction = draw_ahead_detail::kReactionSec * (1.0 - (std::min) (1.0, slowing / brake));
     const double stop = v * (0.5 * v / brake + reaction);
-    return side * std::min({ coast, stop + std::max(0.0, undoCounts), maxLeadCounts });
+    return side * (std::min) ({ coast, stop + (std::max) (0.0, undoCounts), maxLeadCounts });
 }
 
 } // namespace reflex2

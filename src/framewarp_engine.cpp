@@ -541,7 +541,7 @@ void FrameWarpEngine::computeDrawAheadPacketDelta(int32_t rawDx, int32_t rawDy, 
                         st.reachSec <= 0.200f && st.lastWarpedUs > 0u && nowUs >= st.lastWarpedUs &&
                         (nowUs - st.lastWarpedUs) <= 250000ull && (st.yawTrusted || (st.vertical && st.pitchTrusted));
     const double horizonSec =
-        active ? std::max(0.0, static_cast<double>(st.reachSec * st.share) - static_cast<double>(st.inputDelaySec))
+        active ? (std::max) (0.0, static_cast<double>(st.reachSec * st.share) - static_cast<double>(st.inputDelaySec))
                : 0.0;
 
     if (!active || horizonSec <= 0.0)
@@ -584,7 +584,7 @@ void FrameWarpEngine::computeDrawAheadPacketDelta(int32_t rawDx, int32_t rawDy, 
         if (!std::isfinite(absDeg) || absDeg < 1e-4)
             return 0;
         const double undoCounts = static_cast<double>(st.maxAngleDeg) / absDeg;
-        const double maxDeg = std::min(20.0, static_cast<double>(st.maxAngleDeg) * 1.5);
+        const double maxDeg = (std::min) (20.0, static_cast<double>(st.maxAngleDeg) * 1.5);
         const double maxLeadCounts = maxDeg / absDeg;
         return std::llround(predictDrawAheadAxis(axis, sinceSec, horizonSec, undoCounts, maxLeadCounts));
     };
@@ -2747,7 +2747,7 @@ bool FrameWarpEngine::onBeforePresent(ID3D12CommandQueue* queue, ID3D12Resource*
                                                  static_cast<double>(targetTravelY - anchorTravelY));
                 const double netMag = std::hypot(static_cast<double>(outDx), static_cast<double>(outDy));
                 if (trvMag > netMag + 4.0)
-                    revScale = std::clamp(static_cast<float>(netMag / std::max(1.0, trvMag)), 0.35f, 1.0f);
+                    revScale = std::clamp(static_cast<float>(netMag / (std::max) (1.0, trvMag)), 0.35f, 1.0f);
             }
         }
         else
