@@ -40,7 +40,7 @@ class CameraTracker
     // Updates median/trust sensitivity calibration and menu/still-camera pause detection from two
     // consecutive rendered frames and the raw mouse deltas collected between them.
     void updateCalibration(const CameraConstants& prevCam, const CameraConstants& curCam, int32_t mouseDx,
-                           int32_t mouseDy);
+                           int32_t mouseDy, int32_t arrivedDx = 0, int32_t arrivedDy = 0);
 
     // Produces the target camera by rotating rendered camera by pending raw mouse deltas.
     bool computeTargetCamera(const CameraConstants& rendered, int32_t pendingDx, int32_t pendingDy,
@@ -97,7 +97,8 @@ class CameraTracker
     AxisCalib yawAxis_ {};
     AxisCalib pitchAxis_ {};
 
-    uint32_t stillMouseStreak_ = 0;
+    uint32_t stillMouseFrames_ = 0;
+    float stillMouseAccum_ = 0.0f;
     bool cameraStillDuringMouse_ = false;
 };
 

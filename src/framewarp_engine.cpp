@@ -473,17 +473,23 @@ void FrameWarpEngine::onStreamlineConstants(const CameraConstants& cam)
 
         int32_t dx = 0;
         int32_t dy = 0;
+        int32_t arrivedDx = 0;
+        int32_t arrivedDy = 0;
+        if (stamped.timestampUs > prevCalibTimestampUs_)
+            rawInput_.ring().sumRange(prevCalibTimestampUs_, stamped.timestampUs, arrivedDx, arrivedDy);
+
         if (cameraTracker_.findSimulationStart(prevCalibCam_.frameId, prevTs, &prevMx, &prevMy, &prevHasM) &&
             cameraTracker_.findSimulationStart(stamped.frameId, curTs, &curMx, &curMy, &curHasM) && prevHasM && curHasM)
         {
             dx = static_cast<int32_t>(curMx - prevMx);
             dy = static_cast<int32_t>(curMy - prevMy);
         }
-        else if (stamped.timestampUs > prevCalibTimestampUs_)
+        else
         {
-            rawInput_.ring().sumRange(prevCalibTimestampUs_, stamped.timestampUs, dx, dy);
+            dx = arrivedDx;
+            dy = arrivedDy;
         }
-        cameraTracker_.updateCalibration(prevCalibCam_, stamped, dx, dy);
+        cameraTracker_.updateCalibration(prevCalibCam_, stamped, dx, dy, arrivedDx, arrivedDy);
     }
     prevCalibCam_ = stamped;
     prevCalibTimestampUs_ = stamped.timestampUs;
@@ -1806,6 +1812,8 @@ bool FrameWarpEngine::onBeforePresent(ID3D12CommandQueue* queue, ID3D12Resource*
     if (!cameraTracker_.computeTargetCameraFromAnchor(sourceCam, anchorCam, anchorDx, anchorDy, config_, targetCam,
                                                       yawDeltaDeg, pitchDeltaDeg, pauseReason))
     {
+        if (pauseReason == WarpPauseReason::CameraStillDuringMouse)
+            temporalHud_.reset();
         status_.pausedReason = pauseReason;
         ++status_.skippedFrames;
         return false;
@@ -2074,8 +2082,8 @@ bool FrameWarpEngine::onBeforePresent(ID3D12CommandQueue* queue, ID3D12Resource*
         const float colorMode = hudColorModeForFormat(bbComparableFmt);
         const float resetFlag = hudStep.reset ? 1.0f : 0.0f;
         const float hasTurnFlag = hudStep.hasTurn ? 1.0f : 0.0f;
-        const float stillTol = 0.025f;
-        const float bgMoveMin = 0.045f;
+        const float stillTol = 0.020f;
+        const float bgMoveMin = 0.055f;
         uint32_t updConsts[8] {};
         updConsts[0] = width;
         updConsts[1] = height;
@@ -2105,7 +2113,7 @@ bool FrameWarpEngine::onBeforePresent(ID3D12CommandQueue* queue, ID3D12Resource*
                         : 0.0f;
         const float invFlag = depthInverted ? 1.0f : 0.0f;
         const float useGunFlag = wantGunMask ? 1.0f : 0.0f;
-        const float maskThreshold = 0.55f;
+        const float maskThreshold = 0.62f;
         uint32_t depthSubW = 0u;
         uint32_t depthSubH = 0u;
         if (wantGunMask)

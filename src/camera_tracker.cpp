@@ -12,9 +12,10 @@ namespace
 {
 
 constexpr float kMinCalibrationAngleDeg = 0.05f;
-constexpr float kMinStillMouseCounts = 12.0f;
 constexpr float kMaxStillAngleDeg = 0.04f;
-constexpr uint32_t kStillStreakToPause = 3;
+constexpr uint32_t kStillFramesToPause = 3u;
+constexpr float kMinStillMouseAccum = 16.0f;
+constexpr float kStillAccumDecay = 0.85f;
 
 } // namespace
 
@@ -29,7 +30,8 @@ void CameraTracker::reset()
     simStartCount_ = 0;
     yawAxis_ = AxisCalib {};
     pitchAxis_ = AxisCalib {};
-    stillMouseStreak_ = 0;
+    stillMouseFrames_ = 0;
+    stillMouseAccum_ = 0.0f;
     cameraStillDuringMouse_ = false;
 }
 
@@ -260,7 +262,7 @@ void CameraTracker::updateAxis(AxisCalib& axis, int32_t counts, float angleDeg)
 }
 
 void CameraTracker::updateCalibration(const CameraConstants& prevCam, const CameraConstants& curCam, int32_t mouseDx,
-                                      int32_t mouseDy)
+                                      int32_t mouseDy, int32_t arrivedDx, int32_t arrivedDy)
 {
     if (!prevCam.valid || !curCam.valid)
         return;
@@ -285,25 +287,36 @@ void CameraTracker::updateCalibration(const CameraConstants& prevCam, const Came
     const float yawDeg = math::radToDeg(std::atan2(math::vec3Dot(curFwd, prevRight), fwdProj));
     const float pitchDeg = math::radToDeg(std::atan2(math::vec3Dot(curFwd, prevUp), fwdProj));
 
-    const float absDx = static_cast<float>(std::abs(mouseDx));
-    const float absDy = static_cast<float>(std::abs(mouseDy));
+    const float stillDx = static_cast<float>(std::max(std::abs(mouseDx), std::abs(arrivedDx)));
+    const float stillDy = static_cast<float>(std::max(std::abs(mouseDy), std::abs(arrivedDy)));
     const float absYaw = std::fabs(yawDeg);
     const float absPitch = std::fabs(pitchDeg);
 
     std::scoped_lock lock(mutex_);
 
-    if ((absDx >= kMinStillMouseCounts || absDy >= kMinStillMouseCounts) && absYaw < kMaxStillAngleDeg &&
-        absPitch < kMaxStillAngleDeg)
+    if (absYaw < kMaxStillAngleDeg && absPitch < kMaxStillAngleDeg)
     {
-        ++stillMouseStreak_;
-        if (stillMouseStreak_ >= kStillStreakToPause)
-            cameraStillDuringMouse_ = true;
+        if (stillDx > 0.0f || stillDy > 0.0f)
+        {
+            ++stillMouseFrames_;
+            stillMouseAccum_ += stillDx + stillDy;
+            if (stillMouseFrames_ >= kStillFramesToPause && stillMouseAccum_ >= kMinStillMouseAccum)
+                cameraStillDuringMouse_ = true;
+            return;
+        }
+        stillMouseAccum_ *= kStillAccumDecay;
+        if (stillMouseAccum_ < 1.0f)
+        {
+            stillMouseFrames_ = 0;
+            stillMouseAccum_ = 0.0f;
+        }
         return;
     }
 
     if (absYaw >= kMinCalibrationAngleDeg || absPitch >= kMinCalibrationAngleDeg)
     {
-        stillMouseStreak_ = 0;
+        stillMouseFrames_ = 0;
+        stillMouseAccum_ = 0.0f;
         cameraStillDuringMouse_ = false;
     }
 

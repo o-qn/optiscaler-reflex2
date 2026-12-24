@@ -275,6 +275,63 @@ bool testPauseGatingAndAngleClamp()
     return true;
 }
 
+bool testHighFpsAndArrivedMenuPause()
+{
+    CameraConstants stillCam = makeCam(20, 0.0f, 0.0f);
+    CameraConstants turnedCam = makeCam(21, 2.0f, 0.0f);
+
+    // 1. High-FPS slow cursor motion: 6 counts/frame * 3 frames = 18 accumulated -> pauses.
+    {
+        CameraTracker tracker;
+        tracker.updateCalibration(stillCam, stillCam, 6, 0);
+        tracker.updateCalibration(stillCam, stillCam, 6, 0);
+        if (tracker.isPausedDueToStillCamera())
+        {
+            std::fprintf(stderr, "high-FPS menu pause should not trigger before 3 frames\n");
+            return false;
+        }
+        tracker.updateCalibration(stillCam, stillCam, 6, 0);
+        if (!tracker.isPausedDueToStillCamera())
+        {
+            std::fprintf(stderr, "high-FPS menu pause should trigger after 3 frames with 18 accumulated counts\n");
+            return false;
+        }
+    }
+
+    // 2. Unconsumed arrived-only motion (game stopped consuming WM_INPUT in menu).
+    {
+        CameraTracker tracker;
+        for (int i = 0; i < 3; ++i)
+            tracker.updateCalibration(stillCam, stillCam, 0, 0, 8, 0);
+        if (!tracker.isPausedDueToStillCamera())
+        {
+            std::fprintf(stderr, "arrived-only menu pause should trigger when game stops consuming mouse\n");
+            return false;
+        }
+    }
+
+    // 3. 1-2 frames of fast motion followed by camera turn should not false-trigger pause.
+    {
+        CameraTracker tracker;
+        tracker.updateCalibration(stillCam, stillCam, 30, 0);
+        tracker.updateCalibration(stillCam, stillCam, 30, 0);
+        if (tracker.isPausedDueToStillCamera())
+        {
+            std::fprintf(stderr, "fast 2-frame burst before camera turn must not false-trigger pause\n");
+            return false;
+        }
+        tracker.updateCalibration(stillCam, turnedCam, 20, 0);
+        tracker.updateCalibration(turnedCam, turnedCam, 30, 0);
+        if (tracker.isPausedDueToStillCamera())
+        {
+            std::fprintf(stderr, "streak should have reset on camera turn\n");
+            return false;
+        }
+    }
+
+    return true;
+}
+
 bool testDuplicateSimulationStartIgnored()
 {
     CameraTracker tracker;
@@ -314,6 +371,8 @@ int main()
     if (!testMedianTrustCalibrationAndAnchor())
         return 1;
     if (!testPauseGatingAndAngleClamp())
+        return 1;
+    if (!testHighFpsAndArrivedMenuPause())
         return 1;
     if (!testDuplicateSimulationStartIgnored())
         return 1;
