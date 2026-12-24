@@ -3,6 +3,7 @@
 #include "reflex2/camera_tracker.h"
 #include "reflex2/fg_cadence.h"
 #include "reflex2/latewarp_ngx.h"
+#include "reflex2/mv_camera.h"
 #include "reflex2/raw_input.h"
 #include "reflex2/temporal_hud.h"
 #include "reflex2/types.h"
@@ -76,6 +77,10 @@ class FrameWarpEngine
     // if they were not already copied during slSetTagForFrame.
     void onStreamlineEvaluate(uint32_t frameId, ID3D12GraphicsCommandList* cmdList);
 
+    // Called from OptiScaler's unified DX12 upscaler path (DLSS / DLSS-RR / FSR / XeSS)
+    // for non-Streamline games. Only performs barrier + CopyTextureRegion on cmdList.
+    void onUpscalerInputs(const UpscalerFrameInputs& in, ID3D12GraphicsCommandList* cmdList);
+
     // Called right before SwapChain::Present() with backbuffer in PRESENT state.
     // Leaves backbuffer in PRESENT state on return.
     bool onBeforePresent(ID3D12CommandQueue* queue, ID3D12Resource* backbuffer, uint32_t frameId);
@@ -91,6 +96,21 @@ class FrameWarpEngine
         uint8_t* matrixMap = nullptr;
         ID3D12Resource* temporalMatrixBuf = nullptr;
         uint8_t* temporalMatrixMap = nullptr;
+        ID3D12Resource* mvProbeReadback = nullptr;
+        uint8_t* mvProbeMap = nullptr;
+        uint64_t mvProbeFenceValue = 0;
+        uint32_t mvProbeW = 0;
+        uint32_t mvProbeH = 0;
+        float mvProbeFovYRad = 0.0f;
+        float mvProbeAspect = 16.0f / 9.0f;
+        bool mvProbeDepthInverted = true;
+        bool mvProbeHasDepth = false;
+        int32_t mvProbeDeltaConsumedX = 0;
+        int32_t mvProbeDeltaConsumedY = 0;
+        int32_t mvProbeDeltaArrivedX = 0;
+        int32_t mvProbeDeltaArrivedY = 0;
+        uint64_t mvProbeDtUs = 0;
+        bool mvProbePending = false;
         uint64_t fenceValue = 0;
     };
 
@@ -116,6 +136,28 @@ class FrameWarpEngine
         bool valid = false;
     };
 
+    struct MvSnapshot
+    {
+        ID3D12Resource* tex = nullptr;
+        uint32_t width = 0;
+        uint32_t height = 0;
+        uint32_t format = 0;
+        uint32_t frameId = 0;
+        uint32_t mvW = 0;
+        uint32_t mvH = 0;
+        float mvScaleX = 1.0f;
+        float mvScaleY = 1.0f;
+        float fovYRad = 1.04719755f;
+        float aspect = 16.0f / 9.0f;
+        bool depthInverted = true;
+        int32_t deltaConsumedX = 0;
+        int32_t deltaConsumedY = 0;
+        int32_t deltaArrivedX = 0;
+        int32_t deltaArrivedY = 0;
+        uint64_t dtUs = 0;
+        bool valid = false;
+    };
+
     struct RetiredResource
     {
         ID3D12Resource* res = nullptr;
@@ -130,16 +172,23 @@ class FrameWarpEngine
     bool ensureEdgeBlurTexture(uint32_t width, uint32_t height, uint32_t dxgiFormat);
     bool ensureDepthSnapshot(uint32_t slot, uint32_t width, uint32_t height, uint32_t readableFormat, uint32_t flags);
     bool ensureHudlessSnapshot(uint32_t slot, uint32_t width, uint32_t height, uint32_t rawFormat);
+    bool ensureMvSnapshot(uint32_t slot, uint32_t width, uint32_t height, uint32_t readableFormat);
+    bool ensureMvProbeTexture();
     void snapshotDepthOnCmdList(ID3D12GraphicsCommandList* cmdList, uint32_t frameId, ID3D12Resource* src,
                                 uint32_t srcW, uint32_t srcH, uint32_t srcState);
     void snapshotHudlessOnCmdList(ID3D12GraphicsCommandList* cmdList, uint32_t frameId, ID3D12Resource* src,
                                   uint32_t srcState);
+    void snapshotMvOnCmdList(ID3D12GraphicsCommandList* cmdList, const UpscalerFrameInputs& in, uint32_t slot,
+                             int32_t dConsumedX, int32_t dConsumedY, int32_t dArrivedX, int32_t dArrivedY,
+                             uint64_t dtUs);
+    void processCompletedMvProbes();
     bool ensureAuxPipelines();
     void updateAuxColorDescriptors(uint32_t slot);
     void updateAuxUnhudDescriptors();
     void updateAuxMaskDescriptors(uint32_t slot);
     void updateAuxTemporalUpdateDescriptors();
     void updateAuxTemporalMaskDescriptors();
+    void updateAuxMvProbeDescriptors();
     void updateAuxEdgeBlurDescriptors();
     void rebuildAllAuxDescriptors();
     void setTaggedResource(ID3D12Resource*& slot, ID3D12Resource* incoming);
@@ -160,6 +209,23 @@ class FrameWarpEngine
     CameraConstants prevCalibCam_ {};
     bool hasPrevCalibCam_ = false;
     uint64_t prevCalibTimestampUs_ = 0;
+    bool hasSeenStreamlineCam_ = false;
+    uint64_t lastStreamlineCamPresent_ = 0;
+
+    CameraConstants latestUpscalerCam_ {};
+    bool hasUpscalerAnchor_ = false;
+    uint64_t upscalerAnchorUs_ = 0;
+    int64_t upscalerAnchorMouseX_ = 0;
+    int64_t upscalerAnchorMouseY_ = 0;
+    uint64_t upscalerAnchorMouseSeq_ = 0;
+    int64_t prevUpscalerConsumedX_ = 0;
+    int64_t prevUpscalerConsumedY_ = 0;
+    int64_t prevUpscalerArrivedX_ = 0;
+    int64_t prevUpscalerArrivedY_ = 0;
+    uint64_t prevUpscalerTsUs_ = 0;
+    int32_t lastUpscalerDeltaConsumedX_ = 0;
+    int32_t lastUpscalerDeltaConsumedY_ = 0;
+    bool hasPrevUpscalerMouse_ = false;
 
     uint32_t presentingFrameId_ = 0;
     bool hasPresentingFrameId_ = false;
@@ -182,8 +248,11 @@ class FrameWarpEngine
 
     DepthSnapshot depthRing_[kSnapshotSlots] {};
     HudlessSnapshot hudlessRing_[kSnapshotSlots] {};
+    MvSnapshot mvRing_[kSnapshotSlots] {};
     int lastDepthSlot_ = -1;
     int lastHudlessSlot_ = -1;
+    int lastUpscalerDepthSlot_ = -1;
+    int lastUpscalerMvSlot_ = -1;
     std::vector<RetiredResource> retiredResources_;
 
     ID3D12Device* device_ = nullptr;
@@ -200,6 +269,7 @@ class FrameWarpEngine
     ID3D12Resource* noWarpMaskTex_ = nullptr;
     ID3D12Resource* prevBackbuffer_ = nullptr;
     ID3D12Resource* temporalHudConf_[2] {};
+    ID3D12Resource* mvProbeTex_ = nullptr;
     ID3D12Resource* edgeBlurTex_ = nullptr;
     ID3D12Resource* outputTex_ = nullptr;
 
@@ -217,6 +287,8 @@ class FrameWarpEngine
     ID3D12PipelineState* temporalHudUpdatePso_ = nullptr;
     ID3D12RootSignature* temporalHudMaskRootSig_ = nullptr;
     ID3D12PipelineState* temporalHudMaskPso_ = nullptr;
+    ID3D12RootSignature* mvProbeRootSig_ = nullptr;
+    ID3D12PipelineState* mvProbePso_ = nullptr;
     ID3D12DescriptorHeap* auxHeap_ = nullptr;
 
     bool uiMaskInSrvState_ = false;

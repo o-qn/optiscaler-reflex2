@@ -229,6 +229,66 @@ Mat4 applyProjectionZoom(const Mat4& proj, float overscanZoomIn, float debugZoom
 
 Mat4 applyZoomOutToProjection(const Mat4& proj, float zoomOut) { return applyProjectionZoom(proj, 0.0f, zoomOut); }
 
+Mat4 buildPerspectiveProjection(float fovYRad, float aspect, float nearPlane, float farPlane, bool depthInverted)
+{
+    const float clampedFov = std::clamp(fovYRad, 0.25f, 2.6f);
+    const float safeAspect = (std::isfinite(aspect) && aspect > 0.1f && aspect < 10.0f) ? aspect : (16.0f / 9.0f);
+    const float safeNear = (std::isfinite(nearPlane) && nearPlane > 1e-4f && nearPlane < 100.0f) ? nearPlane : 0.1f;
+    const float f = 1.0f / std::tan(clampedFov * 0.5f);
+
+    Mat4 p {};
+    std::memset(p.m, 0, sizeof(p.m));
+    p.m[0] = f / safeAspect;
+    p.m[5] = f;
+    p.m[11] = 1.0f;
+
+    if (depthInverted)
+    {
+        if (std::isfinite(farPlane) && farPlane > safeNear + 1e-3f && farPlane < 1e6f)
+        {
+            p.m[10] = -safeNear / (farPlane - safeNear);
+            p.m[14] = (farPlane * safeNear) / (farPlane - safeNear);
+        }
+        else
+        {
+            // Infinite reversed-Z far plane.
+            p.m[10] = 0.0f;
+            p.m[14] = safeNear;
+        }
+    }
+    else
+    {
+        const float safeFar =
+            (std::isfinite(farPlane) && farPlane > safeNear + 1.0f) ? std::min(farPlane, 1e6f) : (safeNear + 10000.0f);
+        p.m[10] = safeFar / (safeFar - safeNear);
+        p.m[14] = -(safeFar * safeNear) / (safeFar - safeNear);
+    }
+    return p;
+}
+
+CameraConstants buildViewSpaceCamera(uint32_t frameId, float fovYRad, float aspect, float nearPlane, float farPlane,
+                                     bool depthInverted, uint64_t timestampUs)
+{
+    CameraConstants cam {};
+    cam.right = { 1.0f, 0.0f, 0.0f };
+    cam.up = { 0.0f, 1.0f, 0.0f };
+    cam.fwd = { 0.0f, 0.0f, 1.0f };
+    cam.pos = { 0.0f, 0.0f, 0.0f };
+    cam.worldToView = mat4Identity();
+    cam.fovYRad = std::clamp(fovYRad, 0.25f, 2.6f);
+    cam.aspectRatio = (std::isfinite(aspect) && aspect > 0.1f && aspect < 10.0f) ? aspect : (16.0f / 9.0f);
+    cam.nearPlane = (std::isfinite(nearPlane) && nearPlane > 1e-4f && nearPlane < 100.0f) ? nearPlane : 0.1f;
+    cam.farPlane = (std::isfinite(farPlane) && farPlane > cam.nearPlane + 1e-3f) ? farPlane : 10000.0f;
+    cam.depthInverted = depthInverted;
+    cam.viewToClip =
+        buildPerspectiveProjection(cam.fovYRad, cam.aspectRatio, cam.nearPlane, cam.farPlane, depthInverted);
+    mat4Inverse(cam.viewToClip, cam.clipToView);
+    cam.frameId = frameId;
+    cam.timestampUs = timestampUs;
+    cam.valid = true;
+    return cam;
+}
+
 bool buildLatewarpMatrixBuffer(float out32[32], const Mat4& targetWorldToView, const Mat4& targetViewToClip,
                                const Mat4& renderedWorldToView, const Mat4& renderedViewToClip)
 {

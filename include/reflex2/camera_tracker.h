@@ -42,6 +42,11 @@ class CameraTracker
     void updateCalibration(const CameraConstants& prevCam, const CameraConstants& curCam, int32_t mouseDx,
                            int32_t mouseDy, int32_t arrivedDx = 0, int32_t arrivedDy = 0);
 
+    // Updates sensitivity calibration and menu pause detection from directly measured
+    // camera rotation angles (e.g. estimated from motion vectors without Streamline constants).
+    void updateCalibrationFromAngles(float yawDeg, float pitchDeg, int32_t mouseDx, int32_t mouseDy,
+                                     int32_t arrivedDx = 0, int32_t arrivedDy = 0, uint64_t dtUs = 16667ull);
+
     // Produces the target camera by rotating rendered camera by pending raw mouse deltas.
     bool computeTargetCamera(const CameraConstants& rendered, int32_t pendingDx, int32_t pendingDy,
                              const WarpConfig& cfg, CameraConstants& outTarget, float& outYawDeg, float& outPitchDeg,
@@ -59,6 +64,8 @@ class CameraTracker
     bool isPitchTrusted() const;
     float measuredYawDegPerCount() const;
     float measuredPitchDegPerCount() const;
+    float signedYawDegPerCount() const;
+    float signedPitchDegPerCount() const;
     bool detectedInvertY() const;
 
   private:

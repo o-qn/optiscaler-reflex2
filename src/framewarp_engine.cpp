@@ -6,6 +6,7 @@
 #include "reflex2/gun_mask_cs_bytecode.h"
 #include "reflex2/hud_diff_cs_bytecode.h"
 #include "reflex2/math.h"
+#include "reflex2/mv_camera_probe_cs_bytecode.h"
 #include "reflex2/temporal_hud_mask_cs_bytecode.h"
 #include "reflex2/temporal_hud_update_cs_bytecode.h"
 
@@ -23,7 +24,7 @@ namespace
 
 constexpr uint32_t kResourceLifecycleValidUntilPresent = 1u;
 
-// Descriptor layout inside auxHeap_ (76 descriptors total):
+// Descriptor layout inside auxHeap_ (88 descriptors total):
 //   [0..11]  (4 x 3):   COVER                for hudlessRing_[s] (colourCopy_, hudlessRing_[s], uiColorAlphaTex_)
 //   [12..23] (4 x 3):   APART                for hudlessRing_[s] (colourCopy_, hudlessRing_[s], fgApartTex_)
 //   [24..26] (1 x 3):   UNHUD                                    (colourCopy_, fgApartTex_, fgSceneTex_)
@@ -32,7 +33,8 @@ constexpr uint32_t kResourceLifecycleValidUntilPresent = 1u;
 //   [38..45] (2 x 4):   TEMPORAL_UPDATE      for ping {0, 1}     (colourCopy_, prevBackbuffer_, conf[ping],
 //   conf[1-ping]) [46..69] (2x4x3):   TEMPORAL_MASK        for writeIdx, slot  (conf[writeIdx], depthRing_[s],
 //   noWarpMaskTex_) [70..75] (2 x 3):   TEMPORAL_MASK_NODEP  for writeIdx        (conf[writeIdx], conf[writeIdx],
-//   noWarpMaskTex_)
+//   noWarpMaskTex_) [76..87] (4 x 3):   MV_PROBE             for mvRing_[s]      (mvRing_[s], depthRing_[s],
+//   mvProbeTex_)
 constexpr uint32_t kCoverBaseDesc = 0u;
 constexpr uint32_t kApartBaseDesc = 12u;
 constexpr uint32_t kUnhudBaseDesc = 24u;
@@ -41,7 +43,10 @@ constexpr uint32_t kEdgeBlurBaseDesc = 35u;
 constexpr uint32_t kTemporalUpdateBaseDesc = 38u;
 constexpr uint32_t kTemporalMaskBaseDesc = 46u;
 constexpr uint32_t kTemporalMaskNoDepthBaseDesc = 70u;
-constexpr uint32_t kAuxHeapDescriptors = 76u;
+constexpr uint32_t kMvProbeBaseDesc = 76u;
+constexpr uint32_t kAuxHeapDescriptors = 88u;
+constexpr uint32_t kMvProbeRowPitch = 256u;
+constexpr uint32_t kMvProbeBufferBytes = kMvProbeRowPitch * 8u;
 
 template <typename T> void safeRelease(T*& ptr)
 {
@@ -111,6 +116,10 @@ DXGI_FORMAT makeReadableColorFormat(DXGI_FORMAT fmt)
         return DXGI_FORMAT_R10G10B10A2_UNORM;
     case DXGI_FORMAT_R16G16B16A16_TYPELESS:
         return DXGI_FORMAT_R16G16B16A16_FLOAT;
+    case DXGI_FORMAT_R16G16_TYPELESS:
+        return DXGI_FORMAT_R16G16_FLOAT;
+    case DXGI_FORMAT_R32G32_TYPELESS:
+        return DXGI_FORMAT_R32G32_FLOAT;
     default:
         return fmt;
     }
@@ -365,6 +374,22 @@ void FrameWarpEngine::shutdown()
 
     hasPrevCalibCam_ = false;
     prevCalibTimestampUs_ = 0;
+    hasSeenStreamlineCam_ = false;
+    lastStreamlineCamPresent_ = 0;
+    latestUpscalerCam_ = CameraConstants {};
+    hasUpscalerAnchor_ = false;
+    upscalerAnchorUs_ = 0;
+    upscalerAnchorMouseX_ = 0;
+    upscalerAnchorMouseY_ = 0;
+    upscalerAnchorMouseSeq_ = 0;
+    prevUpscalerConsumedX_ = 0;
+    prevUpscalerConsumedY_ = 0;
+    prevUpscalerArrivedX_ = 0;
+    prevUpscalerArrivedY_ = 0;
+    prevUpscalerTsUs_ = 0;
+    lastUpscalerDeltaConsumedX_ = 0;
+    lastUpscalerDeltaConsumedY_ = 0;
+    hasPrevUpscalerMouse_ = false;
     presentingFrameId_ = 0;
     hasPresentingFrameId_ = false;
     presentCount_ = 0;
@@ -385,6 +410,8 @@ void FrameWarpEngine::shutdown()
     hasTaggedHudlessFrameId_ = false;
     lastDepthSlot_ = -1;
     lastHudlessSlot_ = -1;
+    lastUpscalerDepthSlot_ = -1;
+    lastUpscalerMvSlot_ = -1;
     uiMaskInSrvState_ = false;
     hasValidFgApart_ = false;
     fgApartFrameId_ = 0;
@@ -460,6 +487,8 @@ void FrameWarpEngine::onStreamlineConstants(const CameraConstants& cam)
     cameraTracker_.recordCamera(stamped);
 
     std::scoped_lock lock(stateMutex_);
+    hasSeenStreamlineCam_ = true;
+    lastStreamlineCamPresent_ = presentCount_;
     if (hasPrevCalibCam_ && stamped.frameId == prevCalibCam_.frameId + 1u)
     {
         int64_t prevMx = 0;
@@ -520,6 +549,96 @@ void FrameWarpEngine::onPresentStart(uint32_t frameId)
         return;
     presentingFrameId_ = frameId;
     hasPresentingFrameId_ = true;
+}
+
+void FrameWarpEngine::onUpscalerInputs(const UpscalerFrameInputs& in, ID3D12GraphicsCommandList* cmdList)
+{
+    std::scoped_lock lock(stateMutex_);
+    if (!initialized_ || !config_.enabled || !cmdList)
+        return;
+
+    if (config_.cameraSource == CameraSourceMode::Streamline)
+        return;
+
+    if (config_.cameraSource == CameraSourceMode::Auto && hasSeenStreamlineCam_ &&
+        presentCount_ >= lastStreamlineCamPresent_ && (presentCount_ - lastStreamlineCamPresent_) <= 16ull)
+    {
+        return;
+    }
+
+    const uint64_t nowUs = RawMouseInput::nowUs();
+    const uint32_t w = (in.outputW != 0u) ? in.outputW : ((in.renderW != 0u) ? in.renderW : 1920u);
+    const uint32_t h = (in.outputH != 0u) ? in.outputH : ((in.renderH != 0u) ? in.renderH : 1080u);
+    const float aspect = (h > 0u) ? (static_cast<float>(w) / static_cast<float>(h)) : (16.0f / 9.0f);
+    const float autoFovRad =
+        (std::isfinite(in.fovYRad) && in.fovYRad > 0.15f && in.fovYRad < 2.8f) ? in.fovYRad : math::degToRad(60.0f);
+    const float fovRad = (config_.manualFovDeg >= 20.0f && config_.manualFovDeg <= 140.0f)
+                             ? math::degToRad(config_.manualFovDeg)
+                             : autoFovRad;
+
+    int64_t curConsumedX = 0;
+    int64_t curConsumedY = 0;
+    uint64_t curConsumedSeq = 0;
+    if (liveMouseActive_.load(std::memory_order_acquire))
+    {
+        rawInput_.ring().consumedSnapshot(curConsumedSeq, curConsumedX, curConsumedY);
+    }
+    else
+    {
+        rawInput_.ring().currentTotals(curConsumedX, curConsumedY);
+        curConsumedSeq = rawInput_.ring().currentSeq();
+    }
+
+    int64_t curArrivedX = 0;
+    int64_t curArrivedY = 0;
+    rawInput_.ring().currentTotals(curArrivedX, curArrivedY);
+
+    int32_t dConsumedX = 0;
+    int32_t dConsumedY = 0;
+    int32_t dArrivedX = 0;
+    int32_t dArrivedY = 0;
+    uint64_t dtUs = 0;
+    if (hasPrevUpscalerMouse_)
+    {
+        dConsumedX = static_cast<int32_t>(curConsumedX - prevUpscalerConsumedX_);
+        dConsumedY = static_cast<int32_t>(curConsumedY - prevUpscalerConsumedY_);
+        dArrivedX = static_cast<int32_t>(curArrivedX - prevUpscalerArrivedX_);
+        dArrivedY = static_cast<int32_t>(curArrivedY - prevUpscalerArrivedY_);
+        dtUs = (nowUs > prevUpscalerTsUs_) ? (nowUs - prevUpscalerTsUs_) : 0ull;
+    }
+    prevUpscalerConsumedX_ = curConsumedX;
+    prevUpscalerConsumedY_ = curConsumedY;
+    prevUpscalerArrivedX_ = curArrivedX;
+    prevUpscalerArrivedY_ = curArrivedY;
+    prevUpscalerTsUs_ = nowUs;
+    lastUpscalerDeltaConsumedX_ = dConsumedX;
+    lastUpscalerDeltaConsumedY_ = dConsumedY;
+    hasPrevUpscalerMouse_ = true;
+
+    upscalerAnchorUs_ = nowUs;
+    upscalerAnchorMouseX_ = curConsumedX;
+    upscalerAnchorMouseY_ = curConsumedY;
+    upscalerAnchorMouseSeq_ = curConsumedSeq;
+    hasUpscalerAnchor_ = true;
+
+    latestUpscalerCam_ =
+        math::buildViewSpaceCamera(in.frameId, fovRad, aspect, in.nearPlane, in.farPlane, in.depthInverted, nowUs);
+
+    const uint32_t slot = in.frameId % kSnapshotSlots;
+    if (in.depth)
+    {
+        snapshotDepthOnCmdList(cmdList, in.frameId, static_cast<ID3D12Resource*>(in.depth), in.depthW, in.depthH,
+                               in.depthState);
+        if (depthRing_[slot].valid && depthRing_[slot].tex)
+            lastUpscalerDepthSlot_ = static_cast<int>(slot);
+    }
+
+    if (in.mv)
+    {
+        snapshotMvOnCmdList(cmdList, in, slot, dConsumedX, dConsumedY, dArrivedX, dArrivedY, dtUs);
+        if (mvRing_[slot].valid && mvRing_[slot].tex)
+            lastUpscalerMvSlot_ = static_cast<int>(slot);
+    }
 }
 
 void FrameWarpEngine::onStreamlineResources(ID3D12Resource* depth, uint32_t depthW, uint32_t depthH,
@@ -678,6 +797,25 @@ bool FrameWarpEngine::ensureCommandObjects()
                 return false;
             }
         }
+        if (!slots_[i].mvProbeReadback)
+        {
+            const D3D12_HEAP_PROPERTIES readbackHeap = makeHeapProps(D3D12_HEAP_TYPE_READBACK);
+            D3D12_RESOURCE_DESC rbDesc = bufDesc;
+            rbDesc.Width = kMvProbeBufferBytes;
+            D3D12_RANGE rbRange { 0, kMvProbeBufferBytes };
+            if (FAILED(device_->CreateCommittedResource(&readbackHeap, D3D12_HEAP_FLAG_NONE, &rbDesc,
+                                                        D3D12_RESOURCE_STATE_COPY_DEST, nullptr,
+                                                        IID_PPV_ARGS(&slots_[i].mvProbeReadback))))
+            {
+                return false;
+            }
+            if (FAILED(slots_[i].mvProbeReadback->Map(0, &rbRange, reinterpret_cast<void**>(&slots_[i].mvProbeMap))))
+            {
+                safeRelease(slots_[i].mvProbeReadback);
+                slots_[i].mvProbeMap = nullptr;
+                return false;
+            }
+        }
     }
 
     if (!cmdList_)
@@ -707,7 +845,7 @@ bool FrameWarpEngine::ensureCommandObjects()
 bool FrameWarpEngine::ensureAuxPipelines()
 {
     if (auxHeap_ && hudCoverPso_ && gunMaskPso_ && fgApartPso_ && fgUnhudPso_ && edgeBlurPso_ &&
-        temporalHudUpdatePso_ && temporalHudMaskPso_)
+        temporalHudUpdatePso_ && temporalHudMaskPso_ && mvProbePso_)
         return true;
 
     HMODULE d3d12Mod = GetModuleHandleW(L"d3d12.dll");
@@ -751,6 +889,11 @@ bool FrameWarpEngine::ensureAuxPipelines()
     {
         createComputePass(device_, serializeRootSig, 2u, kTemporalHudMaskCsBytecode, sizeof(kTemporalHudMaskCsBytecode),
                           temporalHudMaskRootSig_, temporalHudMaskPso_, 8u);
+    }
+    if (!mvProbePso_)
+    {
+        createComputePass(device_, serializeRootSig, 2u, kMvCameraProbeCsBytecode, sizeof(kMvCameraProbeCsBytecode),
+                          mvProbeRootSig_, mvProbePso_, 8u);
     }
 
     if (!auxHeap_)
@@ -1077,6 +1220,59 @@ void FrameWarpEngine::updateAuxTemporalMaskDescriptors()
     }
 }
 
+void FrameWarpEngine::updateAuxMvProbeDescriptors()
+{
+    if (!device_ || !auxHeap_)
+        return;
+
+    const UINT inc = device_->GetDescriptorHandleIncrementSize(D3D12_DESCRIPTOR_HEAP_TYPE_CBV_SRV_UAV);
+    const D3D12_CPU_DESCRIPTOR_HANDLE heapStart = auxHeap_->GetCPUDescriptorHandleForHeapStart();
+
+    for (uint32_t slot = 0; slot < kSnapshotSlots; ++slot)
+    {
+        D3D12_CPU_DESCRIPTOR_HANDLE cpu {};
+        cpu.ptr = heapStart.ptr + static_cast<SIZE_T>(kMvProbeBaseDesc + slot * 3u) * inc;
+
+        if (mvRing_[slot].tex && mvRing_[slot].format != 0u)
+        {
+            D3D12_SHADER_RESOURCE_VIEW_DESC srv {};
+            srv.Format = makeReadableColorFormat(static_cast<DXGI_FORMAT>(mvRing_[slot].format));
+            srv.ViewDimension = D3D12_SRV_DIMENSION_TEXTURE2D;
+            srv.Shader4ComponentMapping = D3D12_DEFAULT_SHADER_4_COMPONENT_MAPPING;
+            srv.Texture2D.MipLevels = 1;
+            device_->CreateShaderResourceView(mvRing_[slot].tex, &srv, cpu);
+        }
+        cpu.ptr += inc;
+        if (depthRing_[slot].tex && (depthRing_[slot].format == static_cast<uint32_t>(DXGI_FORMAT_R32_FLOAT) ||
+                                     depthRing_[slot].format == static_cast<uint32_t>(DXGI_FORMAT_R16_UNORM)))
+        {
+            D3D12_SHADER_RESOURCE_VIEW_DESC srv {};
+            srv.Format = static_cast<DXGI_FORMAT>(depthRing_[slot].format);
+            srv.ViewDimension = D3D12_SRV_DIMENSION_TEXTURE2D;
+            srv.Shader4ComponentMapping = D3D12_DEFAULT_SHADER_4_COMPONENT_MAPPING;
+            srv.Texture2D.MipLevels = 1;
+            device_->CreateShaderResourceView(depthRing_[slot].tex, &srv, cpu);
+        }
+        else if (mvRing_[slot].tex && mvRing_[slot].format != 0u)
+        {
+            D3D12_SHADER_RESOURCE_VIEW_DESC srv {};
+            srv.Format = makeReadableColorFormat(static_cast<DXGI_FORMAT>(mvRing_[slot].format));
+            srv.ViewDimension = D3D12_SRV_DIMENSION_TEXTURE2D;
+            srv.Shader4ComponentMapping = D3D12_DEFAULT_SHADER_4_COMPONENT_MAPPING;
+            srv.Texture2D.MipLevels = 1;
+            device_->CreateShaderResourceView(mvRing_[slot].tex, &srv, cpu);
+        }
+        cpu.ptr += inc;
+        if (mvProbeTex_)
+        {
+            D3D12_UNORDERED_ACCESS_VIEW_DESC uav {};
+            uav.Format = DXGI_FORMAT_R32G32B32A32_FLOAT;
+            uav.ViewDimension = D3D12_UAV_DIMENSION_TEXTURE2D;
+            device_->CreateUnorderedAccessView(mvProbeTex_, nullptr, &uav, cpu);
+        }
+    }
+}
+
 void FrameWarpEngine::rebuildAllAuxDescriptors()
 {
     for (uint32_t s = 0; s < kSnapshotSlots; ++s)
@@ -1087,6 +1283,7 @@ void FrameWarpEngine::rebuildAllAuxDescriptors()
     updateAuxUnhudDescriptors();
     updateAuxTemporalUpdateDescriptors();
     updateAuxTemporalMaskDescriptors();
+    updateAuxMvProbeDescriptors();
     updateAuxEdgeBlurDescriptors();
 }
 
@@ -1329,7 +1526,151 @@ bool FrameWarpEngine::ensureDepthSnapshot(uint32_t slot, uint32_t width, uint32_
     entry.format = readableFormat;
     updateAuxMaskDescriptors(slot);
     updateAuxTemporalMaskDescriptors();
+    updateAuxMvProbeDescriptors();
     return true;
+}
+
+bool FrameWarpEngine::ensureMvSnapshot(uint32_t slot, uint32_t width, uint32_t height, uint32_t readableFormat)
+{
+    if (slot >= kSnapshotSlots || width == 0u || height == 0u)
+        return false;
+
+    MvSnapshot& entry = mvRing_[slot];
+    if (entry.tex && entry.width == width && entry.height == height && entry.format == readableFormat)
+        return true;
+
+    retireResource(entry.tex);
+    entry = MvSnapshot {};
+
+    const D3D12_HEAP_PROPERTIES defaultHeap = makeHeapProps(D3D12_HEAP_TYPE_DEFAULT);
+    const D3D12_RESOURCE_DESC desc =
+        makeTex2DDesc(width, height, static_cast<DXGI_FORMAT>(readableFormat), D3D12_RESOURCE_FLAG_NONE);
+    if (FAILED(device_->CreateCommittedResource(&defaultHeap, D3D12_HEAP_FLAG_NONE, &desc,
+                                                D3D12_RESOURCE_STATE_NON_PIXEL_SHADER_RESOURCE, nullptr,
+                                                IID_PPV_ARGS(&entry.tex))))
+    {
+        return false;
+    }
+
+    entry.width = width;
+    entry.height = height;
+    entry.format = readableFormat;
+    updateAuxMvProbeDescriptors();
+    return true;
+}
+
+bool FrameWarpEngine::ensureMvProbeTexture()
+{
+    if (mvProbeTex_)
+        return true;
+
+    const D3D12_HEAP_PROPERTIES defaultHeap = makeHeapProps(D3D12_HEAP_TYPE_DEFAULT);
+    const D3D12_RESOURCE_DESC desc =
+        makeTex2DDesc(8u, 8u, DXGI_FORMAT_R32G32B32A32_FLOAT, D3D12_RESOURCE_FLAG_ALLOW_UNORDERED_ACCESS);
+    if (FAILED(device_->CreateCommittedResource(&defaultHeap, D3D12_HEAP_FLAG_NONE, &desc,
+                                                D3D12_RESOURCE_STATE_NON_PIXEL_SHADER_RESOURCE, nullptr,
+                                                IID_PPV_ARGS(&mvProbeTex_))))
+    {
+        return false;
+    }
+
+    updateAuxMvProbeDescriptors();
+    return true;
+}
+
+void FrameWarpEngine::snapshotMvOnCmdList(ID3D12GraphicsCommandList* cmdList, const UpscalerFrameInputs& in,
+                                          uint32_t slot, int32_t dConsumedX, int32_t dConsumedY, int32_t dArrivedX,
+                                          int32_t dArrivedY, uint64_t dtUs)
+{
+    ID3D12Resource* src = static_cast<ID3D12Resource*>(in.mv);
+    if (!initialized_ || !device_ || !cmdList || !src || slot >= kSnapshotSlots)
+        return;
+
+    const D3D12_RESOURCE_DESC desc = src->GetDesc();
+    if (desc.Dimension != D3D12_RESOURCE_DIMENSION_TEXTURE2D || desc.SampleDesc.Count != 1)
+        return;
+
+    const DXGI_FORMAT readableFmt = makeReadableColorFormat(desc.Format);
+    const uint32_t width = static_cast<uint32_t>(desc.Width);
+    const uint32_t height = desc.Height;
+    if (!ensureMvSnapshot(slot, width, height, static_cast<uint32_t>(readableFmt)))
+        return;
+
+    MvSnapshot& entry = mvRing_[slot];
+    const bool transitionSrc = shouldTransitionToCopySource(in.mvState);
+    const D3D12_RESOURCE_STATES origState = static_cast<D3D12_RESOURCE_STATES>(in.mvState);
+
+    pushTransition(cmdList, entry.tex, D3D12_RESOURCE_STATE_NON_PIXEL_SHADER_RESOURCE, D3D12_RESOURCE_STATE_COPY_DEST);
+    if (transitionSrc)
+        pushTransition(cmdList, src, origState, D3D12_RESOURCE_STATE_COPY_SOURCE);
+
+    D3D12_TEXTURE_COPY_LOCATION dstLoc {};
+    dstLoc.pResource = entry.tex;
+    dstLoc.Type = D3D12_TEXTURE_COPY_TYPE_SUBRESOURCE_INDEX;
+    dstLoc.SubresourceIndex = 0;
+
+    D3D12_TEXTURE_COPY_LOCATION srcLoc {};
+    srcLoc.pResource = src;
+    srcLoc.Type = D3D12_TEXTURE_COPY_TYPE_SUBRESOURCE_INDEX;
+    srcLoc.SubresourceIndex = 0;
+
+    cmdList->CopyTextureRegion(&dstLoc, 0, 0, 0, &srcLoc, nullptr);
+
+    if (transitionSrc)
+        pushTransition(cmdList, src, D3D12_RESOURCE_STATE_COPY_SOURCE, origState);
+    pushTransition(cmdList, entry.tex, D3D12_RESOURCE_STATE_COPY_DEST, D3D12_RESOURCE_STATE_NON_PIXEL_SHADER_RESOURCE);
+
+    const uint32_t outW = (in.outputW != 0u) ? in.outputW : ((in.renderW != 0u) ? in.renderW : width);
+    const uint32_t outH = (in.outputH != 0u) ? in.outputH : ((in.renderH != 0u) ? in.renderH : height);
+    const float autoFovRad =
+        (std::isfinite(in.fovYRad) && in.fovYRad > 0.15f && in.fovYRad < 2.8f) ? in.fovYRad : math::degToRad(60.0f);
+    entry.frameId = in.frameId;
+    entry.mvW = (in.mvW != 0u && in.mvW <= width) ? in.mvW : width;
+    entry.mvH = (in.mvH != 0u && in.mvH <= height) ? in.mvH : height;
+    entry.mvScaleX = (std::isfinite(in.mvScaleX) && std::fabs(in.mvScaleX) > 1e-6f) ? in.mvScaleX : 1.0f;
+    entry.mvScaleY = (std::isfinite(in.mvScaleY) && std::fabs(in.mvScaleY) > 1e-6f) ? in.mvScaleY : 1.0f;
+    entry.fovYRad = (config_.manualFovDeg >= 20.0f && config_.manualFovDeg <= 140.0f)
+                        ? math::degToRad(config_.manualFovDeg)
+                        : autoFovRad;
+    entry.aspect = (outH > 0u) ? (static_cast<float>(outW) / static_cast<float>(outH)) : (16.0f / 9.0f);
+    entry.depthInverted = in.depthInverted;
+    entry.deltaConsumedX = dConsumedX;
+    entry.deltaConsumedY = dConsumedY;
+    entry.deltaArrivedX = dArrivedX;
+    entry.deltaArrivedY = dArrivedY;
+    entry.dtUs = dtUs;
+    entry.valid = true;
+}
+
+void FrameWarpEngine::processCompletedMvProbes()
+{
+    if (!fence_)
+        return;
+
+    const uint64_t completed = fence_->GetCompletedValue();
+    for (uint32_t i = 0; i < kPresentSlots; ++i)
+    {
+        FrameSlot& s = slots_[i];
+        if (!s.mvProbePending || !s.mvProbeMap || completed < s.mvProbeFenceValue)
+            continue;
+
+        MvProbeSample samples[64] {};
+        for (uint32_t row = 0; row < 8u; ++row)
+        {
+            std::memcpy(samples + row * 8u, s.mvProbeMap + row * kMvProbeRowPitch, 8u * sizeof(MvProbeSample));
+        }
+
+        const MvRotationEstimate est =
+            estimateRotationFromMvGrid(samples, s.mvProbeW, s.mvProbeH, s.mvProbeFovYRad, s.mvProbeAspect,
+                                       s.mvProbeDepthInverted, s.mvProbeHasDepth);
+        if (est.valid)
+        {
+            cameraTracker_.updateCalibrationFromAngles(est.yawDeg, est.pitchDeg, s.mvProbeDeltaConsumedX,
+                                                       s.mvProbeDeltaConsumedY, s.mvProbeDeltaArrivedX,
+                                                       s.mvProbeDeltaArrivedY, s.mvProbeDtUs);
+        }
+        s.mvProbePending = false;
+    }
 }
 
 bool FrameWarpEngine::ensureHudlessSnapshot(uint32_t slot, uint32_t width, uint32_t height, uint32_t rawFormat)
@@ -1460,6 +1801,8 @@ void FrameWarpEngine::releaseD3D12Resources()
         depthRing_[i] = DepthSnapshot {};
         safeRelease(hudlessRing_[i].tex);
         hudlessRing_[i] = HudlessSnapshot {};
+        safeRelease(mvRing_[i].tex);
+        mvRing_[i] = MvSnapshot {};
     }
     for (uint32_t i = 0; i < kPresentSlots; ++i)
     {
@@ -1475,6 +1818,15 @@ void FrameWarpEngine::releaseD3D12Resources()
             slots_[i].temporalMatrixMap = nullptr;
         }
         safeRelease(slots_[i].temporalMatrixBuf);
+        if (slots_[i].mvProbeReadback && slots_[i].mvProbeMap)
+        {
+            D3D12_RANGE emptyRange { 0, 0 };
+            slots_[i].mvProbeReadback->Unmap(0, &emptyRange);
+            slots_[i].mvProbeMap = nullptr;
+        }
+        safeRelease(slots_[i].mvProbeReadback);
+        slots_[i].mvProbePending = false;
+        slots_[i].mvProbeFenceValue = 0;
         safeRelease(slots_[i].alloc);
         slots_[i].fenceValue = 0;
     }
@@ -1486,6 +1838,7 @@ void FrameWarpEngine::releaseD3D12Resources()
     safeRelease(prevBackbuffer_);
     safeRelease(temporalHudConf_[0]);
     safeRelease(temporalHudConf_[1]);
+    safeRelease(mvProbeTex_);
     safeRelease(edgeBlurTex_);
     safeRelease(outputTex_);
     safeRelease(auxHeap_);
@@ -1503,6 +1856,8 @@ void FrameWarpEngine::releaseD3D12Resources()
     safeRelease(temporalHudUpdateRootSig_);
     safeRelease(temporalHudMaskPso_);
     safeRelease(temporalHudMaskRootSig_);
+    safeRelease(mvProbePso_);
+    safeRelease(mvProbeRootSig_);
     safeRelease(cmdList_);
     safeRelease(fence_);
     if (fenceEvent_)
@@ -1525,6 +1880,8 @@ void FrameWarpEngine::releaseD3D12Resources()
     temporalHudPing_ = 0;
     lastDepthSlot_ = -1;
     lastHudlessSlot_ = -1;
+    lastUpscalerDepthSlot_ = -1;
+    lastUpscalerMvSlot_ = -1;
     uiMaskInSrvState_ = false;
     hasValidFgApart_ = false;
     fgApartFrameId_ = 0;
@@ -1542,6 +1899,8 @@ bool FrameWarpEngine::onBeforePresent(ID3D12CommandQueue* queue, ID3D12Resource*
     status_.gunMaskActive = false;
     status_.edgeBlurActive = false;
     status_.usingDepthSnapshot = false;
+    status_.usingUniversalCamera = false;
+    status_.hasMotionVectors = false;
 
     if (!initialized_ || !status_.ngxReady)
     {
@@ -1587,34 +1946,69 @@ bool FrameWarpEngine::onBeforePresent(ID3D12CommandQueue* queue, ID3D12Resource*
     }
 
     const uint32_t effectiveFrameId = hasPresentingFrameId_ ? presentingFrameId_ : frameId;
+    processCompletedMvProbes();
+
+    const bool streamlineFresh = hasSeenStreamlineCam_ && presentCount_ >= lastStreamlineCamPresent_ &&
+                                 (presentCount_ - lastStreamlineCamPresent_) <= 16ull;
+    const bool useUniversalPath =
+        (config_.cameraSource == CameraSourceMode::Universal) ||
+        (config_.cameraSource == CameraSourceMode::Auto && !streamlineFresh && latestUpscalerCam_.valid);
+    status_.usingUniversalCamera = useUniversalPath;
 
     CameraConstants renderedCam {};
-    bool exactCamMatch = false;
-    if (!cameraTracker_.findCamera(effectiveFrameId, renderedCam, &exactCamMatch) ||
-        (hasPresentingFrameId_ && !exactCamMatch))
+    if (useUniversalPath)
     {
-        status_.pausedReason = WarpPauseReason::NoCameraConstants;
-        ++status_.skippedFrames;
-        ++status_.cameraSkips;
-        return false;
+        if (!latestUpscalerCam_.valid)
+        {
+            status_.pausedReason = WarpPauseReason::NoCameraConstants;
+            ++status_.skippedFrames;
+            ++status_.cameraSkips;
+            return false;
+        }
+        renderedCam = latestUpscalerCam_;
+        if (config_.manualFovDeg >= 20.0f && config_.manualFovDeg <= 140.0f)
+        {
+            const float manualFovRad = math::degToRad(config_.manualFovDeg);
+            if (std::fabs(manualFovRad - renderedCam.fovYRad) > 1e-3f)
+            {
+                renderedCam = math::buildViewSpaceCamera(renderedCam.frameId, manualFovRad, renderedCam.aspectRatio,
+                                                         renderedCam.nearPlane, renderedCam.farPlane,
+                                                         renderedCam.depthInverted, renderedCam.timestampUs);
+            }
+        }
+    }
+    else
+    {
+        bool exactCamMatch = false;
+        if (!cameraTracker_.findCamera(effectiveFrameId, renderedCam, &exactCamMatch) ||
+            (hasPresentingFrameId_ && !exactCamMatch))
+        {
+            status_.pausedReason = WarpPauseReason::NoCameraConstants;
+            ++status_.skippedFrames;
+            ++status_.cameraSkips;
+            return false;
+        }
     }
 
     const bool liveMouse = liveMouseActive_.load(std::memory_order_acquire);
     status_.liveMouseActive = liveMouse;
 
     CameraConstants latestCam = renderedCam;
-    cameraTracker_.latestCamera(latestCam);
+    if (!useUniversalPath)
+        cameraTracker_.latestCamera(latestCam);
     const uint64_t presentNowUs = RawMouseInput::nowUs();
-    const uint32_t cadenceFrameId = hasPresentingFrameId_ ? presentingFrameId_ : latestCam.frameId;
+    const uint32_t cadenceFrameId =
+        (!useUniversalPath && hasPresentingFrameId_) ? presentingFrameId_ : latestCam.frameId;
     const bool hostFgActive = hostFgActive_.load(std::memory_order_acquire);
     const FgPresentPhase fgPhase =
-        fgCadence_.observePresent(cadenceFrameId, presentNowUs, config_.fgTimingMode, hostFgActive);
-    status_.detectedFgMultiplier = fgPhase.multiplier;
+        useUniversalPath ? FgPresentPhase {}
+                         : fgCadence_.observePresent(cadenceFrameId, presentNowUs, config_.fgTimingMode, hostFgActive);
+    status_.detectedFgMultiplier = useUniversalPath ? 1u : fgPhase.multiplier;
     status_.fgBaseMs = static_cast<float>(fgCadence_.baseFrameIntervalUs()) / 1000.0f;
     status_.fgSpanMs = static_cast<float>(fgCadence_.cycleSpanUs()) / 1000.0f;
     status_.lastEarlierMs = static_cast<float>(fgPhase.targetEarlierUs) / 1000.0f;
 
-    if (fgPhase.overflow)
+    if (!useUniversalPath && fgPhase.overflow)
     {
         status_.pausedReason = WarpPauseReason::NoCameraConstants;
         ++status_.skippedFrames;
@@ -1622,21 +2016,24 @@ bool FrameWarpEngine::onBeforePresent(ID3D12CommandQueue* queue, ID3D12Resource*
         return false;
     }
 
-    // Apply continuous spaced-present marker jitter offset (-1 / 0 / +1).
-    uint32_t targetFrameId = effectiveFrameId;
-    if (fgPhase.frameOffset < 0 && effectiveFrameId > 0)
-        targetFrameId = effectiveFrameId - 1u;
-    else if (fgPhase.frameOffset > 0)
-        targetFrameId = effectiveFrameId + 1u;
-
-    if (targetFrameId != effectiveFrameId)
+    // Apply continuous spaced-present marker jitter offset (-1 / 0 / +1) in Streamline mode.
+    uint32_t targetFrameId = useUniversalPath ? renderedCam.frameId : effectiveFrameId;
+    if (!useUniversalPath)
     {
-        CameraConstants shiftedCam {};
-        bool shiftedExact = false;
-        if (cameraTracker_.findCamera(targetFrameId, shiftedCam, &shiftedExact) && shiftedExact)
-            renderedCam = shiftedCam;
-        else
-            targetFrameId = effectiveFrameId;
+        if (fgPhase.frameOffset < 0 && effectiveFrameId > 0)
+            targetFrameId = effectiveFrameId - 1u;
+        else if (fgPhase.frameOffset > 0)
+            targetFrameId = effectiveFrameId + 1u;
+
+        if (targetFrameId != effectiveFrameId)
+        {
+            CameraConstants shiftedCam {};
+            bool shiftedExact = false;
+            if (cameraTracker_.findCamera(targetFrameId, shiftedCam, &shiftedExact) && shiftedExact)
+                renderedCam = shiftedCam;
+            else
+                targetFrameId = effectiveFrameId;
+        }
     }
 
     // Pick a frame-matched depth snapshot. Never read live game depth while FG is active.
@@ -1647,13 +2044,30 @@ bool FrameWarpEngine::onBeforePresent(ID3D12CommandQueue* queue, ID3D12Resource*
     bool usingLiveDepth = false;
 
     const uint32_t snapSlot = targetFrameId % kSnapshotSlots;
-    if (depthRing_[snapSlot].valid && depthRing_[snapSlot].frameId == targetFrameId && depthRing_[snapSlot].tex)
+    if (useUniversalPath)
     {
-        depthSlot = static_cast<int>(snapSlot);
+        if (depthRing_[snapSlot].valid && depthRing_[snapSlot].frameId == targetFrameId && depthRing_[snapSlot].tex)
+            depthSlot = static_cast<int>(snapSlot);
+        else if (lastUpscalerDepthSlot_ >= 0 && depthRing_[lastUpscalerDepthSlot_].valid &&
+                 depthRing_[lastUpscalerDepthSlot_].tex)
+            depthSlot = lastUpscalerDepthSlot_;
     }
-    else if (lastDepthSlot_ >= 0 && depthRing_[lastDepthSlot_].valid && depthRing_[lastDepthSlot_].tex)
+    else
     {
-        depthSlot = lastDepthSlot_;
+        if (depthRing_[snapSlot].valid && depthRing_[snapSlot].frameId == targetFrameId && depthRing_[snapSlot].tex)
+            depthSlot = static_cast<int>(snapSlot);
+        else if (lastDepthSlot_ >= 0 && depthRing_[lastDepthSlot_].valid && depthRing_[lastDepthSlot_].tex)
+            depthSlot = lastDepthSlot_;
+    }
+
+    int mvSlot = -1;
+    if (useUniversalPath)
+    {
+        if (mvRing_[snapSlot].valid && mvRing_[snapSlot].frameId == targetFrameId && mvRing_[snapSlot].tex)
+            mvSlot = static_cast<int>(snapSlot);
+        else if (lastUpscalerMvSlot_ >= 0 && mvRing_[lastUpscalerMvSlot_].valid && mvRing_[lastUpscalerMvSlot_].tex)
+            mvSlot = lastUpscalerMvSlot_;
+        status_.hasMotionVectors = (mvSlot >= 0);
     }
 
     if (depthSlot >= 0)
@@ -1734,6 +2148,14 @@ bool FrameWarpEngine::onBeforePresent(ID3D12CommandQueue* queue, ID3D12Resource*
                 anchorMouseSeq = simSeq;
                 haveAnchorMouse = true;
             }
+        }
+        else if (useUniversalPath && hasUpscalerAnchor_)
+        {
+            anchorMouseUs = upscalerAnchorUs_;
+            anchorMouseX = upscalerAnchorMouseX_;
+            anchorMouseY = upscalerAnchorMouseY_;
+            anchorMouseSeq = upscalerAnchorMouseSeq_;
+            haveAnchorMouse = true;
         }
     }
 
@@ -2062,7 +2484,23 @@ bool FrameWarpEngine::onBeforePresent(ID3D12CommandQueue* queue, ID3D12Resource*
     if (canAutoStaticHud)
     {
         float temporalMatPayload[32] {};
-        const TemporalHudStep hudStep = temporalHud_.prepareFrame(targetFrameId, sourceCam, temporalMatPayload);
+        TemporalHudStep hudStep {};
+        if (useUniversalPath)
+        {
+            float predYaw = 0.0f;
+            float predPitch = 0.0f;
+            if (cameraTracker_.isYawTrusted() && cameraTracker_.isPitchTrusted())
+            {
+                predYaw = static_cast<float>(lastUpscalerDeltaConsumedX_) * cameraTracker_.signedYawDegPerCount();
+                predPitch = static_cast<float>(lastUpscalerDeltaConsumedY_) * cameraTracker_.signedPitchDegPerCount();
+            }
+            hudStep =
+                temporalHud_.prepareFrameFromAngles(targetFrameId, sourceCam, predYaw, predPitch, temporalMatPayload);
+        }
+        else
+        {
+            hudStep = temporalHud_.prepareFrame(targetFrameId, sourceCam, temporalMatPayload);
+        }
         std::memcpy(slot.temporalMatrixMap, temporalMatPayload, sizeof(temporalMatPayload));
 
         const uint32_t ping = temporalHudPing_ & 1u;
@@ -2202,6 +2640,72 @@ bool FrameWarpEngine::onBeforePresent(ID3D12CommandQueue* queue, ID3D12Resource*
             maskH = depthH ? depthH : d.height;
             status_.gunMaskActive = true;
         }
+    }
+
+    // Dispatch lightweight 8x8 motion-vector camera probe in Universal mode so sensitivity
+    // auto-calibrates and still-camera menu pause works without Streamline constants.
+    bool submitMvProbe = false;
+    if (useUniversalPath && mvSlot >= 0 && mvProbePso_ && mvProbeRootSig_ && auxHeap_ && slot.mvProbeReadback &&
+        slot.mvProbeMap && ensureMvProbeTexture())
+    {
+        const MvSnapshot& mvSnap = mvRing_[mvSlot];
+        const bool probeHasDepth = (depthSlot == mvSlot) && depthRing_[mvSlot].valid &&
+                                   depthRing_[mvSlot].tex != nullptr &&
+                                   (depthRing_[mvSlot].format == static_cast<uint32_t>(DXGI_FORMAT_R32_FLOAT) ||
+                                    depthRing_[mvSlot].format == static_cast<uint32_t>(DXGI_FORMAT_R16_UNORM));
+        const float hasDepthFlag = probeHasDepth ? 1.0f : 0.0f;
+
+        pushTransition(cmdList_, mvProbeTex_, D3D12_RESOURCE_STATE_NON_PIXEL_SHADER_RESOURCE,
+                       D3D12_RESOURCE_STATE_UNORDERED_ACCESS);
+        ID3D12DescriptorHeap* heaps[] = { auxHeap_ };
+        cmdList_->SetDescriptorHeaps(1, heaps);
+        cmdList_->SetComputeRootSignature(mvProbeRootSig_);
+        cmdList_->SetPipelineState(mvProbePso_);
+
+        uint32_t probeConsts[8] {};
+        probeConsts[0] = mvSnap.mvW;
+        probeConsts[1] = mvSnap.mvH;
+        probeConsts[2] = probeHasDepth ? depthRing_[mvSlot].depthW : 0u;
+        probeConsts[3] = probeHasDepth ? depthRing_[mvSlot].depthH : 0u;
+        std::memcpy(&probeConsts[4], &mvSnap.mvScaleX, sizeof(float));
+        std::memcpy(&probeConsts[5], &mvSnap.mvScaleY, sizeof(float));
+        std::memcpy(&probeConsts[6], &hasDepthFlag, sizeof(float));
+        D3D12_GPU_DESCRIPTOR_HANDLE probeGpu {};
+        probeGpu.ptr = heapGpuStart.ptr + static_cast<UINT64>(kMvProbeBaseDesc + mvSlot * 3u) * descInc;
+        cmdList_->SetComputeRoot32BitConstants(0, 8, probeConsts, 0);
+        cmdList_->SetComputeRootDescriptorTable(1, probeGpu);
+        cmdList_->Dispatch(1u, 1u, 1u);
+
+        pushTransition(cmdList_, mvProbeTex_, D3D12_RESOURCE_STATE_UNORDERED_ACCESS, D3D12_RESOURCE_STATE_COPY_SOURCE);
+        D3D12_TEXTURE_COPY_LOCATION rbDst {};
+        rbDst.pResource = slot.mvProbeReadback;
+        rbDst.Type = D3D12_TEXTURE_COPY_TYPE_PLACED_FOOTPRINT;
+        rbDst.PlacedFootprint.Offset = 0;
+        rbDst.PlacedFootprint.Footprint.Format = DXGI_FORMAT_R32G32B32A32_FLOAT;
+        rbDst.PlacedFootprint.Footprint.Width = 8u;
+        rbDst.PlacedFootprint.Footprint.Height = 8u;
+        rbDst.PlacedFootprint.Footprint.Depth = 1u;
+        rbDst.PlacedFootprint.Footprint.RowPitch = kMvProbeRowPitch;
+        D3D12_TEXTURE_COPY_LOCATION rbSrc {};
+        rbSrc.pResource = mvProbeTex_;
+        rbSrc.Type = D3D12_TEXTURE_COPY_TYPE_SUBRESOURCE_INDEX;
+        rbSrc.SubresourceIndex = 0;
+        cmdList_->CopyTextureRegion(&rbDst, 0, 0, 0, &rbSrc, nullptr);
+        pushTransition(cmdList_, mvProbeTex_, D3D12_RESOURCE_STATE_COPY_SOURCE,
+                       D3D12_RESOURCE_STATE_NON_PIXEL_SHADER_RESOURCE);
+
+        slot.mvProbeW = mvSnap.mvW;
+        slot.mvProbeH = mvSnap.mvH;
+        slot.mvProbeFovYRad = mvSnap.fovYRad;
+        slot.mvProbeAspect = mvSnap.aspect;
+        slot.mvProbeDepthInverted = mvSnap.depthInverted;
+        slot.mvProbeHasDepth = probeHasDepth;
+        slot.mvProbeDeltaConsumedX = mvSnap.deltaConsumedX;
+        slot.mvProbeDeltaConsumedY = mvSnap.deltaConsumedY;
+        slot.mvProbeDeltaArrivedX = mvSnap.deltaArrivedX;
+        slot.mvProbeDeltaArrivedY = mvSnap.deltaArrivedY;
+        slot.mvProbeDtUs = mvSnap.dtUs;
+        submitMvProbe = true;
     }
 
     // Refresh pending mouse delta right before submitting EvaluateFeature, using the same
@@ -2347,6 +2851,11 @@ bool FrameWarpEngine::onBeforePresent(ID3D12CommandQueue* queue, ID3D12Resource*
     queue->ExecuteCommandLists(1, lists);
     slot.fenceValue = ++fenceValue_;
     queue->Signal(fence_, slot.fenceValue);
+    if (submitMvProbe)
+    {
+        slot.mvProbeFenceValue = slot.fenceValue;
+        slot.mvProbePending = true;
+    }
 
     if (!evalOk)
     {

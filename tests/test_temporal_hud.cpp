@@ -125,6 +125,24 @@ void testSceneCutAndGapReset()
     assert(explicitReset.reset);
 }
 
+void testPrepareFromAnglesMatchesPose()
+{
+    TemporalHudTracker trackerA;
+    TemporalHudTracker trackerB;
+    float matA[32] {};
+    float matB[32] {};
+    const CameraConstants cam0 = makeCam(1u, 0.0f);
+    const CameraConstants cam1 = makeCam(2u, 2.0f);
+    trackerA.prepareFrame(1u, cam0, matA);
+    const TemporalHudStep stepA = trackerA.prepareFrame(2u, cam1, matA);
+    trackerB.prepareFrameFromAngles(1u, cam0, 0.0f, 0.0f, matB);
+    const TemporalHudStep stepB = trackerB.prepareFrameFromAngles(2u, cam0, 2.0f, 0.0f, matB);
+    assert(!stepA.reset && !stepB.reset);
+    assert(stepA.hasTurn && stepB.hasTurn);
+    for (int i = 0; i < 16; ++i)
+        assert(approxEq(matA[i], matB[i], 1e-3f));
+}
+
 } // namespace
 
 int main()
@@ -134,6 +152,7 @@ int main()
     testTinyJitterNotTurn();
     testTurnReprojectsToPrev();
     testSceneCutAndGapReset();
+    testPrepareFromAnglesMatchesPose();
     std::printf("test_temporal_hud: ALL PASSED\n");
     return 0;
 }

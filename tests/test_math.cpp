@@ -285,6 +285,54 @@ bool testApplyProjectionZoom()
     return true;
 }
 
+bool testViewSpaceProjection()
+{
+    // Reversed-Z finite far plane.
+    const Mat4 revProj = math::buildPerspectiveProjection(math::degToRad(60.0f), 16.0f / 9.0f, 0.1f, 1000.0f, true);
+    const float nearPt[4] = { 0.0f, 0.0f, 0.1f, 1.0f };
+    const float farPt[4] = { 0.0f, 0.0f, 1000.0f, 1.0f };
+    float clipNear[4] {}, clipFar[4] {};
+    math::mat4TransformRowVec4(nearPt, revProj, clipNear);
+    math::mat4TransformRowVec4(farPt, revProj, clipFar);
+    if (!approx(clipNear[2] / clipNear[3], 1.0f, 1e-4f) || !approx(clipFar[2] / clipFar[3], 0.0f, 1e-4f))
+    {
+        std::fprintf(stderr, "reversed-Z near/far depth mapping failed\n");
+        return false;
+    }
+
+    // Standard-Z finite far plane.
+    const Mat4 stdProj = math::buildPerspectiveProjection(math::degToRad(60.0f), 16.0f / 9.0f, 0.1f, 1000.0f, false);
+    math::mat4TransformRowVec4(nearPt, stdProj, clipNear);
+    math::mat4TransformRowVec4(farPt, stdProj, clipFar);
+    if (!approx(clipNear[2] / clipNear[3], 0.0f, 1e-4f) || !approx(clipFar[2] / clipFar[3], 1.0f, 1e-4f))
+    {
+        std::fprintf(stderr, "standard-Z near/far depth mapping failed\n");
+        return false;
+    }
+
+    // View-space camera + Latewarp matrix buffer roundtrip.
+    const CameraConstants cam =
+        math::buildViewSpaceCamera(1u, math::degToRad(70.0f), 16.0f / 9.0f, 0.1f, 5000.0f, true);
+    Vec3 r {}, u {}, f {};
+    math::rotateCameraBasis(cam.right, cam.up, cam.fwd, math::degToRad(3.0f), math::degToRad(-1.0f), r, u, f);
+    const Mat4 targetW2V = math::buildWorldToView({ 0.0f, 0.0f, 0.0f }, r, u, f);
+    float buf[32] {};
+    if (!math::buildLatewarpMatrixBuffer(buf, targetW2V, cam.viewToClip, cam.worldToView, cam.viewToClip))
+    {
+        std::fprintf(stderr, "buildLatewarpMatrixBuffer failed on view-space camera\n");
+        return false;
+    }
+    Mat4 m {}, invM {};
+    std::memcpy(m.m, buf, sizeof(float) * 16);
+    std::memcpy(invM.m, buf + 16, sizeof(float) * 16);
+    if (!expectMatApprox(math::mat4Mul(m, invM), math::mat4Identity(), 1e-3f))
+    {
+        std::fprintf(stderr, "view-space M * invM != I\n");
+        return false;
+    }
+    return true;
+}
+
 } // namespace
 
 int main()
@@ -298,6 +346,8 @@ int main()
     if (!testApplyZoomOutToProjection())
         return 1;
     if (!testApplyProjectionZoom())
+        return 1;
+    if (!testViewSpaceProjection())
         return 1;
     std::printf("test_math: all tests passed\n");
     return 0;

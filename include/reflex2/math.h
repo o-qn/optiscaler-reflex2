@@ -43,6 +43,13 @@ Mat4 applyProjectionZoom(const Mat4& proj, float overscanZoomIn, float debugZoom
 // for inspecting warped frame edges. Returns proj unchanged when zoomOut <= 0.
 Mat4 applyZoomOutToProjection(const Mat4& proj, float zoomOut);
 
+// Builds a row-major left-handed D3D12 perspective projection matrix (row-vector convention, w_clip = z_view).
+Mat4 buildPerspectiveProjection(float fovYRad, float aspect, float nearPlane, float farPlane, bool depthInverted);
+
+// Builds a camera-centered view-space CameraConstants (worldToView = identity) for non-Streamline games.
+CameraConstants buildViewSpaceCamera(uint32_t frameId, float fovYRad, float aspect, float nearPlane, float farPlane,
+                                     bool depthInverted, uint64_t timestampUs = 0);
+
 // Builds the 32-float Latewarp.MatrixBuffer payload:
 //   [0..15]  M = inverse(targetWorldToView * targetViewToClip) * (renderedWorldToView * renderedViewToClip)
 //   [16..31] inverse(M)

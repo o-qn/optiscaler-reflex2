@@ -26,6 +26,8 @@ class TemporalHudTracker
 
     void reset();
     TemporalHudStep prepareFrame(uint32_t frameId, const CameraConstants& curCam, float outMatrix32[32]);
+    TemporalHudStep prepareFrameFromAngles(uint32_t frameId, const CameraConstants& curCam, float deltaYawDeg,
+                                           float deltaPitchDeg, float outMatrix32[32]);
 
   private:
     CameraConstants prevCam_ {};

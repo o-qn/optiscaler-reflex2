@@ -286,6 +286,22 @@ void CameraTracker::updateCalibration(const CameraConstants& prevCam, const Came
 
     const float yawDeg = math::radToDeg(std::atan2(math::vec3Dot(curFwd, prevRight), fwdProj));
     const float pitchDeg = math::radToDeg(std::atan2(math::vec3Dot(curFwd, prevUp), fwdProj));
+    const uint64_t dtUs =
+        (curCam.timestampUs > prevCam.timestampUs) ? (curCam.timestampUs - prevCam.timestampUs) : 0ull;
+    updateCalibrationFromAngles(yawDeg, pitchDeg, mouseDx, mouseDy, arrivedDx, arrivedDy, dtUs);
+}
+
+void CameraTracker::updateCalibrationFromAngles(float yawDeg, float pitchDeg, int32_t mouseDx, int32_t mouseDy,
+                                                int32_t arrivedDx, int32_t arrivedDy, uint64_t dtUs)
+{
+    if (!std::isfinite(yawDeg) || !std::isfinite(pitchDeg))
+        return;
+
+    if (dtUs > 100000ull)
+        return;
+
+    if (std::fabs(yawDeg) > 25.0f || std::fabs(pitchDeg) > 25.0f)
+        return;
 
     const float stillDx = static_cast<float>(std::max(std::abs(mouseDx), std::abs(arrivedDx)));
     const float stillDy = static_cast<float>(std::max(std::abs(mouseDy), std::abs(arrivedDy)));
@@ -497,6 +513,18 @@ float CameraTracker::measuredPitchDegPerCount() const
 {
     std::scoped_lock lock(mutex_);
     return std::fabs(pitchAxis_.perCount);
+}
+
+float CameraTracker::signedYawDegPerCount() const
+{
+    std::scoped_lock lock(mutex_);
+    return yawAxis_.perCount;
+}
+
+float CameraTracker::signedPitchDegPerCount() const
+{
+    std::scoped_lock lock(mutex_);
+    return pitchAxis_.perCount;
 }
 
 bool CameraTracker::detectedInvertY() const

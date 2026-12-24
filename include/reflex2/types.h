@@ -59,6 +59,13 @@ enum class FgTimingMode : uint8_t
     Spaced = 2,
 };
 
+enum class CameraSourceMode : uint8_t
+{
+    Auto = 0,
+    Streamline = 1,
+    Universal = 2,
+};
+
 struct WarpConfig
 {
     bool enabled = true;
@@ -79,6 +86,8 @@ struct WarpConfig
     float overscanZoomIn = 0.0f;         // [0..0.25] narrow aimed FOV to pull real rendered margin pixels
     float debugZoomOut = 0.0f;           // [0..1.0] widen aimed FOV to inspect warp edges (non-persistent)
     FgTimingMode fgTimingMode = FgTimingMode::Auto;
+    CameraSourceMode cameraSource = CameraSourceMode::Auto;
+    float manualFovDeg = 0.0f;       // 0 = auto from Streamline/FSR/XeSS (60 deg fallback)
     bool skipWhenCameraStill = true; // Pause in menus/dialogue when mouse moves but camera doesn't
     DepthInversionOverride depthInvertedOverride = DepthInversionOverride::Auto;
 };
@@ -116,6 +125,8 @@ struct WarpStatus
     bool yawTrusted = false;
     bool pitchTrusted = false;
     bool liveMouseActive = false;
+    bool usingUniversalCamera = false;
+    bool hasMotionVectors = false;
 
     float turnLatencyMs = 0.0f;
     float nativeTurnLatencyMs = 0.0f;
@@ -138,6 +149,32 @@ struct MouseSample
     uint64_t timestampUs = 0;
     int64_t totalX = 0;
     int64_t totalY = 0;
+};
+
+struct UpscalerFrameInputs
+{
+    void* depth = nullptr;
+    uint32_t depthW = 0;
+    uint32_t depthH = 0;
+    uint32_t depthState = 0;
+
+    void* mv = nullptr;
+    uint32_t mvW = 0;
+    uint32_t mvH = 0;
+    uint32_t mvState = 0;
+    float mvScaleX = 1.0f;
+    float mvScaleY = 1.0f;
+
+    uint32_t renderW = 0;
+    uint32_t renderH = 0;
+    uint32_t outputW = 0;
+    uint32_t outputH = 0;
+
+    float fovYRad = 0.0f;
+    float nearPlane = 0.1f;
+    float farPlane = 10000.0f;
+    bool depthInverted = true;
+    uint32_t frameId = 0;
 };
 
 } // namespace reflex2

@@ -105,4 +105,73 @@ TemporalHudStep TemporalHudTracker::prepareFrame(uint32_t frameId, const CameraC
     return step;
 }
 
+TemporalHudStep TemporalHudTracker::prepareFrameFromAngles(uint32_t frameId, const CameraConstants& curCam,
+                                                           float deltaYawDeg, float deltaPitchDeg,
+                                                           float outMatrix32[32])
+{
+    TemporalHudStep step {};
+    writeIdentityPair(outMatrix32);
+
+    if (!curCam.valid || !std::isfinite(deltaYawDeg) || !std::isfinite(deltaPitchDeg))
+    {
+        reset();
+        step.reset = true;
+        return step;
+    }
+
+    if (!hasPrev_ || frameId < prevFrameId_ || (frameId - prevFrameId_) > kMaxFrameGap)
+    {
+        prevCam_ = curCam;
+        prevFrameId_ = frameId;
+        hasPrev_ = true;
+        step.reset = true;
+        return step;
+    }
+
+    if (frameId == prevFrameId_)
+    {
+        step.reset = false;
+        step.hasTurn = false;
+        step.turnDeg = 0.0f;
+        return step;
+    }
+
+    const float effectiveTurnDeg = std::sqrt(deltaYawDeg * deltaYawDeg + deltaPitchDeg * deltaPitchDeg);
+    if (effectiveTurnDeg > kMaxTurnDeg)
+    {
+        prevCam_ = curCam;
+        prevFrameId_ = frameId;
+        hasPrev_ = true;
+        step.reset = true;
+        step.turnDeg = effectiveTurnDeg;
+        return step;
+    }
+
+    Vec3 prevRight {}, prevUp {}, prevFwd {};
+    math::rotateCameraBasis(curCam.right, curCam.up, curCam.fwd, math::degToRad(-deltaYawDeg),
+                            math::degToRad(-deltaPitchDeg), prevRight, prevUp, prevFwd);
+    const Vec3 zeroPos { 0.0f, 0.0f, 0.0f };
+    const Mat4 centeredCurW2V = math::buildWorldToView(zeroPos, curCam.right, curCam.up, curCam.fwd);
+    const Mat4 centeredPrevW2V = math::buildWorldToView(zeroPos, prevRight, prevUp, prevFwd);
+
+    if (!outMatrix32 || !math::buildLatewarpMatrixBuffer(outMatrix32, centeredCurW2V, curCam.viewToClip,
+                                                         centeredPrevW2V, curCam.viewToClip))
+    {
+        writeIdentityPair(outMatrix32);
+        prevCam_ = curCam;
+        prevFrameId_ = frameId;
+        hasPrev_ = true;
+        step.reset = true;
+        return step;
+    }
+
+    prevCam_ = curCam;
+    prevFrameId_ = frameId;
+    hasPrev_ = true;
+    step.reset = false;
+    step.hasTurn = (effectiveTurnDeg >= kMinTurnDeg);
+    step.turnDeg = effectiveTurnDeg;
+    return step;
+}
+
 } // namespace reflex2

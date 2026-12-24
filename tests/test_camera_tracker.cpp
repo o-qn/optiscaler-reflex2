@@ -332,6 +332,34 @@ bool testHighFpsAndArrivedMenuPause()
     return true;
 }
 
+bool testAngleCalibrationPath()
+{
+    CameraTracker tracker;
+    constexpr float kTrueSens = 0.11f;
+    for (int i = 0; i < 10; ++i)
+        tracker.updateCalibrationFromAngles(25.0f * kTrueSens, -20.0f * (-kTrueSens), 25, -20);
+    if (!tracker.isYawTrusted() || !tracker.isPitchTrusted())
+    {
+        std::fprintf(stderr, "angle calibration should trust both axes\n");
+        return false;
+    }
+    if (std::fabs(tracker.signedYawDegPerCount() - kTrueSens) > 0.01f ||
+        std::fabs(tracker.signedPitchDegPerCount() - (-kTrueSens)) > 0.01f)
+    {
+        std::fprintf(stderr, "angle calibration signed sens mismatch: %.4f, %.4f\n", tracker.signedYawDegPerCount(),
+                     tracker.signedPitchDegPerCount());
+        return false;
+    }
+    for (int i = 0; i < 3; ++i)
+        tracker.updateCalibrationFromAngles(0.0f, 0.0f, 0, 0, 10, 0);
+    if (!tracker.isPausedDueToStillCamera())
+    {
+        std::fprintf(stderr, "angle calibration should trip still-camera menu pause\n");
+        return false;
+    }
+    return true;
+}
+
 bool testDuplicateSimulationStartIgnored()
 {
     CameraTracker tracker;
@@ -373,6 +401,8 @@ int main()
     if (!testPauseGatingAndAngleClamp())
         return 1;
     if (!testHighFpsAndArrivedMenuPause())
+        return 1;
+    if (!testAngleCalibrationPath())
         return 1;
     if (!testDuplicateSimulationStartIgnored())
         return 1;
