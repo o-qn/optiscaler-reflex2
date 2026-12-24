@@ -77,7 +77,7 @@ void main(uint3 dtid : SV_DispatchThreadID)
         if (stillErr > StillTol * 1.8f || (reprojErr < stillErr * 0.85f && reprojErr < StillTol * 1.4f))
         {
             // Pixel changed in screen space or tracks the reprojected world: fast decay.
-            conf = max(0.0f, conf * 0.35f - 0.15f);
+            conf = max(0.0f, conf * 0.25f - 0.20f);
         }
         else if (stillErr <= StillTol && bgChange >= BgMoveMin &&
                  reprojErr >= max(BgMoveMin * 0.85f, stillErr * 2.0f + 0.02f))
@@ -85,11 +85,11 @@ void main(uint3 dtid : SV_DispatchThreadID)
             // Strong static HUD evidence: world texture scrolled past while pixel stayed frozen.
             conf = min(1.0f, conf + 0.34f);
         }
-        else if (stillErr <= StillTol * 1.8f && bgChange >= BgMoveMin * 1.4f &&
-                 reprojErr >= stillErr * 2.2f + 0.03f)
+        else if (stillErr <= StillTol * 1.35f && bgChange >= BgMoveMin * 1.5f &&
+                 reprojErr >= stillErr * 2.6f + 0.035f)
         {
             // Semi-transparent static HUD evidence.
-            conf = min(1.0f, conf + 0.18f);
+            conf = min(1.0f, conf + 0.14f);
         }
         else
         {

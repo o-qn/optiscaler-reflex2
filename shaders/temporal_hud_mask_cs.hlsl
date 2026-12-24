@@ -46,8 +46,8 @@ void main(uint3 dtid : SV_DispatchThreadID)
         }
     }
 
-    const bool isHud = (center >= Threshold && (strongNeighbors >= 1 || center >= 0.82f)) ||
-                       (maxNeighbor >= 0.72f && (strongNeighbors >= 2 || center >= Threshold * 0.5f));
+    const bool isHud = (center >= Threshold && (strongNeighbors >= 1 || center >= 0.85f)) ||
+                       (center >= Threshold * 0.56f && maxNeighbor >= 0.75f && strongNeighbors >= 2);
 
     bool held = false;
     if (UseGunMask > 0.5f && DepthWidth > 0u && DepthHeight > 0u)
