@@ -1,9 +1,11 @@
-// SM5.0 edge blur compute shader (precompiled via fxc /T cs_5_0 /E main).
-// Softens exposed/inpainted screen edges during fast Frame Warp turns.
-// Adapted from chasmlol/reflex2-framewarp-reshade (MIT) SMEAR_SOURCE.
+// SM5.0 narrow-strip post-warp edge reflection shader (precompiled via fxc /T cs_5_0 /E main).
+// Adapted from JeanueOW/reflex2warp (MIT).
+// Reflects uncovered border pixels across the original image edge and filters a narrow strip
+// while excluding HUD (CoverTex) and protected foreground/character masks (MaskTex).
 
 Texture2D<float4> PictureTex : register(t0);
 Texture2D<float4> CoverTex : register(t1);
+Texture2D<float> MaskTex : register(t2);
 RWTexture2D<float4> OutputTex : register(u0);
 
 cbuffer Cameras : register(b0)
@@ -19,10 +21,27 @@ cbuffer EdgeBlurParams : register(b1)
     float FarZ;
     float Strength;
     float HasCover;
-    float Pad0;
-    float Pad1;
-    float Pad2;
+    float HasMask;
+    float MaskWidth;
+    float MaskHeight;
 };
+
+float maskAt(int2 p, float2 size)
+{
+    if (HasMask <= 0.5f || MaskWidth <= 0.5f || MaskHeight <= 0.5f)
+        return 0.0f;
+    const float2 uv = (float2(p) + 0.5f) / size;
+    const int2 maxM = int2(int(MaskWidth) - 1, int(MaskHeight) - 1);
+    const int2 mp = clamp(int2(uv * float2(MaskWidth, MaskHeight)), int2(0, 0), maxM);
+    return MaskTex.Load(int3(mp, 0));
+}
+
+float coverAt(int2 p)
+{
+    if (HasCover <= 0.5f)
+        return 0.0f;
+    return CoverTex.Load(int3(p, 0)).a;
+}
 
 [numthreads(8, 8, 1)]
 void main(uint3 dtid : SV_DispatchThreadID)
@@ -34,38 +53,54 @@ void main(uint3 dtid : SV_DispatchThreadID)
     const float4 here = PictureTex.Load(int3(coord, 0));
     const float2 size = float2(float(Width), float(Height));
     const float2 at = float2(dtid.xy) + 0.5f;
-    const float2 ndc = float2(at.x / size.x * 2.0f - 1.0f, 1.0f - at.y / size.y * 2.0f);
-
+    const float2 ndc = at / size * float2(2.0f, -2.0f) + float2(-1.0f, 1.0f);
     const float4 from = mul(float4(ndc, FarZ, 1.0f), ToDrawn);
-    const float2 came = (from.w > 1e-6f) ? (from.xy / from.w) : (ndc * 4.0f);
-    const float2 moved = float2(came.x - ndc.x, ndc.y - came.y) * size * 0.5f;
-    const float shift = length(moved);
-    const float over = max((abs(came.x) - 1.0f) * size.x, (abs(came.y) - 1.0f) * size.y) * 0.5f;
-    const float soft = max(3.0f, shift * 0.2f);
-    const float madeUp = smoothstep(-soft, soft, over) * (1.0f - HasCover * CoverTex.Load(int3(coord, 0)).a);
 
-    if (madeUp <= 0.001f || shift < 0.5f)
+    float3 result = here.rgb;
+    [branch] if (Strength > 0.01f && from.w > 1e-6f && any(abs(from.xy) > from.w))
     {
-        OutputTex[coord] = here;
-        return;
+        if (coverAt(coord) <= 0.001f && maskAt(coord, size) < 0.5f)
+        {
+            // One-pixel inset keeps reflected taps cleanly inside the valid border at corners.
+            const float2 limit = (1.0f - 2.0f / size) * from.w;
+            const float2 reflected = 2.0f * clamp(from.xy, -limit, limit) - from.xy;
+            const float4 back = mul(float4(reflected, from.zw), FromDrawn);
+            if (back.w > 1e-6f)
+            {
+                const float2 centre =
+                    clamp((back.xy / back.w * float2(0.5f, -0.5f) + 0.5f) * size, float2(0.5f, 0.5f), size - 0.5f);
+                const float2 delta = centre - at;
+                const float dLen = max(length(delta), 1.0f);
+                const float2 span = delta * min(0.2f * Strength, 32.0f / dLen);
+
+                float3 sum = float3(0.0f, 0.0f, 0.0f);
+                float weight = 0.0f;
+                [unroll] for (int i = 0; i < 8; ++i)
+                {
+                    const float2 q = centre + span * ((float(i) + 0.5f) * 0.25f - 1.0f);
+                    const int2 k = clamp(int2(q), int2(0, 0), int2(int(Width) - 1, int(Height) - 1));
+                    const bool inBounds = all(q >= float2(0.0f, 0.0f)) && all(q < size);
+                    const float w = (inBounds && coverAt(k) <= 0.001f && maskAt(k, size) < 0.5f) ? 1.0f : 0.0f;
+                    sum += PictureTex.Load(int3(k, 0)).rgb * w;
+                    weight += w;
+                }
+
+                [branch] if (weight == 0.0f)
+                {
+                    const int2 k = clamp(int2(centre + 2.0f * delta / dLen), int2(0, 0),
+                                         int2(int(Width) - 1, int(Height) - 1));
+                    if (coverAt(k) <= 0.001f && maskAt(k, size) < 0.5f)
+                    {
+                        sum = PictureTex.Load(int3(k, 0)).rgb;
+                        weight = 1.0f;
+                    }
+                }
+
+                if (weight > 0.0f)
+                    result = sum / weight;
+            }
+        }
     }
 
-    const float2 inward = -moved / shift;
-    const float reach = min(max(shift, over) * (0.5f + Strength), 240.0f);
-    const float noise = frac(52.9829189f * frac(dot(at, float2(0.06711056f, 0.00583715f))));
-
-    float3 sum = float3(0.0f, 0.0f, 0.0f);
-    float weight = 0.0f;
-    const int2 maxCoord = int2(int(Width) - 1, int(Height) - 1);
-    for (int i = 0; i < 16; ++i)
-    {
-        const float2 p = at + inward * reach * ((float(i) + noise) / 16.0f * 1.5f - 0.5f);
-        const int2 q = clamp(int2(p), int2(0, 0), maxCoord);
-        const float w = 1.0f - HasCover * CoverTex.Load(int3(q, 0)).a;
-        sum += PictureTex.Load(int3(q, 0)).rgb * w;
-        weight += w;
-    }
-
-    const float3 smear = (weight > 0.01f) ? (sum / weight) : here.rgb;
-    OutputTex[coord] = float4(lerp(here.rgb, smear, madeUp), here.a);
+    OutputTex[coord] = float4(result, here.a);
 }
