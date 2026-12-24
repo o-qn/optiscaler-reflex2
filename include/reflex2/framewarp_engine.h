@@ -117,12 +117,16 @@ class FrameWarpEngine
     struct DepthSnapshot
     {
         ID3D12Resource* tex = nullptr;
+        ID3D12Resource* rawTex = nullptr;
         uint32_t width = 0;
         uint32_t height = 0;
         uint32_t format = 0;
+        uint32_t rawFormat = 0;
+        uint32_t rawSrvFormat = 0;
         uint32_t frameId = 0;
         uint32_t depthW = 0;
         uint32_t depthH = 0;
+        bool needsExtract = false;
         bool valid = false;
     };
 
@@ -170,7 +174,8 @@ class FrameWarpEngine
     bool ensureGunMaskTexture(uint32_t width, uint32_t height);
     bool ensureTemporalHudTextures(uint32_t width, uint32_t height, uint32_t dxgiFormat);
     bool ensureEdgeBlurTexture(uint32_t width, uint32_t height, uint32_t dxgiFormat);
-    bool ensureDepthSnapshot(uint32_t slot, uint32_t width, uint32_t height, uint32_t readableFormat, uint32_t flags);
+    bool ensureDepthSnapshot(uint32_t slot, uint32_t width, uint32_t height, uint32_t readableFormat, uint32_t flags,
+                             bool needsExtract = false, uint32_t rawFormat = 0, uint32_t rawSrvFormat = 0);
     bool ensureHudlessSnapshot(uint32_t slot, uint32_t width, uint32_t height, uint32_t rawFormat);
     bool ensureMvSnapshot(uint32_t slot, uint32_t width, uint32_t height, uint32_t readableFormat);
     bool ensureMvProbeTexture();
@@ -189,6 +194,7 @@ class FrameWarpEngine
     void updateAuxTemporalUpdateDescriptors();
     void updateAuxTemporalMaskDescriptors();
     void updateAuxMvProbeDescriptors();
+    void updateAuxDepthExtractDescriptors(uint32_t slot);
     void updateAuxEdgeBlurDescriptors();
     void rebuildAllAuxDescriptors();
     void setTaggedResource(ID3D12Resource*& slot, ID3D12Resource* incoming);
@@ -211,6 +217,8 @@ class FrameWarpEngine
     uint64_t prevCalibTimestampUs_ = 0;
     bool hasSeenStreamlineCam_ = false;
     uint64_t lastStreamlineCamPresent_ = 0;
+    bool hasSeenStreamlineDepth_ = false;
+    uint64_t lastStreamlineDepthPresent_ = 0;
 
     CameraConstants latestUpscalerCam_ {};
     bool hasUpscalerAnchor_ = false;
@@ -289,6 +297,8 @@ class FrameWarpEngine
     ID3D12PipelineState* temporalHudMaskPso_ = nullptr;
     ID3D12RootSignature* mvProbeRootSig_ = nullptr;
     ID3D12PipelineState* mvProbePso_ = nullptr;
+    ID3D12RootSignature* depthExtractRootSig_ = nullptr;
+    ID3D12PipelineState* depthExtractPso_ = nullptr;
     ID3D12DescriptorHeap* auxHeap_ = nullptr;
 
     bool uiMaskInSrvState_ = false;
