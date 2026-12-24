@@ -209,6 +209,15 @@ bool CameraTracker::latestTwoCameras(CameraConstants& outPrev, CameraConstants& 
     return false;
 }
 
+float CameraTracker::axisConfidence(const AxisCalib& axis)
+{
+    if (!axis.known || axis.trust <= 0)
+        return 0.0f;
+    if (axis.trust >= kTrustOn)
+        return 1.0f;
+    return static_cast<float>(axis.trust) / static_cast<float>(kTrustOn);
+}
+
 void CameraTracker::updateAxis(AxisCalib& axis, int32_t counts, float angleDeg)
 {
     if (counts == 0)
@@ -222,9 +231,19 @@ void CameraTracker::updateAxis(AxisCalib& axis, int32_t counts, float angleDeg)
     if (axis.known)
     {
         const float told = axis.perCount * static_cast<float>(counts);
-        const float within = 1.5f * std::fabs(axis.perCount) + 0.15f * std::fabs(told) + 0.08f;
-        if (std::fabs(angleDeg - told) <= within)
+        const bool sameSign = (angleDeg * told) > 0.0f;
+        const float withinTight = 1.5f * std::fabs(axis.perCount) + 0.25f * std::fabs(told) + 0.10f;
+        const float withinLoose = 2.0f * std::fabs(axis.perCount) + 0.45f * std::fabs(told) + 0.20f;
+        const float err = std::fabs(angleDeg - told);
+        if (err <= withinTight)
             axis.trust = std::min(kTrustMax, axis.trust + 1);
+        else if (sameSign && err <= withinLoose)
+        {
+            // Eased/accelerated cameras (e.g. 3rd-person): hold already-locked axes steady
+            // without promoting untrusted axes.
+            if (axis.trust > kTrustOn)
+                --axis.trust;
+        }
         else
             axis.trust = std::max(0, axis.trust - kTrustCut);
     }
@@ -250,13 +269,16 @@ void CameraTracker::updateAxis(AxisCalib& axis, int32_t counts, float angleDeg)
     int agree = 0;
     for (size_t i = 0; i < axis.count; ++i)
     {
-        if (std::fabs(sorted[i] - mid) <= 0.18f * std::fabs(mid))
+        if (std::fabs(sorted[i] - mid) <= 0.25f * std::fabs(mid))
             ++agree;
     }
 
     if (std::fabs(mid) > 0.001f && agree * 10 >= static_cast<int>(axis.count) * 6)
     {
-        axis.perCount = mid;
+        if (axis.known && (axis.perCount * mid) > 0.0f)
+            axis.perCount = axis.perCount * 0.75f + mid * 0.25f;
+        else
+            axis.perCount = mid;
         axis.known = true;
     }
 }
@@ -368,8 +390,8 @@ bool CameraTracker::computeTargetCamera(const CameraConstants& rendered, int32_t
         std::scoped_lock lock(mutex_);
         if (cfg.autoSensitivity)
         {
-            signedYawPerCount = (yawAxis_.known && yawAxis_.trust >= kTrustOn) ? yawAxis_.perCount : 0.0f;
-            signedPitchPerCount = (pitchAxis_.known && pitchAxis_.trust >= kTrustOn) ? pitchAxis_.perCount : 0.0f;
+            signedYawPerCount = yawAxis_.perCount * axisConfidence(yawAxis_);
+            signedPitchPerCount = pitchAxis_.perCount * axisConfidence(pitchAxis_);
         }
         stillPause = cfg.skipWhenCameraStill && cameraStillDuringMouse_;
     }

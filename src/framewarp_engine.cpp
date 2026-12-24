@@ -7,6 +7,8 @@
 #include "reflex2/gun_mask_cs_bytecode.h"
 #include "reflex2/hud_diff_cs_bytecode.h"
 #include "reflex2/math.h"
+#include "reflex2/mirror_pad_r_cs_bytecode.h"
+#include "reflex2/mirror_pad_rgba_cs_bytecode.h"
 #include "reflex2/mv_camera_probe_cs_bytecode.h"
 #include "reflex2/temporal_hud_mask_cs_bytecode.h"
 #include "reflex2/temporal_hud_update_cs_bytecode.h"
@@ -25,7 +27,7 @@ namespace
 
 constexpr uint32_t kResourceLifecycleValidUntilPresent = 1u;
 
-// Descriptor layout inside auxHeap_ (96 descriptors total):
+// Descriptor layout inside auxHeap_ (136 descriptors total):
 //   [0..11]  (4 x 3):   COVER                for hudlessRing_[s] (colourCopy_, hudlessRing_[s], uiColorAlphaTex_)
 //   [12..23] (4 x 3):   APART                for hudlessRing_[s] (colourCopy_, hudlessRing_[s], fgApartTex_)
 //   [24..26] (1 x 3):   UNHUD                                    (colourCopy_, fgApartTex_, fgSceneTex_)
@@ -36,6 +38,7 @@ constexpr uint32_t kResourceLifecycleValidUntilPresent = 1u;
 //   noWarpMaskTex_) [70..75] (2 x 3):   TEMPORAL_MASK_NODEP  for writeIdx        (conf[writeIdx], conf[writeIdx],
 //   noWarpMaskTex_) [76..87] (4 x 3):   MV_PROBE             for mvRing_[s]      (mvRing_[s], depthRing_[s],
 //   mvProbeTex_) [88..95] (4 x 2):   DEPTH_EXTRACT        for depthRing_[s]   (rawTex plane0 SRV, tex R32F UAV)
+//   [96..135](4x5x2):   MIRROR_PAD           for present slot    (colour, backbuffer, ui, depth, noWarpMask)
 constexpr uint32_t kCoverBaseDesc = 0u;
 constexpr uint32_t kApartBaseDesc = 12u;
 constexpr uint32_t kUnhudBaseDesc = 24u;
@@ -46,7 +49,8 @@ constexpr uint32_t kTemporalMaskBaseDesc = 46u;
 constexpr uint32_t kTemporalMaskNoDepthBaseDesc = 70u;
 constexpr uint32_t kMvProbeBaseDesc = 76u;
 constexpr uint32_t kDepthExtractBaseDesc = 88u;
-constexpr uint32_t kAuxHeapDescriptors = 96u;
+constexpr uint32_t kMirrorPadBaseDesc = 96u;
+constexpr uint32_t kAuxHeapDescriptors = 136u;
 constexpr uint32_t kMvProbeRowPitch = 256u;
 constexpr uint32_t kMvProbeBufferBytes = kMvProbeRowPitch * 8u;
 
@@ -884,7 +888,8 @@ bool FrameWarpEngine::ensureCommandObjects()
 bool FrameWarpEngine::ensureAuxPipelines()
 {
     if (auxHeap_ && hudCoverPso_ && gunMaskPso_ && fgApartPso_ && fgUnhudPso_ && edgeBlurPso_ &&
-        temporalHudUpdatePso_ && temporalHudMaskPso_ && mvProbePso_ && depthExtractPso_)
+        temporalHudUpdatePso_ && temporalHudMaskPso_ && mvProbePso_ && depthExtractPso_ && mirrorPadRgbaPso_ &&
+        mirrorPadRPso_)
         return true;
 
     HMODULE d3d12Mod = GetModuleHandleW(L"d3d12.dll");
@@ -938,6 +943,16 @@ bool FrameWarpEngine::ensureAuxPipelines()
     {
         createComputePass(device_, serializeRootSig, 1u, kDepthExtractCsBytecode, sizeof(kDepthExtractCsBytecode),
                           depthExtractRootSig_, depthExtractPso_, 4u);
+    }
+    if (!mirrorPadRgbaPso_)
+    {
+        createComputePass(device_, serializeRootSig, 1u, kMirrorPadRgbaCsBytecode, sizeof(kMirrorPadRgbaCsBytecode),
+                          mirrorPadRgbaRootSig_, mirrorPadRgbaPso_, 8u);
+    }
+    if (!mirrorPadRPso_)
+    {
+        createComputePass(device_, serializeRootSig, 1u, kMirrorPadRCsBytecode, sizeof(kMirrorPadRCsBytecode),
+                          mirrorPadRRootSig_, mirrorPadRPso_, 8u);
     }
 
     if (!auxHeap_)
@@ -1376,6 +1391,7 @@ bool FrameWarpEngine::ensureTextures(uint32_t width, uint32_t height, uint32_t d
     retireResource(temporalHudConf_[0]);
     retireResource(temporalHudConf_[1]);
     retireResource(edgeBlurTex_);
+    retireMirrorPadTextures();
     retireResource(outputTex_);
     colourCopy_ = nullptr;
     uiColorAlphaTex_ = nullptr;
@@ -1570,6 +1586,146 @@ bool FrameWarpEngine::ensureEdgeBlurTexture(uint32_t width, uint32_t height, uin
     edgeBlurH_ = height;
     edgeBlurFormat_ = dxgiFormat;
     updateAuxEdgeBlurDescriptors();
+    return true;
+}
+
+void FrameWarpEngine::retireMirrorPadTextures()
+{
+    if (!paddedColourTex_ && !paddedBackbufferTex_ && !paddedUiTex_ && !paddedDepthTex_ && !paddedNoWarpMaskTex_ &&
+        !paddedOutputTex_)
+    {
+        return;
+    }
+    retireResource(paddedColourTex_);
+    retireResource(paddedBackbufferTex_);
+    retireResource(paddedUiTex_);
+    retireResource(paddedDepthTex_);
+    retireResource(paddedNoWarpMaskTex_);
+    retireResource(paddedOutputTex_);
+    paddedColourTex_ = nullptr;
+    paddedBackbufferTex_ = nullptr;
+    paddedUiTex_ = nullptr;
+    paddedDepthTex_ = nullptr;
+    paddedNoWarpMaskTex_ = nullptr;
+    paddedOutputTex_ = nullptr;
+    paddedW_ = 0u;
+    paddedH_ = 0u;
+    paddedPad_ = 0u;
+    paddedFormat_ = 0u;
+    paddedDepthW_ = 0u;
+    paddedDepthH_ = 0u;
+    paddedMaskW_ = 0u;
+    paddedMaskH_ = 0u;
+}
+
+bool FrameWarpEngine::ensureMirrorPadTextures(uint32_t width, uint32_t height, uint32_t padPx, uint32_t dxgiFormat,
+                                              uint32_t depthSubW, uint32_t depthSubH, bool needHudPair, bool needMask)
+{
+    if (width == 0u || height == 0u || padPx == 0u || depthSubW == 0u || depthSubH == 0u)
+        return false;
+
+    const uint32_t padW = width + 2u * padPx;
+    const uint32_t padH = height + 2u * padPx;
+    const uint32_t depthPadX = std::max<uint32_t>(8u, (padPx * depthSubW + width / 2u) / width);
+    const uint32_t depthPadY = std::max<uint32_t>(8u, (padPx * depthSubH + height / 2u) / height);
+    const uint32_t depthPadW = depthSubW + 2u * depthPadX;
+    const uint32_t depthPadH = depthSubH + 2u * depthPadY;
+
+    if (paddedW_ != padW || paddedH_ != padH || paddedPad_ != padPx || paddedFormat_ != dxgiFormat ||
+        paddedDepthW_ != depthPadW || paddedDepthH_ != depthPadH)
+    {
+        retireMirrorPadTextures();
+    }
+
+    const DXGI_FORMAT texFmt = makeReadableColorFormat(static_cast<DXGI_FORMAT>(dxgiFormat));
+    const D3D12_HEAP_PROPERTIES defaultHeap = makeHeapProps(D3D12_HEAP_TYPE_DEFAULT);
+
+    if (!paddedColourTex_)
+    {
+        const D3D12_RESOURCE_DESC desc = makeTex2DDesc(padW, padH, texFmt, D3D12_RESOURCE_FLAG_ALLOW_UNORDERED_ACCESS);
+        if (FAILED(device_->CreateCommittedResource(&defaultHeap, D3D12_HEAP_FLAG_NONE, &desc,
+                                                    D3D12_RESOURCE_STATE_NON_PIXEL_SHADER_RESOURCE, nullptr,
+                                                    IID_PPV_ARGS(&paddedColourTex_))))
+        {
+            retireMirrorPadTextures();
+            return false;
+        }
+    }
+
+    if (!paddedOutputTex_)
+    {
+        const D3D12_RESOURCE_DESC desc = makeTex2DDesc(padW, padH, texFmt, D3D12_RESOURCE_FLAG_ALLOW_UNORDERED_ACCESS);
+        if (FAILED(device_->CreateCommittedResource(&defaultHeap, D3D12_HEAP_FLAG_NONE, &desc,
+                                                    D3D12_RESOURCE_STATE_UNORDERED_ACCESS, nullptr,
+                                                    IID_PPV_ARGS(&paddedOutputTex_))))
+        {
+            retireMirrorPadTextures();
+            return false;
+        }
+    }
+
+    if (!paddedDepthTex_)
+    {
+        const D3D12_RESOURCE_DESC desc =
+            makeTex2DDesc(depthPadW, depthPadH, DXGI_FORMAT_R32_FLOAT, D3D12_RESOURCE_FLAG_ALLOW_UNORDERED_ACCESS);
+        if (FAILED(device_->CreateCommittedResource(&defaultHeap, D3D12_HEAP_FLAG_NONE, &desc,
+                                                    D3D12_RESOURCE_STATE_NON_PIXEL_SHADER_RESOURCE, nullptr,
+                                                    IID_PPV_ARGS(&paddedDepthTex_))))
+        {
+            retireMirrorPadTextures();
+            return false;
+        }
+    }
+
+    if (needHudPair)
+    {
+        if (!paddedBackbufferTex_)
+        {
+            const D3D12_RESOURCE_DESC desc =
+                makeTex2DDesc(padW, padH, texFmt, D3D12_RESOURCE_FLAG_ALLOW_UNORDERED_ACCESS);
+            if (FAILED(device_->CreateCommittedResource(&defaultHeap, D3D12_HEAP_FLAG_NONE, &desc,
+                                                        D3D12_RESOURCE_STATE_NON_PIXEL_SHADER_RESOURCE, nullptr,
+                                                        IID_PPV_ARGS(&paddedBackbufferTex_))))
+            {
+                retireMirrorPadTextures();
+                return false;
+            }
+        }
+        if (!paddedUiTex_)
+        {
+            const D3D12_RESOURCE_DESC desc =
+                makeTex2DDesc(padW, padH, DXGI_FORMAT_R8G8B8A8_UNORM, D3D12_RESOURCE_FLAG_ALLOW_UNORDERED_ACCESS);
+            if (FAILED(device_->CreateCommittedResource(&defaultHeap, D3D12_HEAP_FLAG_NONE, &desc,
+                                                        D3D12_RESOURCE_STATE_NON_PIXEL_SHADER_RESOURCE, nullptr,
+                                                        IID_PPV_ARGS(&paddedUiTex_))))
+            {
+                retireMirrorPadTextures();
+                return false;
+            }
+        }
+    }
+
+    if (needMask && !paddedNoWarpMaskTex_)
+    {
+        const D3D12_RESOURCE_DESC desc =
+            makeTex2DDesc(padW, padH, DXGI_FORMAT_R8_UNORM, D3D12_RESOURCE_FLAG_ALLOW_UNORDERED_ACCESS);
+        if (FAILED(device_->CreateCommittedResource(&defaultHeap, D3D12_HEAP_FLAG_NONE, &desc,
+                                                    D3D12_RESOURCE_STATE_NON_PIXEL_SHADER_RESOURCE, nullptr,
+                                                    IID_PPV_ARGS(&paddedNoWarpMaskTex_))))
+        {
+            retireMirrorPadTextures();
+            return false;
+        }
+    }
+
+    paddedW_ = padW;
+    paddedH_ = padH;
+    paddedPad_ = padPx;
+    paddedFormat_ = dxgiFormat;
+    paddedDepthW_ = depthPadW;
+    paddedDepthH_ = depthPadH;
+    paddedMaskW_ = needMask ? padW : 0u;
+    paddedMaskH_ = needMask ? padH : 0u;
     return true;
 }
 
@@ -1980,6 +2136,12 @@ void FrameWarpEngine::releaseD3D12Resources()
     safeRelease(temporalHudConf_[1]);
     safeRelease(mvProbeTex_);
     safeRelease(edgeBlurTex_);
+    safeRelease(paddedColourTex_);
+    safeRelease(paddedBackbufferTex_);
+    safeRelease(paddedUiTex_);
+    safeRelease(paddedDepthTex_);
+    safeRelease(paddedNoWarpMaskTex_);
+    safeRelease(paddedOutputTex_);
     safeRelease(outputTex_);
     safeRelease(auxHeap_);
     safeRelease(hudCoverPso_);
@@ -2000,6 +2162,10 @@ void FrameWarpEngine::releaseD3D12Resources()
     safeRelease(mvProbeRootSig_);
     safeRelease(depthExtractPso_);
     safeRelease(depthExtractRootSig_);
+    safeRelease(mirrorPadRgbaPso_);
+    safeRelease(mirrorPadRgbaRootSig_);
+    safeRelease(mirrorPadRPso_);
+    safeRelease(mirrorPadRRootSig_);
     safeRelease(cmdList_);
     safeRelease(fence_);
     if (fenceEvent_)
@@ -2014,6 +2180,14 @@ void FrameWarpEngine::releaseD3D12Resources()
     edgeBlurW_ = 0;
     edgeBlurH_ = 0;
     edgeBlurFormat_ = 0;
+    paddedW_ = 0;
+    paddedH_ = 0;
+    paddedPad_ = 0;
+    paddedFormat_ = 0;
+    paddedDepthW_ = 0;
+    paddedDepthH_ = 0;
+    paddedMaskW_ = 0;
+    paddedMaskH_ = 0;
     maskTexWidth_ = 0;
     maskTexHeight_ = 0;
     temporalHudW_ = 0;
@@ -2040,6 +2214,7 @@ bool FrameWarpEngine::onBeforePresent(ID3D12CommandQueue* queue, ID3D12Resource*
     status_.temporalHudActive = false;
     status_.gunMaskActive = false;
     status_.edgeBlurActive = false;
+    status_.mirrorEdgePadActive = false;
     status_.usingDepthSnapshot = false;
     status_.usingUniversalCamera = false;
     status_.hasMotionVectors = false;
@@ -2887,43 +3062,154 @@ bool FrameWarpEngine::onBeforePresent(ID3D12CommandQueue* queue, ID3D12Resource*
         submitMvProbe = true;
     }
 
+    const uint32_t padPx = std::min<uint32_t>((config_.mirrorEdgePadPx + 7u) & ~7u, 128u);
+    if (padPx == 0u)
+        retireMirrorPadTextures();
+
     // Refresh pending mouse delta right before submitting EvaluateFeature, using the same
     // anchor baseline and floorSeq/floorUs so generated and real frames stay locked together.
+    const bool canMirrorPad = padPx > 0u && mirrorPadRgbaPso_ && mirrorPadRgbaRootSig_ && mirrorPadRPso_ &&
+                              mirrorPadRRootSig_ && auxHeap_ && depthSlot >= 0 &&
+                              (depthRing_[depthSlot].format == static_cast<uint32_t>(DXGI_FORMAT_R32_FLOAT) ||
+                               depthRing_[depthSlot].format == static_cast<uint32_t>(DXGI_FORMAT_R16_UNORM));
+    const uint32_t depthSubW =
+        (depthSlot >= 0)
+            ? ((depthW > 0u && depthW <= depthRing_[depthSlot].width) ? depthW : depthRing_[depthSlot].width)
+            : 0u;
+    const uint32_t depthSubH =
+        (depthSlot >= 0)
+            ? ((depthH > 0u && depthH <= depthRing_[depthSlot].height) ? depthH : depthRing_[depthSlot].height)
+            : 0u;
+    const bool useMirrorPad =
+        canMirrorPad && ensureMirrorPadTextures(width, height, padPx, static_cast<uint32_t>(bbDesc.Format), depthSubW,
+                                                depthSubH, useHudPairThisFrame, noWarpMaskForEval != nullptr);
+
+    Mat4 renderedProjForWarp = sourceCam.viewToClip;
+    Mat4 targetProjForWarp = targetProj;
+    const float invPadScaleX = useMirrorPad ? (static_cast<float>(width) / static_cast<float>(paddedW_)) : 1.0f;
+    const float invPadScaleY = useMirrorPad ? (static_cast<float>(height) / static_cast<float>(paddedH_)) : 1.0f;
+    if (useMirrorPad)
+    {
+        renderedProjForWarp.m[0] *= invPadScaleX;
+        renderedProjForWarp.m[5] *= invPadScaleY;
+    }
+
     computeAnchorDelta(RawMouseInput::nowUs(), anchorDx, anchorDy, &finalEndUs);
     if (cameraTracker_.computeTargetCameraFromAnchor(sourceCam, anchorCam, anchorDx, anchorDy, config_, targetCam,
                                                      yawDeltaDeg, pitchDeltaDeg, pauseReason))
     {
         centeredTargetW2V = math::buildWorldToView(zeroPos, targetCam.right, targetCam.up, targetCam.fwd);
         targetProj = math::applyProjectionZoom(targetCam.viewToClip, config_.overscanZoomIn, config_.debugZoomOut);
-        math::buildLatewarpMatrixBuffer(matrixPayload, centeredTargetW2V, targetProj, centeredRenderedW2V,
-                                        sourceCam.viewToClip);
     }
+    targetProjForWarp = targetProj;
+    if (useMirrorPad)
+    {
+        targetProjForWarp.m[0] *= invPadScaleX;
+        targetProjForWarp.m[5] *= invPadScaleY;
+    }
+    math::buildLatewarpMatrixBuffer(matrixPayload, centeredTargetW2V, targetProjForWarp, centeredRenderedW2V,
+                                    renderedProjForWarp);
     std::memcpy(slot.matrixMap, matrixPayload, sizeof(matrixPayload));
 
-    const bool transitionDepth = usingLiveDepth && taggedDepthState_ != UINT32_MAX && taggedDepthState_ != 0u &&
+    if (useMirrorPad)
+    {
+        const uint32_t presentSlotIdx = static_cast<uint32_t>(presentCount_ % kPresentSlots);
+        const float colorScaleX = static_cast<float>(paddedW_) / static_cast<float>(width);
+        const float colorScaleY = static_cast<float>(paddedH_) / static_cast<float>(height);
+        const float depthScaleX = static_cast<float>(paddedDepthW_) / static_cast<float>(depthSubW);
+        const float depthScaleY = static_cast<float>(paddedDepthH_) / static_cast<float>(depthSubH);
+
+        ID3D12DescriptorHeap* heaps[] = { auxHeap_ };
+        cmdList_->SetDescriptorHeaps(1, heaps);
+
+        const auto dispatchMirrorPad = [&](uint32_t pairIndex, bool isRgba, ID3D12Resource* srcRes, DXGI_FORMAT srcFmt,
+                                           ID3D12Resource* dstRes, DXGI_FORMAT dstFmt, uint32_t srcW, uint32_t srcH,
+                                           uint32_t dstW, uint32_t dstH, float scaleX, float scaleY, float zeroOutside)
+        {
+            const uint32_t baseDesc = kMirrorPadBaseDesc + presentSlotIdx * 10u + pairIndex * 2u;
+            D3D12_CPU_DESCRIPTOR_HANDLE cpu = auxHeap_->GetCPUDescriptorHandleForHeapStart();
+            cpu.ptr += static_cast<SIZE_T>(baseDesc) * descInc;
+
+            D3D12_SHADER_RESOURCE_VIEW_DESC srv {};
+            srv.Format = srcFmt;
+            srv.ViewDimension = D3D12_SRV_DIMENSION_TEXTURE2D;
+            srv.Shader4ComponentMapping = D3D12_DEFAULT_SHADER_4_COMPONENT_MAPPING;
+            srv.Texture2D.MipLevels = 1;
+            device_->CreateShaderResourceView(srcRes, &srv, cpu);
+
+            cpu.ptr += descInc;
+            D3D12_UNORDERED_ACCESS_VIEW_DESC uav {};
+            uav.Format = dstFmt;
+            uav.ViewDimension = D3D12_UAV_DIMENSION_TEXTURE2D;
+            device_->CreateUnorderedAccessView(dstRes, nullptr, &uav, cpu);
+
+            D3D12_GPU_DESCRIPTOR_HANDLE gpu = heapGpuStart;
+            gpu.ptr += static_cast<UINT64>(baseDesc) * descInc;
+
+            pushTransition(cmdList_, dstRes, D3D12_RESOURCE_STATE_NON_PIXEL_SHADER_RESOURCE,
+                           D3D12_RESOURCE_STATE_UNORDERED_ACCESS);
+            cmdList_->SetComputeRootSignature(isRgba ? mirrorPadRgbaRootSig_ : mirrorPadRRootSig_);
+            cmdList_->SetPipelineState(isRgba ? mirrorPadRgbaPso_ : mirrorPadRPso_);
+            uint32_t consts[8] {};
+            consts[0] = srcW;
+            consts[1] = srcH;
+            consts[2] = dstW;
+            consts[3] = dstH;
+            std::memcpy(&consts[4], &scaleX, sizeof(float));
+            std::memcpy(&consts[5], &scaleY, sizeof(float));
+            std::memcpy(&consts[6], &zeroOutside, sizeof(float));
+            cmdList_->SetComputeRoot32BitConstants(0, 8, consts, 0);
+            cmdList_->SetComputeRootDescriptorTable(1, gpu);
+            cmdList_->Dispatch((dstW + 7u) / 8u, (dstH + 7u) / 8u, 1u);
+            pushTransition(cmdList_, dstRes, D3D12_RESOURCE_STATE_UNORDERED_ACCESS,
+                           D3D12_RESOURCE_STATE_NON_PIXEL_SHADER_RESOURCE);
+        };
+
+        dispatchMirrorPad(0u, true, colourForWarp, bbComparableFmt, paddedColourTex_, bbComparableFmt, width, height,
+                          paddedW_, paddedH_, colorScaleX, colorScaleY, 0.0f);
+        if (useHudPairThisFrame)
+        {
+            dispatchMirrorPad(1u, true, colourCopy_, bbComparableFmt, paddedBackbufferTex_, bbComparableFmt, width,
+                              height, paddedW_, paddedH_, colorScaleX, colorScaleY, 0.0f);
+            dispatchMirrorPad(2u, true, uiColorAlphaTex_, DXGI_FORMAT_R8G8B8A8_UNORM, paddedUiTex_,
+                              DXGI_FORMAT_R8G8B8A8_UNORM, width, height, paddedW_, paddedH_, colorScaleX, colorScaleY,
+                              1.0f);
+        }
+        dispatchMirrorPad(3u, false, depthTex, static_cast<DXGI_FORMAT>(depthRing_[depthSlot].format), paddedDepthTex_,
+                          DXGI_FORMAT_R32_FLOAT, depthSubW, depthSubH, paddedDepthW_, paddedDepthH_, depthScaleX,
+                          depthScaleY, 0.0f);
+        if (noWarpMaskForEval)
+        {
+            dispatchMirrorPad(4u, false, noWarpMaskForEval, DXGI_FORMAT_R8_UNORM, paddedNoWarpMaskTex_,
+                              DXGI_FORMAT_R8_UNORM, maskW, maskH, paddedW_, paddedH_, colorScaleX, colorScaleY, 1.0f);
+        }
+    }
+
+    const bool transitionDepth = !useMirrorPad && usingLiveDepth && taggedDepthState_ != UINT32_MAX &&
+                                 taggedDepthState_ != 0u &&
                                  (taggedDepthState_ & D3D12_RESOURCE_STATE_NON_PIXEL_SHADER_RESOURCE) == 0u;
     const D3D12_RESOURCE_STATES depthOrigState = static_cast<D3D12_RESOURCE_STATES>(taggedDepthState_);
     if (transitionDepth)
         pushTransition(cmdList_, depthTex, depthOrigState, D3D12_RESOURCE_STATE_NON_PIXEL_SHADER_RESOURCE);
 
     LatewarpInputs inputs {};
-    inputs.colour = colourForWarp;
-    inputs.backbuffer = useHudPairThisFrame ? colourCopy_ : nullptr;
-    inputs.uiColorAlpha = useHudPairThisFrame ? uiColorAlphaTex_ : nullptr;
-    inputs.depth = depthTex;
-    inputs.noWarpMask = noWarpMaskForEval;
-    inputs.maskWidth = maskW;
-    inputs.maskHeight = maskH;
-    inputs.output = outputTex_;
-    inputs.width = width;
-    inputs.height = height;
-    inputs.depthWidth = depthW ? depthW : width;
-    inputs.depthHeight = depthH ? depthH : height;
+    inputs.colour = useMirrorPad ? paddedColourTex_ : colourForWarp;
+    inputs.backbuffer = useHudPairThisFrame ? (useMirrorPad ? paddedBackbufferTex_ : colourCopy_) : nullptr;
+    inputs.uiColorAlpha = useHudPairThisFrame ? (useMirrorPad ? paddedUiTex_ : uiColorAlphaTex_) : nullptr;
+    inputs.depth = useMirrorPad ? paddedDepthTex_ : depthTex;
+    inputs.noWarpMask = noWarpMaskForEval ? (useMirrorPad ? paddedNoWarpMaskTex_ : noWarpMaskForEval) : nullptr;
+    inputs.maskWidth = noWarpMaskForEval ? (useMirrorPad ? paddedW_ : maskW) : 0u;
+    inputs.maskHeight = noWarpMaskForEval ? (useMirrorPad ? paddedH_ : maskH) : 0u;
+    inputs.output = useMirrorPad ? paddedOutputTex_ : outputTex_;
+    inputs.width = useMirrorPad ? paddedW_ : width;
+    inputs.height = useMirrorPad ? paddedH_ : height;
+    inputs.depthWidth = useMirrorPad ? paddedDepthW_ : (depthW ? depthW : width);
+    inputs.depthHeight = useMirrorPad ? paddedDepthH_ : (depthH ? depthH : height);
     inputs.depthInverted = depthInverted;
     inputs.renderedWorldToView = centeredRenderedW2V.m;
-    inputs.renderedViewToClip = sourceCam.viewToClip.m;
+    inputs.renderedViewToClip = renderedProjForWarp.m;
     inputs.targetWorldToView = centeredTargetW2V.m;
-    inputs.targetViewToClip = targetProj.m;
+    inputs.targetViewToClip = targetProjForWarp.m;
     inputs.matrixBuffer = slot.matrixBuf;
 
     const bool evalOk = latewarp_.evaluate(cmdList_, inputs);
@@ -2938,10 +3224,41 @@ bool FrameWarpEngine::onBeforePresent(ID3D12CommandQueue* queue, ID3D12Resource*
 
     if (evalOk)
     {
-        const bool runEdgeBlur = config_.edgeBlur && config_.edgeBlurStrength > 0.01f && edgeBlurPso_ &&
-                                 edgeBlurRootSig_ && auxHeap_ &&
-                                 ensureEdgeBlurTexture(width, height, static_cast<uint32_t>(bbDesc.Format));
-        if (runEdgeBlur)
+        if (useMirrorPad)
+        {
+            pushTransition(cmdList_, paddedOutputTex_, D3D12_RESOURCE_STATE_UNORDERED_ACCESS,
+                           D3D12_RESOURCE_STATE_COPY_SOURCE);
+            pushTransition(cmdList_, backbuffer, D3D12_RESOURCE_STATE_COPY_SOURCE, D3D12_RESOURCE_STATE_COPY_DEST);
+
+            D3D12_TEXTURE_COPY_LOCATION dstLoc {};
+            dstLoc.pResource = backbuffer;
+            dstLoc.Type = D3D12_TEXTURE_COPY_TYPE_SUBRESOURCE_INDEX;
+            dstLoc.SubresourceIndex = 0;
+
+            D3D12_TEXTURE_COPY_LOCATION srcLoc {};
+            srcLoc.pResource = paddedOutputTex_;
+            srcLoc.Type = D3D12_TEXTURE_COPY_TYPE_SUBRESOURCE_INDEX;
+            srcLoc.SubresourceIndex = 0;
+
+            D3D12_BOX cropBox {};
+            cropBox.left = paddedPad_;
+            cropBox.top = paddedPad_;
+            cropBox.front = 0;
+            cropBox.right = paddedPad_ + width;
+            cropBox.bottom = paddedPad_ + height;
+            cropBox.back = 1;
+
+            cmdList_->CopyTextureRegion(&dstLoc, 0, 0, 0, &srcLoc, &cropBox);
+            pushTransition(cmdList_, backbuffer, D3D12_RESOURCE_STATE_COPY_DEST, D3D12_RESOURCE_STATE_PRESENT);
+            pushTransition(cmdList_, paddedOutputTex_, D3D12_RESOURCE_STATE_COPY_SOURCE,
+                           D3D12_RESOURCE_STATE_UNORDERED_ACCESS);
+            status_.edgeBlurActive = false;
+            status_.mirrorEdgePadActive = true;
+        }
+        else if (const bool runEdgeBlur = config_.edgeBlur && config_.edgeBlurStrength > 0.01f && edgeBlurPso_ &&
+                                          edgeBlurRootSig_ && auxHeap_ &&
+                                          ensureEdgeBlurTexture(width, height, static_cast<uint32_t>(bbDesc.Format));
+                 runEdgeBlur)
         {
             if (!uiMaskInSrvState_)
             {

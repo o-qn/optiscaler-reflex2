@@ -360,6 +360,108 @@ bool testAngleCalibrationPath()
     return true;
 }
 
+bool testEasedCameraToleranceAndSmoothFade()
+{
+    CameraTracker tracker;
+    WarpConfig cfg {};
+    cfg.autoSensitivity = true;
+    cfg.latencyReduction = 1.0f;
+    constexpr float kBaseSens = 0.12f;
+
+    // 1. Calibrate and lock yaw axis (trust climbs above kTrustOn).
+    float yaw = 0.0f;
+    uint32_t frame = 1;
+    CameraConstants prev = makeCam(frame++, yaw, 0.0f);
+    for (int i = 0; i < 12; ++i)
+    {
+        const int32_t dx = 25;
+        yaw += static_cast<float>(dx) * kBaseSens;
+        CameraConstants cur = makeCam(frame++, yaw, 0.0f);
+        tracker.updateCalibration(prev, cur, dx, 0);
+        prev = cur;
+    }
+    if (!tracker.isYawTrusted())
+    {
+        std::fprintf(stderr, "eased camera test: expected yaw to lock after 12 samples\n");
+        return false;
+    }
+
+    // 2. Eased +/-30% same-sign frames must keep locked axis trusted without snapping off.
+    for (int i = 0; i < 10; ++i)
+    {
+        const int32_t dx = 25;
+        const float factor = (i % 2 == 0) ? 0.70f : 1.30f;
+        yaw += static_cast<float>(dx) * kBaseSens * factor;
+        CameraConstants cur = makeCam(frame++, yaw, 0.0f);
+        tracker.updateCalibration(prev, cur, dx, 0);
+        prev = cur;
+    }
+    if (!tracker.isYawTrusted())
+    {
+        std::fprintf(stderr, "eased camera test: expected +/-30%% eased same-sign turns to keep yaw trusted\n");
+        return false;
+    }
+
+    // 3. Partial trust fade: drop trust partially with opposite-sign shock frames so 0 < trust < kTrustOn
+    //    and verify warp scales smoothly between 0 and full magnitude rather than snapping to 0.
+    // First confirm at least one uncommanded turn drops trust cleanly below max, then probe until partial.
+    bool sawPartialFade = false;
+    CameraConstants target {};
+    float yawOut = 0.0f;
+    float pitchOut = 0.0f;
+    WarpPauseReason pause = WarpPauseReason::None;
+    for (int i = 0; i < 6; ++i)
+    {
+        const CameraConstants c0 = makeCam(frame++, 0.0f, 0.0f);
+        const CameraConstants c1 = makeCam(frame++, 5.0f, 0.0f);
+        tracker.updateCalibration(c0, c1, 0, 0);
+        if (!tracker.isYawTrusted())
+        {
+            if (tracker.computeTargetCamera(c0, 20, 0, cfg, target, yawOut, pitchOut, pause))
+            {
+                const float fullYaw = 20.0f * tracker.measuredYawDegPerCount();
+                if (yawOut > 1e-4f && yawOut < fullYaw - 1e-4f)
+                    sawPartialFade = true;
+            }
+        }
+    }
+    if (tracker.isYawTrusted())
+    {
+        std::fprintf(stderr, "eased camera test: expected uncommanded cutscene turns to drop trust\n");
+        return false;
+    }
+    // Now test fresh partial-trust fade explicitly: trust reaches 1..2 on a fresh opposite-sign cut from kTrustOn.
+    if (!sawPartialFade)
+    {
+        CameraTracker fadeTracker;
+        for (int i = 0; i < 10; ++i)
+            fadeTracker.updateCalibrationFromAngles(25.0f * kBaseSens, 0.0f, 25, 0);
+        // Trust after 6th sample (known=true): 0, 7th: 1, 8th: 2, 9th: 3 (kTrustOn), 10th: 4.
+        // One opposite-sign cut of 3 leaves trust=1 (partial fade).
+        fadeTracker.updateCalibrationFromAngles(-4.0f, 0.0f, 25, 0);
+        CameraConstants c = makeCam(500, 0.0f, 0.0f);
+        fadeTracker.computeTargetCamera(c, 20, 0, cfg, target, yawOut, pitchOut, pause);
+        const float fullYaw = 20.0f * fadeTracker.measuredYawDegPerCount();
+        if (fadeTracker.isYawTrusted() || yawOut <= 1e-4f || yawOut >= fullYaw - 1e-4f)
+        {
+            std::fprintf(stderr,
+                         "eased camera test: expected partial trust fade between 0 and %.4f, got %.4f (trusted=%d)\n",
+                         fullYaw, yawOut, fadeTracker.isYawTrusted() ? 1 : 0);
+            return false;
+        }
+    }
+    // Ensure repeated opposite-sign frames drop trust all the way to 0 (0 deg warp).
+    for (int i = 0; i < 6; ++i)
+        tracker.updateCalibrationFromAngles(-5.0f, 0.0f, 25, 0);
+    if (!tracker.computeTargetCamera(makeCam(600, 0.0f, 0.0f), 20, 0, cfg, target, yawOut, pitchOut, pause) ||
+        std::fabs(yawOut) > 1e-4f)
+    {
+        std::fprintf(stderr, "eased camera test: expected zero warp after trust drops to 0, got %.4f\n", yawOut);
+        return false;
+    }
+    return true;
+}
+
 bool testDuplicateSimulationStartIgnored()
 {
     CameraTracker tracker;
@@ -403,6 +505,8 @@ int main()
     if (!testHighFpsAndArrivedMenuPause())
         return 1;
     if (!testAngleCalibrationPath())
+        return 1;
+    if (!testEasedCameraToleranceAndSmoothFade())
         return 1;
     if (!testDuplicateSimulationStartIgnored())
         return 1;

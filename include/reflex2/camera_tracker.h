@@ -90,6 +90,7 @@ class CameraTracker
         bool valid = false;
     };
 
+    static float axisConfidence(const AxisCalib& axis);
     static void updateAxis(AxisCalib& axis, int32_t counts, float angleDeg);
 
     mutable std::mutex mutex_;

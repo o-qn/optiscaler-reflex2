@@ -174,6 +174,9 @@ class FrameWarpEngine
     bool ensureGunMaskTexture(uint32_t width, uint32_t height);
     bool ensureTemporalHudTextures(uint32_t width, uint32_t height, uint32_t dxgiFormat);
     bool ensureEdgeBlurTexture(uint32_t width, uint32_t height, uint32_t dxgiFormat);
+    bool ensureMirrorPadTextures(uint32_t width, uint32_t height, uint32_t padPx, uint32_t dxgiFormat,
+                                 uint32_t depthSubW, uint32_t depthSubH, bool needHudPair, bool needMask);
+    void retireMirrorPadTextures();
     bool ensureDepthSnapshot(uint32_t slot, uint32_t width, uint32_t height, uint32_t readableFormat, uint32_t flags,
                              bool needsExtract = false, uint32_t rawFormat = 0, uint32_t rawSrvFormat = 0);
     bool ensureHudlessSnapshot(uint32_t slot, uint32_t width, uint32_t height, uint32_t rawFormat);
@@ -279,6 +282,12 @@ class FrameWarpEngine
     ID3D12Resource* temporalHudConf_[2] {};
     ID3D12Resource* mvProbeTex_ = nullptr;
     ID3D12Resource* edgeBlurTex_ = nullptr;
+    ID3D12Resource* paddedColourTex_ = nullptr;
+    ID3D12Resource* paddedBackbufferTex_ = nullptr;
+    ID3D12Resource* paddedUiTex_ = nullptr;
+    ID3D12Resource* paddedDepthTex_ = nullptr;
+    ID3D12Resource* paddedNoWarpMaskTex_ = nullptr;
+    ID3D12Resource* paddedOutputTex_ = nullptr;
     ID3D12Resource* outputTex_ = nullptr;
 
     ID3D12RootSignature* hudCoverRootSig_ = nullptr;
@@ -299,6 +308,10 @@ class FrameWarpEngine
     ID3D12PipelineState* mvProbePso_ = nullptr;
     ID3D12RootSignature* depthExtractRootSig_ = nullptr;
     ID3D12PipelineState* depthExtractPso_ = nullptr;
+    ID3D12RootSignature* mirrorPadRgbaRootSig_ = nullptr;
+    ID3D12PipelineState* mirrorPadRgbaPso_ = nullptr;
+    ID3D12RootSignature* mirrorPadRRootSig_ = nullptr;
+    ID3D12PipelineState* mirrorPadRPso_ = nullptr;
     ID3D12DescriptorHeap* auxHeap_ = nullptr;
 
     bool uiMaskInSrvState_ = false;
@@ -311,6 +324,14 @@ class FrameWarpEngine
     uint32_t edgeBlurW_ = 0;
     uint32_t edgeBlurH_ = 0;
     uint32_t edgeBlurFormat_ = 0;
+    uint32_t paddedW_ = 0;
+    uint32_t paddedH_ = 0;
+    uint32_t paddedPad_ = 0;
+    uint32_t paddedFormat_ = 0;
+    uint32_t paddedDepthW_ = 0;
+    uint32_t paddedDepthH_ = 0;
+    uint32_t paddedMaskW_ = 0;
+    uint32_t paddedMaskH_ = 0;
     uint32_t maskTexWidth_ = 0;
     uint32_t maskTexHeight_ = 0;
     uint32_t temporalHudW_ = 0;

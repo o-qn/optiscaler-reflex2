@@ -83,6 +83,7 @@ struct WarpConfig
     float gunMaskDistanceMeters = 0.75f; // Exclude first-person weapon/hands nearer than this (0 disables)
     bool edgeBlur = false;               // Soften exposed/inpainted screen edges during fast turns
     float edgeBlurStrength = 0.5f;       // [0.1..1.5] inward blur reach scale
+    uint32_t mirrorEdgePadPx = 0;        // [0..128] mirrored border padding (0 = off, multiples of 8)
     float overscanZoomIn = 0.0f;         // [0..0.25] narrow aimed FOV to pull real rendered margin pixels
     float debugZoomOut = 0.0f;           // [0..1.0] widen aimed FOV to inspect warp edges (non-persistent)
     FgTimingMode fgTimingMode = FgTimingMode::Auto;
@@ -121,6 +122,7 @@ struct WarpStatus
     bool temporalHudActive = false;
     bool gunMaskActive = false;
     bool edgeBlurActive = false;
+    bool mirrorEdgePadActive = false;
     bool usingDepthSnapshot = false;
     bool yawTrusted = false;
     bool pitchTrusted = false;
