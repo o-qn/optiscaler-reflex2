@@ -277,7 +277,17 @@ void CameraTracker::updateAxis(AxisCalib& axis, int32_t counts, float angleDeg)
 
     std::array<float, kCalibWindowSize> sorted {};
     std::copy_n(axis.window.begin(), axis.count, sorted.begin());
-    std::sort(sorted.begin(), sorted.begin() + static_cast<ptrdiff_t>(axis.count));
+    for (size_t i = 1; i < axis.count; ++i)
+    {
+        const float key = sorted[i];
+        size_t j = i;
+        while (j > 0 && sorted[j - 1] > key)
+        {
+            sorted[j] = sorted[j - 1];
+            --j;
+        }
+        sorted[j] = key;
+    }
     const float mid = sorted[axis.count / 2];
     int agree = 0;
     for (size_t i = 0; i < axis.count; ++i)
