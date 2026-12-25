@@ -1,0 +1,432 @@
+#include "reflex2/latewarp_ngx.h"
+
+#include <cmath>
+#include <cstdint>
+#include <cstdio>
+#include <cstring>
+#include <filesystem>
+#include <fstream>
+#include <map>
+#include <string>
+
+using namespace reflex2;
+
+namespace
+{
+
+constexpr uint32_t kNgxSuccess = 0x1u;
+constexpr uint32_t kNgxFailNotSupported = 0xBAD00001u;
+constexpr uint32_t kNgxFailOutOfMemory = 0xBAD0000Du;
+
+ID3D12Device* kDummyDevice = reinterpret_cast<ID3D12Device*>(uintptr_t { 0x1000u });
+ID3D12GraphicsCommandList* kDummyCmdList = reinterpret_cast<ID3D12GraphicsCommandList*>(uintptr_t { 0x2000u });
+ID3D12Resource* kDummyColour = reinterpret_cast<ID3D12Resource*>(uintptr_t { 0x3000u });
+ID3D12Resource* kDummyDepth = reinterpret_cast<ID3D12Resource*>(uintptr_t { 0x3100u });
+ID3D12Resource* kDummyOutput = reinterpret_cast<ID3D12Resource*>(uintptr_t { 0x3200u });
+ID3D12Resource* kDummyBackbuffer = reinterpret_cast<ID3D12Resource*>(uintptr_t { 0x3300u });
+ID3D12Resource* kDummyUi = reinterpret_cast<ID3D12Resource*>(uintptr_t { 0x3400u });
+ID3D12Resource* kDummyMask = reinterpret_cast<ID3D12Resource*>(uintptr_t { 0x3500u });
+ID3D12Resource* kDummyMatBuf = reinterpret_cast<ID3D12Resource*>(uintptr_t { 0x3600u });
+LatewarpParams* kDummyParams = reinterpret_cast<LatewarpParams*>(uintptr_t { 0x4000u });
+LatewarpHandle* kDummyHandle = reinterpret_cast<LatewarpHandle*>(uintptr_t { 0x5000u });
+
+struct TempDirGuard
+{
+    std::filesystem::path dir;
+    explicit TempDirGuard(const char* name) : dir(std::filesystem::temp_directory_path() / name)
+    {
+        std::error_code ec;
+        std::filesystem::remove_all(dir, ec);
+        std::filesystem::create_directories(dir, ec);
+    }
+    ~TempDirGuard()
+    {
+        std::error_code ec;
+        std::filesystem::remove_all(dir, ec);
+    }
+};
+
+struct MockNgx
+{
+    uint32_t initResult = kNgxSuccess;
+    uint32_t allocResult = kNgxSuccess;
+    uint32_t createResult = kNgxSuccess;
+    uint32_t evalResult = kNgxSuccess;
+    bool createReturnsNull = false;
+
+    int initCalls = 0;
+    int allocCalls = 0;
+    int destroyCalls = 0;
+    int createCalls = 0;
+    int evalCalls = 0;
+    int releaseCalls = 0;
+    uint32_t lastFeatureId = 0;
+    uint32_t lastCreatedW = 0;
+    uint32_t lastCreatedH = 0;
+
+    std::map<std::string, uint32_t> uints;
+    std::map<std::string, void*> voidPtrs;
+    std::map<std::string, ID3D12Resource*> resources;
+
+    NgxD3D12Callbacks callbacks()
+    {
+        NgxD3D12Callbacks cb {};
+        cb.userContext = this;
+        cb.init = [](void* ctx, ID3D12Device*, const wchar_t*, const wchar_t*) -> uint32_t
+        {
+            auto* m = static_cast<MockNgx*>(ctx);
+            ++m->initCalls;
+            return m->initResult;
+        };
+        cb.allocateParams = [](void* ctx, LatewarpParams** outParams) -> uint32_t
+        {
+            auto* m = static_cast<MockNgx*>(ctx);
+            ++m->allocCalls;
+            if (m->allocResult == kNgxSuccess)
+                *outParams = kDummyParams;
+            return m->allocResult;
+        };
+        cb.destroyParams = [](void* ctx, LatewarpParams*) -> uint32_t
+        {
+            auto* m = static_cast<MockNgx*>(ctx);
+            ++m->destroyCalls;
+            return kNgxSuccess;
+        };
+        cb.createFeature = [](void* ctx, ID3D12GraphicsCommandList*, uint32_t featureId, LatewarpParams*,
+                              LatewarpHandle** outHandle) -> uint32_t
+        {
+            auto* m = static_cast<MockNgx*>(ctx);
+            ++m->createCalls;
+            m->lastFeatureId = featureId;
+            m->lastCreatedW = m->uints["Latewarp.Output.Width"];
+            m->lastCreatedH = m->uints["Latewarp.Output.Height"];
+            if (m->createResult == kNgxSuccess && !m->createReturnsNull)
+                *outHandle = kDummyHandle;
+            else
+                *outHandle = nullptr;
+            return m->createResult;
+        };
+        cb.evaluateFeature = [](void* ctx, ID3D12GraphicsCommandList*, LatewarpHandle*, LatewarpParams*) -> uint32_t
+        {
+            auto* m = static_cast<MockNgx*>(ctx);
+            ++m->evalCalls;
+            return m->evalResult;
+        };
+        cb.releaseFeature = [](void* ctx, LatewarpHandle*) -> uint32_t
+        {
+            auto* m = static_cast<MockNgx*>(ctx);
+            ++m->releaseCalls;
+            return kNgxSuccess;
+        };
+        cb.setUInt = [](void* ctx, LatewarpParams*, const char* key, uint32_t value)
+        { static_cast<MockNgx*>(ctx)->uints[key] = value; };
+        cb.setVoidPtr = [](void* ctx, LatewarpParams*, const char* key, void* value)
+        { static_cast<MockNgx*>(ctx)->voidPtrs[key] = value; };
+        cb.setResource = [](void* ctx, LatewarpParams*, const char* key, ID3D12Resource* value)
+        { static_cast<MockNgx*>(ctx)->resources[key] = value; };
+        return cb;
+    }
+};
+
+LatewarpInputs makeInputs(uint32_t w, uint32_t h, const float mat[4][16], bool withHud = false)
+{
+    LatewarpInputs in {};
+    in.colour = kDummyColour;
+    in.depth = kDummyDepth;
+    in.output = kDummyOutput;
+    if (withHud)
+    {
+        in.backbuffer = kDummyBackbuffer;
+        in.uiColorAlpha = kDummyUi;
+    }
+    in.noWarpMask = kDummyMask;
+    in.width = w;
+    in.height = h;
+    in.depthWidth = w / 2u;
+    in.depthHeight = h / 2u;
+    in.maskWidth = w / 2u;
+    in.maskHeight = h / 2u;
+    in.depthInverted = true;
+    in.renderedWorldToView = mat[0];
+    in.renderedViewToClip = mat[1];
+    in.targetWorldToView = mat[2];
+    in.targetViewToClip = mat[3];
+    in.matrixBuffer = kDummyMatBuf;
+    return in;
+}
+
+bool testInitValidationAndFileCheck()
+{
+    // Null device and incomplete callbacks fail cleanly.
+    {
+        MockNgx mock;
+        LatewarpSession s;
+        if (s.init(nullptr, mock.callbacks(), L"", L"") || s.isReady())
+        {
+            std::fprintf(stderr, "init should fail with null device\n");
+            return false;
+        }
+        s.shutdown();
+
+        NgxD3D12Callbacks incomplete = mock.callbacks();
+        incomplete.evaluateFeature = nullptr;
+        if (s.init(kDummyDevice, incomplete, L"", L"") || s.isReady())
+        {
+            std::fprintf(stderr, "init should fail with incomplete callbacks\n");
+            return false;
+        }
+    }
+
+    // Missing nvngx_latewarp.dll in featureDir.
+    TempDirGuard tmp("reflex2_latewarp_test_init");
+    {
+        MockNgx mock;
+        LatewarpSession s;
+        if (s.init(kDummyDevice, mock.callbacks(), tmp.dir.wstring(), L"") ||
+            s.status().find("nvngx_latewarp.dll not found") == std::string::npos)
+        {
+            std::fprintf(stderr, "expected missing nvngx_latewarp.dll error, got '%s'\n", s.status().c_str());
+            return false;
+        }
+    }
+
+    // Present dummy DLL, failing callbacks.init.
+    {
+        std::ofstream(tmp.dir / "nvngx_latewarp.dll").put('\0');
+        MockNgx mock;
+        mock.initResult = kNgxFailNotSupported;
+        LatewarpSession s;
+        if (s.init(kDummyDevice, mock.callbacks(), tmp.dir.wstring(), L"") || s.lastResult() != kNgxFailNotSupported ||
+            s.isReady())
+        {
+            std::fprintf(stderr, "expected init failure code 0x%08X, got 0x%08X\n", kNgxFailNotSupported,
+                         s.lastResult());
+            return false;
+        }
+    }
+
+    // Failing allocateParams.
+    {
+        MockNgx mock;
+        mock.allocResult = kNgxFailOutOfMemory;
+        LatewarpSession s;
+        if (s.init(kDummyDevice, mock.callbacks(), tmp.dir.wstring(), L"") || s.lastResult() != kNgxFailOutOfMemory ||
+            s.isReady())
+        {
+            std::fprintf(stderr, "expected allocateParams failure\n");
+            return false;
+        }
+    }
+    return true;
+}
+
+bool testEvaluateParametersHudAndResize()
+{
+    MockNgx mock;
+    LatewarpSession s;
+    if (!s.init(kDummyDevice, mock.callbacks(), L"", L"") || !s.isReady())
+    {
+        std::fprintf(stderr, "init failed unexpectedly\n");
+        return false;
+    }
+
+    float mats[4][16] {};
+    for (int m = 0; m < 4; ++m)
+        mats[m][0] = static_cast<float>(m + 1);
+
+    const LatewarpInputs hudIn = makeInputs(1920u, 1080u, mats, true);
+    if (!s.evaluate(kDummyCmdList, hudIn))
+    {
+        std::fprintf(stderr, "first evaluate failed: %s\n", s.status().c_str());
+        return false;
+    }
+
+    if (mock.createCalls != 1 || mock.lastFeatureId != kNgxFeatureLatewarp || mock.lastCreatedW != 1920u ||
+        mock.lastCreatedH != 1080u || mock.evalCalls != 1 || !s.hasFeature() || s.outputWidth() != 1920u ||
+        s.outputHeight() != 1080u)
+    {
+        std::fprintf(stderr, "unexpected create/eval state after first evaluate\n");
+        return false;
+    }
+
+    if (mock.resources["Latewarp.Backbuffer"] != kDummyBackbuffer ||
+        mock.resources["Latewarp.HudlessColor"] != kDummyColour ||
+        mock.resources["Latewarp.UIColorAlpha"] != kDummyUi || mock.resources["Depth"] != kDummyDepth ||
+        mock.resources["MotionVectors"] != nullptr || mock.resources["Latewarp.NoWarpMask"] != kDummyMask ||
+        mock.resources["Output"] != kDummyOutput)
+    {
+        std::fprintf(stderr, "resource bindings mismatch\n");
+        return false;
+    }
+
+    if (mock.uints["Latewarp.Depth.Subrect.Width"] != 960u || mock.uints["Latewarp.Depth.Subrect.Height"] != 540u ||
+        mock.uints["Latewarp.Backbuffer.Subrect.Width"] != 1920u ||
+        mock.uints["Latewarp.NoWarpMask.Subrect.Width"] != 960u || mock.uints["Latewarp.DepthInverted"] != 1u ||
+        mock.uints["Latewarp.FrameID"] != 1u || mock.voidPtrs["Latewarp.MatrixBuffer"] != kDummyMatBuf)
+    {
+        std::fprintf(stderr, "subrect/param mismatch on first evaluate\n");
+        return false;
+    }
+
+    const auto* w2v = static_cast<const float*>(mock.voidPtrs["Latewarp.WorldToViewMatrix"]);
+    const auto* v2c = static_cast<const float*>(mock.voidPtrs["Latewarp.ViewToClipMatrix"]);
+    const auto* prevW2v = static_cast<const float*>(mock.voidPtrs["Latewarp.PrevRenderedWorldToViewMatrix"]);
+    const auto* prevV2c = static_cast<const float*>(mock.voidPtrs["Latewarp.PrevRenderedViewToClipMatrix"]);
+    if (!w2v || !v2c || !prevW2v || !prevV2c || std::fabs(w2v[0] - 3.0f) > 1e-6f || std::fabs(v2c[0] - 4.0f) > 1e-6f ||
+        std::fabs(prevW2v[0] - 1.0f) > 1e-6f || std::fabs(prevV2c[0] - 2.0f) > 1e-6f)
+    {
+        std::fprintf(stderr, "matrix pointer payload mismatch\n");
+        return false;
+    }
+
+    // Second evaluate without HUD pair clears Backbuffer/UIColorAlpha without recreating feature.
+    const LatewarpInputs noHudIn = makeInputs(1920u, 1080u, mats, false);
+    if (!s.evaluate(kDummyCmdList, noHudIn) || mock.createCalls != 1 || mock.evalCalls != 2 ||
+        mock.resources["Latewarp.Backbuffer"] != nullptr || mock.resources["Latewarp.UIColorAlpha"] != nullptr ||
+        mock.uints["Latewarp.Backbuffer.Subrect.Width"] != 0u ||
+        mock.uints["Latewarp.UIColorAlpha.Subrect.Height"] != 0u || mock.uints["Latewarp.FrameID"] != 2u)
+    {
+        std::fprintf(stderr, "no-HUD evaluate mismatch\n");
+        return false;
+    }
+
+    // Resize releases previous handle and recreates at new dimensions.
+    const LatewarpInputs resizedIn = makeInputs(2560u, 1440u, mats, false);
+    if (!s.evaluate(kDummyCmdList, resizedIn) || mock.releaseCalls != 1 || mock.createCalls != 2 ||
+        mock.lastCreatedW != 2560u || mock.lastCreatedH != 1440u || s.outputWidth() != 2560u ||
+        s.outputHeight() != 1440u)
+    {
+        std::fprintf(stderr, "resize recreate mismatch\n");
+        return false;
+    }
+
+    // Missing required input fails without disabling session.
+    LatewarpInputs badIn = resizedIn;
+    badIn.depth = nullptr;
+    if (s.evaluate(kDummyCmdList, badIn) || !s.isReady())
+    {
+        std::fprintf(stderr, "missing depth should fail safely while keeping isReady()==true\n");
+        return false;
+    }
+    return true;
+}
+
+bool testTransientCreateFailureRecoveryAndBackoff()
+{
+    MockNgx mock;
+    LatewarpSession s;
+    if (!s.init(kDummyDevice, mock.callbacks(), L"", L""))
+        return false;
+
+    float mats[4][16] {};
+    if (!s.evaluate(kDummyCmdList, makeInputs(1920u, 1080u, mats)))
+        return false;
+
+    // Transient failure during resize must NOT permanently disable LatewarpSession.
+    mock.createResult = kNgxFailOutOfMemory;
+    if (s.evaluate(kDummyCmdList, makeInputs(2048u, 1208u, mats)) || !s.isReady() || s.hasFeature())
+    {
+        std::fprintf(stderr, "transient resize failure should keep isReady()==true and clear feature\n");
+        return false;
+    }
+    const int callsAfterFail = mock.createCalls;
+
+    // Next frame at same failing resolution is skipped by 1-frame backoff.
+    if (s.evaluate(kDummyCmdList, makeInputs(2048u, 1208u, mats)) || mock.createCalls != callsAfterFail)
+    {
+        std::fprintf(stderr, "expected 1-frame backoff skip at same failing dimensions\n");
+        return false;
+    }
+
+    // Following frame retries and succeeds once mock recovers.
+    mock.createResult = kNgxSuccess;
+    if (!s.evaluate(kDummyCmdList, makeInputs(2048u, 1208u, mats)) || mock.createCalls != callsAfterFail + 1 ||
+        !s.hasFeature() || s.outputWidth() != 2048u || s.outputHeight() != 1208u)
+    {
+        std::fprintf(stderr, "expected retry to recover after backoff\n");
+        return false;
+    }
+
+    // Dimension change bypasses backoff immediately.
+    mock.createResult = kNgxFailOutOfMemory;
+    if (s.evaluate(kDummyCmdList, makeInputs(3840u, 2160u, mats)))
+        return false;
+    const int callsBeforeResize = mock.createCalls;
+    mock.createResult = kNgxSuccess;
+    if (!s.evaluate(kDummyCmdList, makeInputs(1920u, 1080u, mats)) || mock.createCalls != callsBeforeResize + 1)
+    {
+        std::fprintf(stderr, "dimension change should retry immediately without waiting for backoff\n");
+        return false;
+    }
+
+    // createFeature returning success with null handle fails cleanly while keeping isReady()==true.
+    mock.createReturnsNull = true;
+    if (s.evaluate(kDummyCmdList, makeInputs(2560u, 1440u, mats)) || !s.isReady() || s.hasFeature() ||
+        s.status().find("null handle") == std::string::npos)
+    {
+        std::fprintf(stderr, "null handle on success should fail cleanly with descriptive status\n");
+        return false;
+    }
+    return true;
+}
+
+bool testPermanentCapabilityFailureAndShutdown()
+{
+    MockNgx mock;
+    LatewarpSession s;
+    if (!s.init(kDummyDevice, mock.callbacks(), L"", L""))
+        return false;
+
+    float mats[4][16] {};
+    mock.createResult = kNgxFailNotSupported;
+    if (s.evaluate(kDummyCmdList, makeInputs(1920u, 1080u, mats)) || s.isReady())
+    {
+        std::fprintf(stderr, "permanent capability failure on first create should disable session\n");
+        return false;
+    }
+    const int callsAfterPerm = mock.createCalls;
+    if (s.evaluate(kDummyCmdList, makeInputs(1920u, 1080u, mats)) || mock.createCalls != callsAfterPerm)
+    {
+        std::fprintf(stderr, "disabled session must not keep calling createFeature\n");
+        return false;
+    }
+
+    s.shutdown();
+    if (mock.destroyCalls != 1 || s.isReady() || s.hasFeature())
+    {
+        std::fprintf(stderr, "shutdown did not clean up session state\n");
+        return false;
+    }
+
+    // Re-init after shutdown succeeds cleanly.
+    mock.createResult = kNgxSuccess;
+    if (!s.init(kDummyDevice, mock.callbacks(), L"", L"") ||
+        !s.evaluate(kDummyCmdList, makeInputs(1920u, 1080u, mats)) || !s.hasFeature())
+    {
+        std::fprintf(stderr, "re-init after shutdown failed\n");
+        return false;
+    }
+    s.shutdown();
+    if (mock.releaseCalls != 1 || mock.destroyCalls != 2)
+    {
+        std::fprintf(stderr, "expected shutdown to release feature and destroy params\n");
+        return false;
+    }
+    return true;
+}
+
+} // namespace
+
+int main()
+{
+    if (!testInitValidationAndFileCheck())
+        return 1;
+    if (!testEvaluateParametersHudAndResize())
+        return 1;
+    if (!testTransientCreateFailureRecoveryAndBackoff())
+        return 1;
+    if (!testPermanentCapabilityFailureAndShutdown())
+        return 1;
+    std::printf("test_latewarp_ngx: all tests passed\n");
+    return 0;
+}

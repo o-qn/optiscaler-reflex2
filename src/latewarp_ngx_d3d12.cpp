@@ -14,6 +14,12 @@ constexpr uint32_t kNgxSuccess = 0x1u;
 
 bool ngxSucceeded(uint32_t r) { return (r & 0xF0000000u) != 0xB0000000u && r >= kNgxSuccess; }
 
+bool isPermanentCapabilityError(uint32_t r)
+{
+    // NVSDK_NGX_Result_FAIL_FeatureNotSupported / FeatureNotFound / OutOfDate / Denied / NotImplemented
+    return r == 0xBAD00001u || r == 0xBAD00004u || r == 0xBAD0000Cu || r == 0xBAD00011u || r == 0xBAD00012u;
+}
+
 } // namespace
 
 LatewarpSession::~LatewarpSession() { shutdown(); }
@@ -117,6 +123,11 @@ void LatewarpSession::shutdown()
     }
     // Intentionally never shuts down the host's NGX runtime so Streamline / DLSS features stay intact.
     device_ = nullptr;
+    consecutiveCreateFailures_ = 0;
+    createRetryDelayFrames_ = 0;
+    lastFailedWidth_ = 0;
+    lastFailedHeight_ = 0;
+    everCreated_ = false;
     supported_ = false;
     tried_ = false;
     status_ = "not initialised";
@@ -136,6 +147,12 @@ bool LatewarpSession::evaluate(ID3D12GraphicsCommandList* cmdList, const Latewar
 
     if (!feature_ || width_ != in.width || height_ != in.height)
     {
+        if (!feature_ && createRetryDelayFrames_ > 0u && in.width == lastFailedWidth_ && in.height == lastFailedHeight_)
+        {
+            --createRetryDelayFrames_;
+            return false;
+        }
+
         releaseFeature();
         callbacks_.setUInt(callbacks_.userContext, params_, "Latewarp.Output.Width", in.width);
         callbacks_.setUInt(callbacks_.userContext, params_, "Latewarp.Output.Height", in.height);
@@ -143,12 +160,31 @@ bool LatewarpSession::evaluate(ID3D12GraphicsCommandList* cmdList, const Latewar
             callbacks_.createFeature(callbacks_.userContext, cmdList, kNgxFeatureLatewarp, params_, &feature_);
         if (!checkResult(createRes, "create Latewarp feature") || !feature_)
         {
+            if (ngxSucceeded(createRes) && !feature_)
+                status_ = "create Latewarp feature returned null handle";
             feature_ = nullptr;
-            supported_ = false;
+            if (!everCreated_ && isPermanentCapabilityError(createRes))
+            {
+                supported_ = false;
+            }
+            else
+            {
+                ++consecutiveCreateFailures_;
+                const uint32_t shift = (consecutiveCreateFailures_ > 6u) ? 6u : (consecutiveCreateFailures_ - 1u);
+                const uint32_t backoff = 1u << shift;
+                createRetryDelayFrames_ = (backoff > 60u) ? 60u : backoff;
+                lastFailedWidth_ = in.width;
+                lastFailedHeight_ = in.height;
+            }
             return false;
         }
         width_ = in.width;
         height_ = in.height;
+        everCreated_ = true;
+        consecutiveCreateFailures_ = 0;
+        createRetryDelayFrames_ = 0;
+        lastFailedWidth_ = 0;
+        lastFailedHeight_ = 0;
     }
 
     const bool hasHudPair = (in.backbuffer != nullptr && in.uiColorAlpha != nullptr);

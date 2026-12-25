@@ -40,6 +40,7 @@ jobs:
           g++ -std=c++20 -Wall -Wextra -Werror -Iinclude src/math.cpp src/temporal_hud.cpp tests/test_temporal_hud.cpp -o build/test_temporal_hud
           g++ -std=c++20 -Wall -Wextra -Werror -Iinclude src/math.cpp src/mv_camera.cpp tests/test_mv_camera.cpp -o build/test_mv_camera
           g++ -std=c++20 -Wall -Wextra -Werror -Iinclude tests/test_draw_ahead.cpp -o build/test_draw_ahead
+          g++ -std=c++20 -Wall -Wextra -Werror -Iinclude src/latewarp_ngx_d3d12.cpp tests/test_latewarp_ngx.cpp -o build/test_latewarp_ngx
           ./build/test_math
           ./build/test_camera
           ./build/test_raw_input
@@ -47,6 +48,7 @@ jobs:
           ./build/test_temporal_hud
           ./build/test_mv_camera
           ./build/test_draw_ahead
+          ./build/test_latewarp_ngx
 
   windows-msvc:
     name: Windows MSVC Static Lib & HLSL Build
@@ -80,6 +82,8 @@ jobs:
           if errorlevel 1 exit /b 1
           cl /nologo /std:c++20 /W4 /WX /EHsc /Iinclude tests\test_draw_ahead.cpp build\reflex2.lib /Fe:build\test_draw_ahead.exe
           if errorlevel 1 exit /b 1
+          cl /nologo /std:c++20 /W4 /WX /EHsc /Iinclude tests\test_latewarp_ngx.cpp build\reflex2.lib /Fe:build\test_latewarp_ngx.exe
+          if errorlevel 1 exit /b 1
           build\test_math.exe
           if errorlevel 1 exit /b 1
           build\test_camera.exe
@@ -93,6 +97,8 @@ jobs:
           build\test_mv_camera.exe
           if errorlevel 1 exit /b 1
           build\test_draw_ahead.exe
+          if errorlevel 1 exit /b 1
+          build\test_latewarp_ngx.exe
 
       - name: Compile SM5.0 HLSL shaders
         shell: cmd

@@ -67,6 +67,7 @@ class FrameWarpEngine
     WarpConfig config() const;
     WarpStatus status() const;
     void setHostFrameGenActive(bool active);
+    void setLogCallback(LogCallback callback, void* userContext = nullptr);
 
     // Called from Streamline slSetConstants hook.
     void onStreamlineConstants(const CameraConstants& cam);
@@ -181,6 +182,7 @@ class FrameWarpEngine
 
     bool ensureCommandObjects();
     bool ensureTextures(uint32_t width, uint32_t height, uint32_t dxgiFormat);
+    bool ensureUiColorAlphaTexture(uint32_t width, uint32_t height);
     bool ensureGunMaskTexture(uint32_t width, uint32_t height);
     bool ensureCharacterMaskTexture(uint32_t width, uint32_t height);
     void retireCharacterMaskTexture();
@@ -204,7 +206,6 @@ class FrameWarpEngine
     void processCompletedMvProbes();
     bool ensureAuxPipelines();
     void updateAuxColorDescriptors(uint32_t slot);
-    void updateAuxUnhudDescriptors();
     void updateAuxMaskDescriptors(uint32_t slot);
     void updateAuxTemporalUpdateDescriptors();
     void updateAuxTemporalMaskDescriptors();
@@ -216,6 +217,7 @@ class FrameWarpEngine
     void retireResource(ID3D12Resource* res, uint64_t delayPresents = kRetireAfterPresents);
     void flushRetiredResources(bool forceAll);
     void releaseD3D12Resources();
+    void logMessage(LogLevel level, const char* message) const;
 
     CameraTracker cameraTracker_;
     TemporalHudTracker temporalHud_;
@@ -310,8 +312,6 @@ class FrameWarpEngine
 
     ID3D12Resource* colourCopy_ = nullptr;
     ID3D12Resource* uiColorAlphaTex_ = nullptr;
-    ID3D12Resource* fgApartTex_ = nullptr;
-    ID3D12Resource* fgSceneTex_ = nullptr;
     ID3D12Resource* noWarpMaskTex_ = nullptr;
     ID3D12Resource* characterMaskTex_ = nullptr;
     ID3D12Resource* prevBackbuffer_ = nullptr;
@@ -330,10 +330,6 @@ class FrameWarpEngine
     ID3D12PipelineState* hudCoverPso_ = nullptr;
     ID3D12RootSignature* gunMaskRootSig_ = nullptr;
     ID3D12PipelineState* gunMaskPso_ = nullptr;
-    ID3D12RootSignature* fgApartRootSig_ = nullptr;
-    ID3D12PipelineState* fgApartPso_ = nullptr;
-    ID3D12RootSignature* fgUnhudRootSig_ = nullptr;
-    ID3D12PipelineState* fgUnhudPso_ = nullptr;
     ID3D12RootSignature* edgeBlurRootSig_ = nullptr;
     ID3D12PipelineState* edgeBlurPso_ = nullptr;
     ID3D12RootSignature* temporalHudUpdateRootSig_ = nullptr;
@@ -353,12 +349,12 @@ class FrameWarpEngine
     ID3D12DescriptorHeap* auxHeap_ = nullptr;
 
     bool uiMaskInSrvState_ = false;
-    bool hasValidFgApart_ = false;
-    uint32_t fgApartFrameId_ = 0;
 
     uint32_t texWidth_ = 0;
     uint32_t texHeight_ = 0;
     uint32_t texFormat_ = 0;
+    uint32_t uiTexWidth_ = 0;
+    uint32_t uiTexHeight_ = 0;
     uint32_t edgeBlurW_ = 0;
     uint32_t edgeBlurH_ = 0;
     uint32_t edgeBlurFormat_ = 0;
@@ -393,6 +389,12 @@ class FrameWarpEngine
     float gpuQueueEmaMs_ = 0.0f;
     std::atomic<bool> hostFgActive_ { false };
     std::atomic<bool> liveMouseActive_ { false };
+    LogCallback logCallback_ = nullptr;
+    void* logUserContext_ = nullptr;
+    bool loggedAuxPipelineFail_ = false;
+    bool loggedMsaaDepth_ = false;
+    bool loggedMsaaHudless_ = false;
+    bool loggedMsaaMv_ = false;
     bool initialized_ = false;
 };
 

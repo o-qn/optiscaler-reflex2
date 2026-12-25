@@ -109,6 +109,11 @@ class LatewarpSession
     uint32_t height_ = 0;
     uint32_t frameId_ = 0;
     uint32_t lastResult_ = 0;
+    uint32_t consecutiveCreateFailures_ = 0;
+    uint32_t createRetryDelayFrames_ = 0;
+    uint32_t lastFailedWidth_ = 0;
+    uint32_t lastFailedHeight_ = 0;
+    bool everCreated_ = false;
     bool tried_ = false;
     bool supported_ = false;
 
