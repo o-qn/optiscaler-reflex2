@@ -203,16 +203,34 @@ class FrameWarpEngine
     void snapshotMvOnCmdList(ID3D12GraphicsCommandList* cmdList, const UpscalerFrameInputs& in, uint32_t slot,
                              int32_t dConsumedX, int32_t dConsumedY, int32_t dArrivedX, int32_t dArrivedY,
                              uint64_t dtUs);
+    bool waitForGpuFence(uint64_t targetFence, uint32_t timeoutMs);
+    void completePendingLatencySample(bool waitedOnPreviousFence);
+    void dispatchDepthExtractPass(uint32_t presentSlotIdx, int depthSlot);
+    bool dispatchHudCoverPass(uint32_t presentSlotIdx, uint32_t width, uint32_t height, uint32_t bbComparableFmt,
+                              uint32_t targetFrameId, uint32_t snapSlot, bool hostFgActive,
+                              const FgPresentPhase& fgPhase, ID3D12Resource*& outColourForWarp,
+                              bool& inOutUiMaskInSrvState);
+    void dispatchNoWarpMaskPass(uint32_t presentSlotIdx, uint32_t width, uint32_t height, uint32_t bbFormat,
+                                uint32_t bbComparableFmt, uint32_t targetFrameId, int depthSlot, uint32_t depthW,
+                                uint32_t depthH, bool depthInverted, bool streamlineDepthFresh, bool useUniversalPath,
+                                bool hostFgActive, bool useHudPairThisFrame, const FgPresentPhase& fgPhase,
+                                const CameraConstants& sourceCam, ID3D12Resource*& outMask, uint32_t& outMaskW,
+                                uint32_t& outMaskH, bool& outUpdatePrevBackbuffer, uint32_t& outNextTemporalPing);
+    void dispatchCharacterMaskPass(uint32_t presentSlotIdx, uint32_t targetFrameId, int depthSlot, int mvSlot,
+                                   ID3D12Resource* depthTex, uint32_t depthW, uint32_t depthH, bool hostFgActive,
+                                   const FgPresentPhase& fgPhase, const CameraConstants& sourceCam,
+                                   ID3D12Resource*& inOutMask, uint32_t& inOutMaskW, uint32_t& inOutMaskH);
+    bool dispatchMvProbePass(uint32_t presentSlotIdx, int depthSlot, int mvSlot, bool useUniversalPath);
+    void dispatchMirrorPadPasses(uint32_t presentSlotIdx, uint32_t width, uint32_t height, uint32_t bbComparableFmt,
+                                 float scaleX, float scaleY, ID3D12Resource* colourForWarp, bool useHudPairThisFrame,
+                                 int depthSlot, ID3D12Resource* depthTex, uint32_t depthSubW, uint32_t depthSubH,
+                                 ID3D12Resource* noWarpMaskForEval, uint32_t maskW, uint32_t maskH);
+    bool dispatchEdgeBlurPass(uint32_t presentSlotIdx, ID3D12Resource* backbuffer, uint32_t width, uint32_t height,
+                              uint32_t bbFormat, uint32_t bbComparableFmt, bool depthInverted, bool useHudPairThisFrame,
+                              bool& inOutUiMaskInSrvState, ID3D12Resource* noWarpMaskForEval, uint32_t maskW,
+                              uint32_t maskH);
     void processCompletedMvProbes();
     bool ensureAuxPipelines();
-    void updateAuxColorDescriptors(uint32_t slot);
-    void updateAuxMaskDescriptors(uint32_t slot);
-    void updateAuxTemporalUpdateDescriptors();
-    void updateAuxTemporalMaskDescriptors();
-    void updateAuxMvProbeDescriptors();
-    void updateAuxDepthExtractDescriptors(uint32_t slot);
-    void updateAuxEdgeBlurDescriptors();
-    void rebuildAllAuxDescriptors();
     void setTaggedResource(ID3D12Resource*& slot, ID3D12Resource* incoming);
     void retireResource(ID3D12Resource* res, uint64_t delayPresents = kRetireAfterPresents);
     void flushRetiredResources(bool forceAll);
