@@ -780,10 +780,16 @@ void FrameWarpEngine::onUpscalerInputs(const UpscalerFrameInputs& in, ID3D12Grap
     uint64_t curConsumedSeq = 0;
     uint64_t curConsumedTravelX = 0;
     uint64_t curConsumedTravelY = 0;
+    int64_t curLeadX = 0;
+    int64_t curLeadY = 0;
     if (liveMouseActive_.load(std::memory_order_acquire))
     {
         rawInput_.ring().consumedTravelSnapshot(curConsumedSeq, curConsumedX, curConsumedY, curConsumedTravelX,
                                                 curConsumedTravelY);
+        rawInput_.ring().consumedLead(curLeadX, curLeadY);
+        // Include injected Draw Ahead lead in the frame's baseline so calibration and warp match the drawn view.
+        curConsumedX += curLeadX;
+        curConsumedY += curLeadY;
     }
     else
     {
@@ -1799,12 +1805,14 @@ bool FrameWarpEngine::ensureMirrorPadTextures(uint32_t width, uint32_t height, u
     if (width == 0u || height == 0u || padPx == 0u || depthSubW == 0u || depthSubH == 0u)
         return false;
 
-    const uint32_t padW = width + 2u * padPx;
-    const uint32_t padH = height + 2u * padPx;
-    const uint32_t depthPadX = std::max<uint32_t>(8u, (padPx * depthSubW + width / 2u) / width);
-    const uint32_t depthPadY = std::max<uint32_t>(8u, (padPx * depthSubH + height / 2u) / height);
-    const uint32_t depthPadW = depthSubW + 2u * depthPadX;
-    const uint32_t depthPadH = depthSubH + 2u * depthPadY;
+    const math::MirrorPadLayout padLayout = math::computeMirrorPadLayout(width, height, padPx, depthSubW, depthSubH);
+    if (padLayout.paddedW == 0u)
+        return false;
+
+    const uint32_t padW = padLayout.paddedW;
+    const uint32_t padH = padLayout.paddedH;
+    const uint32_t depthPadW = padLayout.paddedDepthW;
+    const uint32_t depthPadH = padLayout.paddedDepthH;
 
     if (paddedW_ != padW || paddedH_ != padH || paddedPad_ != padPx || paddedFormat_ != dxgiFormat ||
         paddedDepthW_ != depthPadW || paddedDepthH_ != depthPadH)
@@ -3440,10 +3448,14 @@ bool FrameWarpEngine::onBeforePresent(ID3D12CommandQueue* queue, ID3D12Resource*
         canMirrorPad && ensureMirrorPadTextures(width, height, padPx, static_cast<uint32_t>(bbDesc.Format), depthSubW,
                                                 depthSubH, useHudPairThisFrame, noWarpMaskForEval != nullptr);
 
+    const math::MirrorPadLayout padLayout =
+        useMirrorPad ? math::computeMirrorPadLayout(width, height, padPx, depthSubW, depthSubH)
+                     : math::MirrorPadLayout {};
+
     Mat4 renderedProjForWarp = sourceCam.viewToClip;
     Mat4 targetProjForWarp = targetProj;
-    const float invPadScaleX = useMirrorPad ? (static_cast<float>(width) / static_cast<float>(paddedW_)) : 1.0f;
-    const float invPadScaleY = useMirrorPad ? (static_cast<float>(height) / static_cast<float>(paddedH_)) : 1.0f;
+    const float invPadScaleX = useMirrorPad ? padLayout.invScaleX : 1.0f;
+    const float invPadScaleY = useMirrorPad ? padLayout.invScaleY : 1.0f;
     if (useMirrorPad)
     {
         renderedProjForWarp.m[0] *= invPadScaleX;
@@ -3469,10 +3481,8 @@ bool FrameWarpEngine::onBeforePresent(ID3D12CommandQueue* queue, ID3D12Resource*
 
     if (useMirrorPad)
     {
-        const float colorScaleX = static_cast<float>(paddedW_) / static_cast<float>(width);
-        const float colorScaleY = static_cast<float>(paddedH_) / static_cast<float>(height);
-        const float depthScaleX = static_cast<float>(paddedDepthW_) / static_cast<float>(depthSubW);
-        const float depthScaleY = static_cast<float>(paddedDepthH_) / static_cast<float>(depthSubH);
+        const float colorScaleX = padLayout.scaleX;
+        const float colorScaleY = padLayout.scaleY;
 
         ID3D12DescriptorHeap* heaps[] = { auxHeap_ };
         cmdList_->SetDescriptorHeaps(1, heaps);
@@ -3531,8 +3541,8 @@ bool FrameWarpEngine::onBeforePresent(ID3D12CommandQueue* queue, ID3D12Resource*
                               1.0f);
         }
         dispatchMirrorPad(3u, false, depthTex, static_cast<DXGI_FORMAT>(depthRing_[depthSlot].format), paddedDepthTex_,
-                          DXGI_FORMAT_R32_FLOAT, depthSubW, depthSubH, paddedDepthW_, paddedDepthH_, depthScaleX,
-                          depthScaleY, 0.0f);
+                          DXGI_FORMAT_R32_FLOAT, depthSubW, depthSubH, paddedDepthW_, paddedDepthH_, colorScaleX,
+                          colorScaleY, 0.0f);
         if (noWarpMaskForEval)
         {
             dispatchMirrorPad(4u, false, noWarpMaskForEval, DXGI_FORMAT_R8_UNORM, paddedNoWarpMaskTex_,

@@ -1,5 +1,6 @@
 #include "reflex2/math.h"
 
+#include <algorithm>
 #include <cmath>
 #include <cstdio>
 #include <cstring>
@@ -333,6 +334,171 @@ bool testViewSpaceProjection()
     return true;
 }
 
+bool testSteepPitchWorldUpAndZenithClamp()
+{
+    // 1. Y-up pitched +80 deg at yaw 30 deg and yaw 0 deg: +15 deg yaw must stay level and preserve elevation.
+    const float p80 = math::degToRad(80.0f);
+    for (float baseYawDeg : { 0.0f, 30.0f })
+    {
+        Vec3 r0 {}, u0 {}, f0 {};
+        math::rotateCameraBasis({ 1.0f, 0.0f, 0.0f }, { 0.0f, 1.0f, 0.0f }, { 0.0f, 0.0f, 1.0f },
+                                math::degToRad(baseYawDeg), p80, r0, u0, f0);
+        Vec3 r1 {}, u1 {}, f1 {};
+        math::rotateCameraBasis(r0, u0, f0, math::degToRad(15.0f), 0.0f, r1, u1, f1);
+        if (std::fabs(r1.y) > 1e-4f || !approx(f1.y, std::sin(p80), 1e-4f))
+        {
+            std::fprintf(stderr, "Y-up +80 deg yaw failed (baseYaw=%.1f): r1.y=%.5f f1.y=%.5f expected %.5f\n",
+                         baseYawDeg, r1.y, f1.y, std::sin(p80));
+            return false;
+        }
+        float dYaw = 0.0f;
+        float dPitch = 0.0f;
+        math::extractCameraDeltaAngles(r0, u0, f0, r1, u1, f1, dYaw, dPitch);
+        if (!approx(math::radToDeg(dYaw), 15.0f, 0.05f) || !approx(math::radToDeg(dPitch), 0.0f, 0.05f))
+        {
+            std::fprintf(stderr, "Y-up +80 deg extract failed (baseYaw=%.1f): yaw=%.4f pitch=%.4f\n", baseYawDeg,
+                         math::radToDeg(dYaw), math::radToDeg(dPitch));
+            return false;
+        }
+    }
+
+    // 2. Z-up RH pitched +80 deg at yaw 30 deg: +15 deg yaw must stay level and preserve elevation.
+    {
+        Vec3 r0 {}, u0 {}, f0 {};
+        math::rotateCameraBasis({ 0.0f, -1.0f, 0.0f }, { 0.0f, 0.0f, 1.0f }, { 1.0f, 0.0f, 0.0f },
+                                math::degToRad(30.0f), p80, r0, u0, f0);
+        Vec3 r1 {}, u1 {}, f1 {};
+        math::rotateCameraBasis(r0, u0, f0, math::degToRad(15.0f), 0.0f, r1, u1, f1);
+        if (std::fabs(r1.z) > 1e-4f || !approx(f1.z, std::sin(p80), 1e-4f))
+        {
+            std::fprintf(stderr, "Z-up +80 deg yaw failed: r1.z=%.5f f1.z=%.5f expected %.5f\n", r1.z, f1.z,
+                         std::sin(p80));
+            return false;
+        }
+        float dYaw = 0.0f;
+        float dPitch = 0.0f;
+        math::extractCameraDeltaAngles(r0, u0, f0, r1, u1, f1, dYaw, dPitch);
+        if (!approx(math::radToDeg(dYaw), 15.0f, 0.05f) || !approx(math::radToDeg(dPitch), 0.0f, 0.05f))
+        {
+            std::fprintf(stderr, "Z-up +80 deg extract failed: yaw=%.4f pitch=%.4f\n", math::radToDeg(dYaw),
+                         math::radToDeg(dPitch));
+            return false;
+        }
+    }
+
+    // 3. Zenith clamp: +85 deg camera pitched +10 deg clamps near +88 deg, -10 deg reaches +75 deg;
+    //    already-steep +89.2 deg camera with 0 deg pitch stays at +89.2 deg.
+    {
+        const float p85 = math::degToRad(85.0f);
+        const Vec3 r { 1.0f, 0.0f, 0.0f };
+        const Vec3 f { 0.0f, std::sin(p85), std::cos(p85) };
+        const Vec3 u { 0.0f, std::cos(p85), -std::sin(p85) };
+        Vec3 rOut {}, uOut {}, fOut {};
+        math::rotateCameraBasis(r, u, f, 0.0f, math::degToRad(10.0f), rOut, uOut, fOut);
+        const float clampedDeg = math::radToDeg(std::asin(std::clamp(fOut.y, -1.0f, 1.0f)));
+        if (uOut.y <= 0.02f || !approx(clampedDeg, 88.0f, 0.1f))
+        {
+            std::fprintf(stderr, "zenith clamp +85+10 failed: elev=%.3f uOut.y=%.5f\n", clampedDeg, uOut.y);
+            return false;
+        }
+
+        math::rotateCameraBasis(r, u, f, 0.0f, math::degToRad(-10.0f), rOut, uOut, fOut);
+        const float downDeg = math::radToDeg(std::asin(std::clamp(fOut.y, -1.0f, 1.0f)));
+        if (!approx(downDeg, 75.0f, 0.1f))
+        {
+            std::fprintf(stderr, "zenith pitch down +85-10 failed: elev=%.3f expected 75.0\n", downDeg);
+            return false;
+        }
+
+        const Vec3 yHint { 0.0f, 1.0f, 0.0f };
+        const float p892 = math::degToRad(89.2f);
+        const Vec3 fSteep { 0.0f, std::sin(p892), std::cos(p892) };
+        const Vec3 uSteep { 0.0f, std::cos(p892), -std::sin(p892) };
+        math::rotateCameraBasis(r, uSteep, fSteep, 0.0f, 0.0f, rOut, uOut, fOut, &yHint);
+        const float stayDeg = math::radToDeg(std::asin(std::clamp(fOut.y, -1.0f, 1.0f)));
+        if (!approx(stayDeg, 89.2f, 0.05f))
+        {
+            std::fprintf(stderr, "steep +89.2 deg zero-pitch changed elevation: got %.3f\n", stayDeg);
+            return false;
+        }
+    }
+
+    // 4. Simultaneous yaw + pitch roundtrip at +60 deg (Y-up LH, Z-up RH) and -60 deg (Y-up LH with hint).
+    {
+        Vec3 r0 {}, u0 {}, f0 {}, r1 {}, u1 {}, f1 {};
+        float dYaw = 0.0f;
+        float dPitch = 0.0f;
+        math::rotateCameraBasis({ 1.0f, 0.0f, 0.0f }, { 0.0f, 1.0f, 0.0f }, { 0.0f, 0.0f, 1.0f }, 0.0f,
+                                math::degToRad(60.0f), r0, u0, f0);
+        math::rotateCameraBasis(r0, u0, f0, math::degToRad(8.0f), math::degToRad(5.0f), r1, u1, f1);
+        math::extractCameraDeltaAngles(r0, u0, f0, r1, u1, f1, dYaw, dPitch);
+        if (!approx(math::radToDeg(dYaw), 8.0f, 0.05f) || !approx(math::radToDeg(dPitch), 5.0f, 0.05f))
+        {
+            std::fprintf(stderr, "Y-up +60 deg roundtrip failed: (%.4f, %.4f)\n", math::radToDeg(dYaw),
+                         math::radToDeg(dPitch));
+            return false;
+        }
+
+        math::rotateCameraBasis({ 0.0f, -1.0f, 0.0f }, { 0.0f, 0.0f, 1.0f }, { 1.0f, 0.0f, 0.0f }, 0.0f,
+                                math::degToRad(60.0f), r0, u0, f0);
+        math::rotateCameraBasis(r0, u0, f0, math::degToRad(8.0f), math::degToRad(5.0f), r1, u1, f1);
+        math::extractCameraDeltaAngles(r0, u0, f0, r1, u1, f1, dYaw, dPitch);
+        if (!approx(math::radToDeg(dYaw), 8.0f, 0.05f) || !approx(math::radToDeg(dPitch), 5.0f, 0.05f))
+        {
+            std::fprintf(stderr, "Z-up +60 deg roundtrip failed: (%.4f, %.4f)\n", math::radToDeg(dYaw),
+                         math::radToDeg(dPitch));
+            return false;
+        }
+
+        const Vec3 yHint { 0.0f, 1.0f, 0.0f };
+        math::rotateCameraBasis({ 1.0f, 0.0f, 0.0f }, { 0.0f, 1.0f, 0.0f }, { 0.0f, 0.0f, 1.0f }, 0.0f,
+                                math::degToRad(-60.0f), r0, u0, f0, &yHint);
+        math::rotateCameraBasis(r0, u0, f0, math::degToRad(8.0f), math::degToRad(5.0f), r1, u1, f1, &yHint);
+        math::extractCameraDeltaAngles(r0, u0, f0, r1, u1, f1, dYaw, dPitch, &yHint);
+        if (!approx(math::radToDeg(dYaw), 8.0f, 0.05f) || !approx(math::radToDeg(dPitch), 5.0f, 0.05f))
+        {
+            std::fprintf(stderr, "Y-up -60 deg roundtrip failed: (%.4f, %.4f)\n", math::radToDeg(dYaw),
+                         math::radToDeg(dPitch));
+            return false;
+        }
+    }
+    return true;
+}
+
+bool testComputeMirrorPadLayout()
+{
+    const math::MirrorPadLayout perf4k = math::computeMirrorPadLayout(3840u, 2160u, 8u, 1920u, 1080u);
+    if (perf4k.paddedW != 3856u || perf4k.paddedH != 2176u || perf4k.paddedDepthW != 1928u ||
+        perf4k.paddedDepthH != 1088u || !approx(perf4k.scaleX, 3856.0f / 3840.0f, 1e-6f) ||
+        !approx(perf4k.scaleX * perf4k.invScaleX, 1.0f, 1e-5f) ||
+        !approx(perf4k.scaleY * perf4k.invScaleY, 1.0f, 1e-5f))
+    {
+        std::fprintf(stderr, "4K DLSS-P mirror pad layout mismatch: color=(%u,%u) depth=(%u,%u) scale=(%.6f,%.6f)\n",
+                     perf4k.paddedW, perf4k.paddedH, perf4k.paddedDepthW, perf4k.paddedDepthH, perf4k.scaleX,
+                     perf4k.scaleY);
+        return false;
+    }
+
+    const math::MirrorPadLayout qual1440 = math::computeMirrorPadLayout(2560u, 1440u, 8u, 1707u, 960u);
+    if (qual1440.paddedW != 2576u || qual1440.paddedH != 1456u || qual1440.paddedDepthW <= 1707u ||
+        qual1440.paddedDepthH <= 960u || !approx(qual1440.scaleX, 2576.0f / 2560.0f, 1e-6f) ||
+        !approx(qual1440.scaleY, 1456.0f / 1440.0f, 1e-6f))
+    {
+        std::fprintf(stderr, "1440p DLSS-Q mirror pad layout mismatch: color=(%u,%u) depth=(%u,%u)\n", qual1440.paddedW,
+                     qual1440.paddedH, qual1440.paddedDepthW, qual1440.paddedDepthH);
+        return false;
+    }
+
+    const math::MirrorPadLayout zero = math::computeMirrorPadLayout(0u, 1080u, 8u, 1920u, 1080u);
+    if (zero.paddedW != 0u || zero.paddedH != 0u || zero.paddedDepthW != 0u || zero.paddedDepthH != 0u ||
+        !approx(zero.scaleX, 1.0f, 1e-6f) || !approx(zero.invScaleY, 1.0f, 1e-6f))
+    {
+        std::fprintf(stderr, "zero mirror pad layout mismatch\n");
+        return false;
+    }
+    return true;
+}
+
 } // namespace
 
 int main()
@@ -348,6 +514,10 @@ int main()
     if (!testApplyProjectionZoom())
         return 1;
     if (!testViewSpaceProjection())
+        return 1;
+    if (!testSteepPitchWorldUpAndZenithClamp())
+        return 1;
+    if (!testComputeMirrorPadLayout())
         return 1;
     std::printf("test_math: all tests passed\n");
     return 0;

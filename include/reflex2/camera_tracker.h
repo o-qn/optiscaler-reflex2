@@ -101,6 +101,7 @@ class CameraTracker
 
     static float axisConfidence(const AxisCalib& axis);
     static void updateAxis(AxisCalib& axis, int32_t counts, float angleDeg);
+    void updateWorldUpHintLocked(const CameraConstants& cam);
     void resetPivotLocked();
     void updatePivot(const CameraConstants& prevCam, const CameraConstants& curCam);
 
@@ -120,6 +121,9 @@ class CameraTracker
     size_t pivotNext_ = 0;
     size_t pivotCount_ = 0;
     float pivotMeters_ = 0.0f;
+
+    Vec3 worldUpHint_ {};
+    bool hasWorldUpHint_ = false;
 
     uint32_t stillMouseFrames_ = 0;
     float stillMouseAccum_ = 0.0f;

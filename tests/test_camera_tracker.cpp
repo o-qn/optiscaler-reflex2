@@ -534,6 +534,104 @@ bool testDuplicateSimulationStartIgnored()
     return true;
 }
 
+bool testPitchedYawCalibrationAndAnchor()
+{
+    constexpr float kTrueSens = 0.12f; // deg per count
+
+    // 1. Calibrate yaw sensitivity while pitched +60 deg up in Y-up LH.
+    CameraTracker yTracker;
+    float yaw = 0.0f;
+    uint32_t frame = 1;
+    CameraConstants prev = makeCam(frame++, yaw, 60.0f);
+    for (int i = 0; i < 10; ++i)
+    {
+        const int32_t dx = 25;
+        yaw += static_cast<float>(dx) * kTrueSens;
+        CameraConstants cur = makeCam(frame++, yaw, 60.0f);
+        yTracker.updateCalibration(prev, cur, dx, 0);
+        prev = cur;
+    }
+    if (!yTracker.isYawTrusted() || std::fabs(yTracker.measuredYawDegPerCount() - kTrueSens) > kTrueSens * 0.02f)
+    {
+        std::fprintf(stderr, "Y-up +60 deg yaw calibration failed: trusted=%d meas=%.5f expected=%.5f\n",
+                     yTracker.isYawTrusted() ? 1 : 0, yTracker.measuredYawDegPerCount(), kTrueSens);
+        return false;
+    }
+
+    // 2. Anchor warp at +60 deg pitch: anchor yaw 0, renderedFrom yaw 2, mouse +50 counts -> 6 deg target.
+    WarpConfig cfg {};
+    cfg.autoSensitivity = true;
+    cfg.latencyReduction = 1.0f;
+    const CameraConstants anchor = makeCam(100, 0.0f, 60.0f);
+    const CameraConstants mid = makeCam(100, 2.0f, 60.0f);
+    const CameraConstants expectedFull = makeCam(100, 6.0f, 60.0f);
+    CameraConstants target {};
+    float yawOut = 0.0f;
+    float pitchOut = 0.0f;
+    WarpPauseReason pause = WarpPauseReason::None;
+    if (!yTracker.computeTargetCameraFromAnchor(mid, anchor, 50, 0, cfg, target, yawOut, pitchOut, pause) ||
+        std::fabs(yawOut - 4.0f) > 0.2f ||
+        math::vec3Dot(math::vec3Normalize(target.fwd), math::vec3Normalize(expectedFull.fwd)) < 0.9999f)
+    {
+        std::fprintf(stderr, "Y-up +60 deg anchor warp failed: yawOut=%.4f pitchOut=%.4f dot=%.6f\n", yawOut, pitchOut,
+                     math::vec3Dot(math::vec3Normalize(target.fwd), math::vec3Normalize(expectedFull.fwd)));
+        return false;
+    }
+
+    // 3. Calibrate yaw sensitivity while pitched +60 deg up in Z-up RH (Cyberpunk-style).
+    CameraTracker zTracker;
+    auto makeZCam = [](uint32_t id, float yawDeg, float pitchDeg)
+    {
+        CameraConstants c {};
+        c.valid = true;
+        c.frameId = id;
+        c.fovYRad = math::degToRad(75.0f);
+        math::rotateCameraBasis({ 0.0f, -1.0f, 0.0f }, { 0.0f, 0.0f, 1.0f }, { 1.0f, 0.0f, 0.0f },
+                                math::degToRad(yawDeg), math::degToRad(pitchDeg), c.right, c.up, c.fwd);
+        c.worldToView = math::buildWorldToView(c.pos, c.right, c.up, c.fwd);
+        return c;
+    };
+    float zYaw = 0.0f;
+    uint32_t zFrame = 1;
+    CameraConstants zPrev = makeZCam(zFrame++, zYaw, 60.0f);
+    for (int i = 0; i < 10; ++i)
+    {
+        const int32_t dx = 25;
+        zYaw += static_cast<float>(dx) * kTrueSens;
+        CameraConstants zCur = makeZCam(zFrame++, zYaw, 60.0f);
+        zTracker.updateCalibration(zPrev, zCur, dx, 0);
+        zPrev = zCur;
+    }
+    if (!zTracker.isYawTrusted() || std::fabs(zTracker.measuredYawDegPerCount() - kTrueSens) > kTrueSens * 0.02f)
+    {
+        std::fprintf(stderr, "Z-up +60 deg yaw calibration failed: trusted=%d meas=%.5f expected=%.5f\n",
+                     zTracker.isYawTrusted() ? 1 : 0, zTracker.measuredYawDegPerCount(), kTrueSens);
+        return false;
+    }
+
+    // 4. Learned Y-up worldUpHint preserves accurate yaw calibration when later pitched -60 deg down.
+    CameraTracker hintTracker;
+    hintTracker.recordCamera(makeCam(1, 0.0f, 0.0f));
+    float dYaw = 0.0f;
+    uint32_t dFrame = 2;
+    CameraConstants dPrev = makeCam(dFrame++, dYaw, -60.0f);
+    for (int i = 0; i < 10; ++i)
+    {
+        const int32_t dx = 25;
+        dYaw += static_cast<float>(dx) * kTrueSens;
+        CameraConstants dCur = makeCam(dFrame++, dYaw, -60.0f);
+        hintTracker.updateCalibration(dPrev, dCur, dx, 0);
+        dPrev = dCur;
+    }
+    if (!hintTracker.isYawTrusted() || std::fabs(hintTracker.measuredYawDegPerCount() - kTrueSens) > kTrueSens * 0.02f)
+    {
+        std::fprintf(stderr, "Y-up -60 deg hinted yaw calibration failed: trusted=%d meas=%.5f expected=%.5f\n",
+                     hintTracker.isYawTrusted() ? 1 : 0, hintTracker.measuredYawDegPerCount(), kTrueSens);
+        return false;
+    }
+    return true;
+}
+
 } // namespace
 
 int main()
@@ -555,6 +653,8 @@ int main()
     if (!testOrbitPivotAndFovScaling())
         return 1;
     if (!testDuplicateSimulationStartIgnored())
+        return 1;
+    if (!testPitchedYawCalibrationAndAnchor())
         return 1;
     std::printf("test_camera_tracker: all tests passed\n");
     return 0;
