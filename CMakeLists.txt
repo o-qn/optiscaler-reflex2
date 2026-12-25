@@ -35,7 +35,11 @@ set(REFLEX2_SOURCES
 )
 
 if(WIN32)
-    list(APPEND REFLEX2_SOURCES src/framewarp_engine.cpp)
+    list(APPEND REFLEX2_SOURCES
+        src/framewarp_engine.cpp
+        src/framewarp_d3d12_resources.cpp
+        src/framewarp_aux_passes.cpp
+    )
 endif()
 
 add_library(reflex2 STATIC ${REFLEX2_SOURCES})
