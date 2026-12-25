@@ -6,6 +6,15 @@
 namespace reflex2
 {
 
+enum class LogLevel : uint8_t
+{
+    Info = 0,
+    Warn = 1,
+    Error = 2,
+};
+
+using LogCallback = void (*)(void* userContext, LogLevel level, const char* message);
+
 struct Vec3
 {
     float x = 0.0f;

@@ -3,8 +3,6 @@
 #include "reflex2/character_mask_cs_bytecode.h"
 #include "reflex2/depth_extract_cs_bytecode.h"
 #include "reflex2/edge_blur_cs_bytecode.h"
-#include "reflex2/fg_apart_cs_bytecode.h"
-#include "reflex2/fg_unhud_cs_bytecode.h"
 #include "reflex2/gun_mask_cs_bytecode.h"
 #include "reflex2/hud_diff_cs_bytecode.h"
 #include "reflex2/math.h"
@@ -30,8 +28,7 @@ constexpr uint32_t kResourceLifecycleValidUntilPresent = 1u;
 
 // Descriptor layout inside auxHeap_ (168 descriptors total):
 //   [0..11]   (4 x 3):   COVER                for hudlessRing_[s] (colourCopy_, hudlessRing_[s], uiColorAlphaTex_)
-//   [12..23]  (4 x 3):   APART                for hudlessRing_[s] (colourCopy_, hudlessRing_[s], fgApartTex_)
-//   [24..26]  (1 x 3):   UNHUD                                    (colourCopy_, fgApartTex_, fgSceneTex_)
+//   [12..26]             (reserved/unused legacy FG APART/UNHUD slots)
 //   [27..34]  (4 x 2):   MASK                 for depthRing_[s]   (depthRing_[s], noWarpMaskTex_)
 //   [35..37]  (1 x 3):   (reserved legacy edge blur slot; dynamic edge blur uses [152..167])
 //   [38..45]  (2 x 4):   TEMPORAL_UPDATE      for ping {0, 1}     (colourCopy_, prevBackbuffer_, conf[ping],
@@ -43,8 +40,6 @@ constexpr uint32_t kResourceLifecycleValidUntilPresent = 1u;
 //   [136..151](4 x 4):   CHAR_MASK            for present slot    (depth, mv, existingMask, characterMaskTex_)
 //   [152..167](4 x 4):   EDGE_BLUR_DYN        for present slot    (outputTex_, uiColorAlphaTex_, mask, edgeBlurTex_)
 constexpr uint32_t kCoverBaseDesc = 0u;
-constexpr uint32_t kApartBaseDesc = 12u;
-constexpr uint32_t kUnhudBaseDesc = 24u;
 constexpr uint32_t kMaskBaseDesc = 27u;
 constexpr uint32_t kTemporalUpdateBaseDesc = 38u;
 constexpr uint32_t kTemporalMaskBaseDesc = 46u;
@@ -362,6 +357,7 @@ bool FrameWarpEngine::initialize(ID3D12Device* device, const NgxD3D12Callbacks& 
     {
         status_.pausedReason = WarpPauseReason::NgxUnavailable;
         status_.statusText = "missing D3D12 device";
+        logMessage(LogLevel::Error, "FrameWarpEngine::initialize: missing D3D12 device");
         return false;
     }
 
@@ -372,6 +368,7 @@ bool FrameWarpEngine::initialize(ID3D12Device* device, const NgxD3D12Callbacks& 
     if (!ngxOk)
     {
         status_.pausedReason = WarpPauseReason::NgxUnavailable;
+        logMessage(LogLevel::Error, status_.statusText.c_str());
         return false;
     }
 
@@ -382,10 +379,11 @@ bool FrameWarpEngine::initialize(ID3D12Device* device, const NgxD3D12Callbacks& 
         status_.ngxReady = false;
         status_.pausedReason = WarpPauseReason::NgxUnavailable;
         status_.statusText = "failed to allocate D3D12 Frame Warp resources";
+        logMessage(LogLevel::Error, status_.statusText.c_str());
         return false;
     }
 
-    ensureAuxPipelines(); // Optional HUD separation, FG un-HUD, and gun mask passes.
+    ensureAuxPipelines(); // Optional HUD separation and gun mask passes.
 
     if (startOwnRawInput)
         rawInput_.start();
@@ -463,8 +461,10 @@ void FrameWarpEngine::shutdown()
     lastUpscalerDepthSlot_ = -1;
     lastUpscalerMvSlot_ = -1;
     uiMaskInSrvState_ = false;
-    hasValidFgApart_ = false;
-    fgApartFrameId_ = 0;
+    loggedAuxPipelineFail_ = false;
+    loggedMsaaDepth_ = false;
+    loggedMsaaHudless_ = false;
+    loggedMsaaMv_ = false;
     liveMouseActive_.store(false, std::memory_order_release);
     hostFgActive_.store(false, std::memory_order_release);
     turnLatencyEmaMs_ = 0.0f;
@@ -477,6 +477,19 @@ void FrameWarpEngine::shutdown()
 }
 
 void FrameWarpEngine::setHostFrameGenActive(bool active) { hostFgActive_.store(active, std::memory_order_release); }
+
+void FrameWarpEngine::setLogCallback(LogCallback callback, void* userContext)
+{
+    std::scoped_lock lock(stateMutex_);
+    logCallback_ = callback;
+    logUserContext_ = userContext;
+}
+
+void FrameWarpEngine::logMessage(LogLevel level, const char* message) const
+{
+    if (logCallback_ && message)
+        logCallback_(logUserContext_, level, message);
+}
 
 void FrameWarpEngine::setConfig(const WarpConfig& cfg)
 {
@@ -1062,9 +1075,8 @@ bool FrameWarpEngine::ensureCommandObjects()
 
 bool FrameWarpEngine::ensureAuxPipelines()
 {
-    if (auxHeap_ && hudCoverPso_ && gunMaskPso_ && fgApartPso_ && fgUnhudPso_ && edgeBlurPso_ &&
-        temporalHudUpdatePso_ && temporalHudMaskPso_ && mvProbePso_ && depthExtractPso_ && mirrorPadRgbaPso_ &&
-        mirrorPadRPso_ && charMaskPso_)
+    if (auxHeap_ && hudCoverPso_ && gunMaskPso_ && edgeBlurPso_ && temporalHudUpdatePso_ && temporalHudMaskPso_ &&
+        mvProbePso_ && depthExtractPso_ && mirrorPadRgbaPso_ && mirrorPadRPso_ && charMaskPso_)
         return true;
 
     HMODULE d3d12Mod = GetModuleHandleW(L"d3d12.dll");
@@ -1072,7 +1084,14 @@ bool FrameWarpEngine::ensureAuxPipelines()
                                            GetProcAddress(d3d12Mod, "D3D12SerializeRootSignature")))
                                      : nullptr;
     if (!serializeRootSig)
+    {
+        if (!loggedAuxPipelineFail_)
+        {
+            loggedAuxPipelineFail_ = true;
+            logMessage(LogLevel::Warn, "D3D12SerializeRootSignature unavailable; aux compute passes disabled");
+        }
         return false;
+    }
 
     if (!hudCoverPso_)
     {
@@ -1083,16 +1102,6 @@ bool FrameWarpEngine::ensureAuxPipelines()
     {
         createComputePass(device_, serializeRootSig, 1u, kGunMaskCsBytecode, sizeof(kGunMaskCsBytecode),
                           gunMaskRootSig_, gunMaskPso_);
-    }
-    if (!fgApartPso_)
-    {
-        createComputePass(device_, serializeRootSig, 2u, kFgApartCsBytecode, sizeof(kFgApartCsBytecode),
-                          fgApartRootSig_, fgApartPso_);
-    }
-    if (!fgUnhudPso_)
-    {
-        createComputePass(device_, serializeRootSig, 2u, kFgUnhudCsBytecode, sizeof(kFgUnhudCsBytecode),
-                          fgUnhudRootSig_, fgUnhudPso_);
     }
     if (!edgeBlurPso_)
     {
@@ -1142,7 +1151,14 @@ bool FrameWarpEngine::ensureAuxPipelines()
         heapDesc.NumDescriptors = kAuxHeapDescriptors;
         heapDesc.Flags = D3D12_DESCRIPTOR_HEAP_FLAG_SHADER_VISIBLE;
         if (FAILED(device_->CreateDescriptorHeap(&heapDesc, IID_PPV_ARGS(&auxHeap_))))
+        {
+            if (!loggedAuxPipelineFail_)
+            {
+                loggedAuxPipelineFail_ = true;
+                logMessage(LogLevel::Warn, "failed to create aux descriptor heap; aux compute passes disabled");
+            }
             return false;
+        }
     }
     return true;
 }
@@ -1184,74 +1200,6 @@ void FrameWarpEngine::updateAuxColorDescriptors(uint32_t slot)
         uav.Format = DXGI_FORMAT_R8G8B8A8_UNORM;
         uav.ViewDimension = D3D12_UAV_DIMENSION_TEXTURE2D;
         device_->CreateUnorderedAccessView(uiColorAlphaTex_, nullptr, &uav, cpu);
-    }
-
-    // APART: [kApartBaseDesc + slot * 3] -> (colourCopy_, hudlessRing_[slot], fgApartTex_)
-    cpu.ptr = heapStart.ptr + static_cast<SIZE_T>(kApartBaseDesc + slot * 3u) * inc;
-    if (colourCopy_ && texFormat_ != 0u)
-    {
-        D3D12_SHADER_RESOURCE_VIEW_DESC srvBb {};
-        srvBb.Format = makeReadableColorFormat(static_cast<DXGI_FORMAT>(texFormat_));
-        srvBb.ViewDimension = D3D12_SRV_DIMENSION_TEXTURE2D;
-        srvBb.Shader4ComponentMapping = D3D12_DEFAULT_SHADER_4_COMPONENT_MAPPING;
-        srvBb.Texture2D.MipLevels = 1;
-        device_->CreateShaderResourceView(colourCopy_, &srvBb, cpu);
-    }
-    cpu.ptr += inc;
-    if (hudlessRing_[slot].tex && hudlessRing_[slot].format != 0u)
-    {
-        D3D12_SHADER_RESOURCE_VIEW_DESC srvHl {};
-        srvHl.Format = makeReadableColorFormat(static_cast<DXGI_FORMAT>(hudlessRing_[slot].format));
-        srvHl.ViewDimension = D3D12_SRV_DIMENSION_TEXTURE2D;
-        srvHl.Shader4ComponentMapping = D3D12_DEFAULT_SHADER_4_COMPONENT_MAPPING;
-        srvHl.Texture2D.MipLevels = 1;
-        device_->CreateShaderResourceView(hudlessRing_[slot].tex, &srvHl, cpu);
-    }
-    cpu.ptr += inc;
-    if (fgApartTex_)
-    {
-        D3D12_UNORDERED_ACCESS_VIEW_DESC uav {};
-        uav.Format = DXGI_FORMAT_R16G16B16A16_FLOAT;
-        uav.ViewDimension = D3D12_UAV_DIMENSION_TEXTURE2D;
-        device_->CreateUnorderedAccessView(fgApartTex_, nullptr, &uav, cpu);
-    }
-}
-
-void FrameWarpEngine::updateAuxUnhudDescriptors()
-{
-    if (!device_ || !auxHeap_)
-        return;
-
-    const UINT inc = device_->GetDescriptorHandleIncrementSize(D3D12_DESCRIPTOR_HEAP_TYPE_CBV_SRV_UAV);
-    D3D12_CPU_DESCRIPTOR_HANDLE cpu = auxHeap_->GetCPUDescriptorHandleForHeapStart();
-    cpu.ptr += static_cast<SIZE_T>(kUnhudBaseDesc) * inc;
-
-    if (colourCopy_ && texFormat_ != 0u)
-    {
-        D3D12_SHADER_RESOURCE_VIEW_DESC srv {};
-        srv.Format = makeReadableColorFormat(static_cast<DXGI_FORMAT>(texFormat_));
-        srv.ViewDimension = D3D12_SRV_DIMENSION_TEXTURE2D;
-        srv.Shader4ComponentMapping = D3D12_DEFAULT_SHADER_4_COMPONENT_MAPPING;
-        srv.Texture2D.MipLevels = 1;
-        device_->CreateShaderResourceView(colourCopy_, &srv, cpu);
-    }
-    cpu.ptr += inc;
-    if (fgApartTex_)
-    {
-        D3D12_SHADER_RESOURCE_VIEW_DESC srv {};
-        srv.Format = DXGI_FORMAT_R16G16B16A16_FLOAT;
-        srv.ViewDimension = D3D12_SRV_DIMENSION_TEXTURE2D;
-        srv.Shader4ComponentMapping = D3D12_DEFAULT_SHADER_4_COMPONENT_MAPPING;
-        srv.Texture2D.MipLevels = 1;
-        device_->CreateShaderResourceView(fgApartTex_, &srv, cpu);
-    }
-    cpu.ptr += inc;
-    if (fgSceneTex_ && texFormat_ != 0u)
-    {
-        D3D12_UNORDERED_ACCESS_VIEW_DESC uav {};
-        uav.Format = makeReadableColorFormat(static_cast<DXGI_FORMAT>(texFormat_));
-        uav.ViewDimension = D3D12_UAV_DIMENSION_TEXTURE2D;
-        device_->CreateUnorderedAccessView(fgSceneTex_, nullptr, &uav, cpu);
     }
 }
 
@@ -1517,7 +1465,6 @@ void FrameWarpEngine::rebuildAllAuxDescriptors()
         updateAuxMaskDescriptors(s);
         updateAuxDepthExtractDescriptors(s);
     }
-    updateAuxUnhudDescriptors();
     updateAuxTemporalUpdateDescriptors();
     updateAuxTemporalMaskDescriptors();
     updateAuxMvProbeDescriptors();
@@ -1526,14 +1473,11 @@ void FrameWarpEngine::rebuildAllAuxDescriptors()
 
 bool FrameWarpEngine::ensureTextures(uint32_t width, uint32_t height, uint32_t dxgiFormat)
 {
-    if (colourCopy_ && outputTex_ && uiColorAlphaTex_ && fgApartTex_ && fgSceneTex_ && texWidth_ == width &&
-        texHeight_ == height && texFormat_ == dxgiFormat)
+    if (colourCopy_ && outputTex_ && texWidth_ == width && texHeight_ == height && texFormat_ == dxgiFormat)
         return true;
 
     retireResource(colourCopy_);
     retireResource(uiColorAlphaTex_);
-    retireResource(fgApartTex_);
-    retireResource(fgSceneTex_);
     retireResource(prevBackbuffer_);
     retireResource(temporalHudConf_[0]);
     retireResource(temporalHudConf_[1]);
@@ -1542,8 +1486,6 @@ bool FrameWarpEngine::ensureTextures(uint32_t width, uint32_t height, uint32_t d
     retireResource(outputTex_);
     colourCopy_ = nullptr;
     uiColorAlphaTex_ = nullptr;
-    fgApartTex_ = nullptr;
-    fgSceneTex_ = nullptr;
     prevBackbuffer_ = nullptr;
     temporalHudConf_[0] = nullptr;
     temporalHudConf_[1] = nullptr;
@@ -1552,6 +1494,8 @@ bool FrameWarpEngine::ensureTextures(uint32_t width, uint32_t height, uint32_t d
     texWidth_ = 0;
     texHeight_ = 0;
     texFormat_ = 0;
+    uiTexWidth_ = 0;
+    uiTexHeight_ = 0;
     temporalHudW_ = 0;
     temporalHudH_ = 0;
     temporalHudFormat_ = 0;
@@ -1561,7 +1505,6 @@ bool FrameWarpEngine::ensureTextures(uint32_t width, uint32_t height, uint32_t d
     edgeBlurH_ = 0;
     edgeBlurFormat_ = 0;
     uiMaskInSrvState_ = false;
-    hasValidFgApart_ = false;
 
     const DXGI_FORMAT texFmt = makeReadableColorFormat(static_cast<DXGI_FORMAT>(dxgiFormat));
     const D3D12_HEAP_PROPERTIES defaultHeap = makeHeapProps(D3D12_HEAP_TYPE_DEFAULT);
@@ -1570,6 +1513,7 @@ bool FrameWarpEngine::ensureTextures(uint32_t width, uint32_t height, uint32_t d
     if (FAILED(device_->CreateCommittedResource(&defaultHeap, D3D12_HEAP_FLAG_NONE, &copyDesc,
                                                 D3D12_RESOURCE_STATE_COPY_DEST, nullptr, IID_PPV_ARGS(&colourCopy_))))
     {
+        logMessage(LogLevel::Error, "failed to allocate colourCopy_ texture");
         return false;
     }
 
@@ -1580,42 +1524,7 @@ bool FrameWarpEngine::ensureTextures(uint32_t width, uint32_t height, uint32_t d
                                                 IID_PPV_ARGS(&outputTex_))))
     {
         safeRelease(colourCopy_);
-        return false;
-    }
-
-    const D3D12_RESOURCE_DESC uiDesc =
-        makeTex2DDesc(width, height, DXGI_FORMAT_R8G8B8A8_UNORM, D3D12_RESOURCE_FLAG_ALLOW_UNORDERED_ACCESS);
-    if (FAILED(device_->CreateCommittedResource(&defaultHeap, D3D12_HEAP_FLAG_NONE, &uiDesc,
-                                                D3D12_RESOURCE_STATE_UNORDERED_ACCESS, nullptr,
-                                                IID_PPV_ARGS(&uiColorAlphaTex_))))
-    {
-        safeRelease(outputTex_);
-        safeRelease(colourCopy_);
-        return false;
-    }
-
-    const D3D12_RESOURCE_DESC apartDesc =
-        makeTex2DDesc(width, height, DXGI_FORMAT_R16G16B16A16_FLOAT, D3D12_RESOURCE_FLAG_ALLOW_UNORDERED_ACCESS);
-    if (FAILED(device_->CreateCommittedResource(&defaultHeap, D3D12_HEAP_FLAG_NONE, &apartDesc,
-                                                D3D12_RESOURCE_STATE_NON_PIXEL_SHADER_RESOURCE, nullptr,
-                                                IID_PPV_ARGS(&fgApartTex_))))
-    {
-        safeRelease(uiColorAlphaTex_);
-        safeRelease(outputTex_);
-        safeRelease(colourCopy_);
-        return false;
-    }
-
-    const D3D12_RESOURCE_DESC sceneDesc =
-        makeTex2DDesc(width, height, texFmt, D3D12_RESOURCE_FLAG_ALLOW_UNORDERED_ACCESS);
-    if (FAILED(device_->CreateCommittedResource(&defaultHeap, D3D12_HEAP_FLAG_NONE, &sceneDesc,
-                                                D3D12_RESOURCE_STATE_NON_PIXEL_SHADER_RESOURCE, nullptr,
-                                                IID_PPV_ARGS(&fgSceneTex_))))
-    {
-        safeRelease(fgApartTex_);
-        safeRelease(uiColorAlphaTex_);
-        safeRelease(outputTex_);
-        safeRelease(colourCopy_);
+        logMessage(LogLevel::Error, "failed to allocate outputTex_ texture");
         return false;
     }
 
@@ -1623,6 +1532,35 @@ bool FrameWarpEngine::ensureTextures(uint32_t width, uint32_t height, uint32_t d
     texHeight_ = height;
     texFormat_ = dxgiFormat;
     rebuildAllAuxDescriptors();
+    return true;
+}
+
+bool FrameWarpEngine::ensureUiColorAlphaTexture(uint32_t width, uint32_t height)
+{
+    if (uiColorAlphaTex_ && uiTexWidth_ == width && uiTexHeight_ == height)
+        return true;
+
+    retireResource(uiColorAlphaTex_);
+    uiColorAlphaTex_ = nullptr;
+    uiTexWidth_ = 0;
+    uiTexHeight_ = 0;
+    uiMaskInSrvState_ = false;
+
+    const D3D12_HEAP_PROPERTIES defaultHeap = makeHeapProps(D3D12_HEAP_TYPE_DEFAULT);
+    const D3D12_RESOURCE_DESC uiDesc =
+        makeTex2DDesc(width, height, DXGI_FORMAT_R8G8B8A8_UNORM, D3D12_RESOURCE_FLAG_ALLOW_UNORDERED_ACCESS);
+    if (FAILED(device_->CreateCommittedResource(&defaultHeap, D3D12_HEAP_FLAG_NONE, &uiDesc,
+                                                D3D12_RESOURCE_STATE_UNORDERED_ACCESS, nullptr,
+                                                IID_PPV_ARGS(&uiColorAlphaTex_))))
+    {
+        logMessage(LogLevel::Error, "failed to allocate uiColorAlphaTex_ texture");
+        return false;
+    }
+
+    uiTexWidth_ = width;
+    uiTexHeight_ = height;
+    for (uint32_t s = 0; s < kSnapshotSlots; ++s)
+        updateAuxColorDescriptors(s);
     return true;
 }
 
@@ -2032,7 +1970,14 @@ void FrameWarpEngine::snapshotMvOnCmdList(ID3D12GraphicsCommandList* cmdList, co
 
     const D3D12_RESOURCE_DESC desc = src->GetDesc();
     if (desc.Dimension != D3D12_RESOURCE_DIMENSION_TEXTURE2D || desc.SampleDesc.Count != 1)
+    {
+        if (desc.SampleDesc.Count != 1 && !loggedMsaaMv_)
+        {
+            loggedMsaaMv_ = true;
+            logMessage(LogLevel::Warn, "skipping MSAA motion-vector snapshot");
+        }
         return;
+    }
 
     const DXGI_FORMAT readableFmt = makeReadableColorFormat(desc.Format);
     const uint32_t width = static_cast<uint32_t>(desc.Width);
@@ -2154,7 +2099,14 @@ void FrameWarpEngine::snapshotDepthOnCmdList(ID3D12GraphicsCommandList* cmdList,
 
     const D3D12_RESOURCE_DESC desc = src->GetDesc();
     if (desc.Dimension != D3D12_RESOURCE_DIMENSION_TEXTURE2D || desc.SampleDesc.Count != 1)
+    {
+        if (desc.SampleDesc.Count != 1 && !loggedMsaaDepth_)
+        {
+            loggedMsaaDepth_ = true;
+            logMessage(LogLevel::Warn, "skipping MSAA depth snapshot");
+        }
         return;
+    }
 
     DXGI_FORMAT rawFmt = DXGI_FORMAT_UNKNOWN;
     DXGI_FORMAT rawSrvFmt = DXGI_FORMAT_UNKNOWN;
@@ -2240,7 +2192,14 @@ void FrameWarpEngine::snapshotHudlessOnCmdList(ID3D12GraphicsCommandList* cmdLis
 
     const D3D12_RESOURCE_DESC desc = src->GetDesc();
     if (desc.Dimension != D3D12_RESOURCE_DIMENSION_TEXTURE2D || desc.SampleDesc.Count != 1)
+    {
+        if (desc.SampleDesc.Count != 1 && !loggedMsaaHudless_)
+        {
+            loggedMsaaHudless_ = true;
+            logMessage(LogLevel::Warn, "skipping MSAA HUD-less snapshot");
+        }
         return;
+    }
 
     const uint32_t width = static_cast<uint32_t>(desc.Width);
     const uint32_t height = desc.Height;
@@ -2317,8 +2276,6 @@ void FrameWarpEngine::releaseD3D12Resources()
     }
     safeRelease(colourCopy_);
     safeRelease(uiColorAlphaTex_);
-    safeRelease(fgApartTex_);
-    safeRelease(fgSceneTex_);
     safeRelease(noWarpMaskTex_);
     safeRelease(characterMaskTex_);
     safeRelease(prevBackbuffer_);
@@ -2338,10 +2295,6 @@ void FrameWarpEngine::releaseD3D12Resources()
     safeRelease(hudCoverRootSig_);
     safeRelease(gunMaskPso_);
     safeRelease(gunMaskRootSig_);
-    safeRelease(fgApartPso_);
-    safeRelease(fgApartRootSig_);
-    safeRelease(fgUnhudPso_);
-    safeRelease(fgUnhudRootSig_);
     safeRelease(edgeBlurPso_);
     safeRelease(edgeBlurRootSig_);
     safeRelease(temporalHudUpdatePso_);
@@ -2369,6 +2322,8 @@ void FrameWarpEngine::releaseD3D12Resources()
     texWidth_ = 0;
     texHeight_ = 0;
     texFormat_ = 0;
+    uiTexWidth_ = 0;
+    uiTexHeight_ = 0;
     edgeBlurW_ = 0;
     edgeBlurH_ = 0;
     edgeBlurFormat_ = 0;
@@ -2393,8 +2348,6 @@ void FrameWarpEngine::releaseD3D12Resources()
     lastUpscalerDepthSlot_ = -1;
     lastUpscalerMvSlot_ = -1;
     uiMaskInSrvState_ = false;
-    hasValidFgApart_ = false;
-    fgApartFrameId_ = 0;
 }
 
 bool FrameWarpEngine::onBeforePresent(ID3D12CommandQueue* queue, ID3D12Resource* backbuffer, uint32_t frameId)
@@ -2832,7 +2785,12 @@ bool FrameWarpEngine::onBeforePresent(ID3D12CommandQueue* queue, ID3D12Resource*
     if (needWait)
     {
         fence_->SetEventOnCompletion(fenceValue_, static_cast<HANDLE>(fenceEvent_));
-        WaitForSingleObject(static_cast<HANDLE>(fenceEvent_), 100);
+        if (WaitForSingleObject(static_cast<HANDLE>(fenceEvent_), 100) != WAIT_OBJECT_0)
+        {
+            logMessage(LogLevel::Warn, "GPU fence wait timed out; skipping frame to avoid overwriting in-flight work");
+            ++status_.skippedFrames;
+            return false;
+        }
     }
 
     // Complete pending GPU-fence latency sample without adding any extra wait.
@@ -2924,12 +2882,10 @@ bool FrameWarpEngine::onBeforePresent(ID3D12CommandQueue* queue, ID3D12Resource*
         depthInverted = true;
 
     // HUD separation: strictly steady 1x mode with exact targetFrameId match and no stale fallback.
-    // Under External MFG (sl.dlss_g async present), variable queue depth causes COVER/APART/UNHUD
-    // to diff mismatched frames and paint moving world pixels into the UI mask (double-vision ghosting).
+    // Under External MFG (sl.dlss_g async present), variable queue depth causes COVER diffs
+    // to compare mismatched frames and paint moving world pixels into the UI mask (double-vision ghosting).
     bool useHudPairThisFrame = false;
     ID3D12Resource* colourForWarp = colourCopy_;
-    if (fgPhase.multiplier > 1u || !fgPhase.isSteady || fgPhase.isGenerated)
-        hasValidFgApart_ = false;
     if (hasTaggedHudlessFrameId_ && targetFrameId > taggedHudlessFrameId_ &&
         (targetFrameId - taggedHudlessFrameId_) > 8u)
     {
@@ -2940,106 +2896,65 @@ bool FrameWarpEngine::onBeforePresent(ID3D12CommandQueue* queue, ID3D12Resource*
     if (config_.useHudless && !hostFgActive && fgPhase.multiplier == 1u && fgPhase.isSteady && !fgPhase.isGenerated &&
         auxHeap_ && hudCoverPso_ && hudCoverRootSig_)
     {
-        if (!fgPhase.isGenerated)
+        int hudSlot = -1;
+        if (hudlessRing_[snapSlot].valid && hudlessRing_[snapSlot].frameId == targetFrameId &&
+            hudlessRing_[snapSlot].tex)
         {
-            int hudSlot = -1;
-            if (hudlessRing_[snapSlot].valid && hudlessRing_[snapSlot].frameId == targetFrameId &&
-                hudlessRing_[snapSlot].tex)
+            hudSlot = static_cast<int>(snapSlot);
+        }
+
+        bool validHudSlot = false;
+        if (hudSlot >= 0)
+        {
+            const HudlessSnapshot& hl = hudlessRing_[hudSlot];
+            const DXGI_FORMAT hlComparableFmt = makeReadableColorFormat(static_cast<DXGI_FORMAT>(hl.format));
+            validHudSlot = (hl.width == width && hl.height == height && hlComparableFmt == bbComparableFmt);
+        }
+
+        // Fallback for eValidUntilPresent HUD-less tags in 1x mode when no snapshot was taken earlier.
+        if (!validHudSlot && taggedHudless_ && hasTaggedHudlessFrameId_ && taggedHudlessFrameId_ == targetFrameId &&
+            taggedHudlessLifecycle_ == kResourceLifecycleValidUntilPresent)
+        {
+            const D3D12_RESOURCE_DESC hlDesc = taggedHudless_->GetDesc();
+            const DXGI_FORMAT hlComparableFmt = makeReadableColorFormat(hlDesc.Format);
+            if (static_cast<uint32_t>(hlDesc.Width) == width && hlDesc.Height == height &&
+                hlComparableFmt == bbComparableFmt)
             {
-                hudSlot = static_cast<int>(snapSlot);
-            }
-
-            bool validHudSlot = false;
-            if (hudSlot >= 0)
-            {
-                const HudlessSnapshot& hl = hudlessRing_[hudSlot];
-                const DXGI_FORMAT hlComparableFmt = makeReadableColorFormat(static_cast<DXGI_FORMAT>(hl.format));
-                validHudSlot = (hl.width == width && hl.height == height && hlComparableFmt == bbComparableFmt);
-            }
-
-            // Fallback for eValidUntilPresent HUD-less tags in 1x mode when no snapshot was taken earlier.
-            if (!validHudSlot && fgPhase.multiplier == 1u && taggedHudless_ && hasTaggedHudlessFrameId_ &&
-                taggedHudlessFrameId_ == targetFrameId &&
-                taggedHudlessLifecycle_ == kResourceLifecycleValidUntilPresent)
-            {
-                const D3D12_RESOURCE_DESC hlDesc = taggedHudless_->GetDesc();
-                const DXGI_FORMAT hlComparableFmt = makeReadableColorFormat(hlDesc.Format);
-                if (static_cast<uint32_t>(hlDesc.Width) == width && hlDesc.Height == height &&
-                    hlComparableFmt == bbComparableFmt)
-                {
-                    snapshotHudlessOnCmdList(cmdList_, targetFrameId, taggedHudless_, taggedHudlessState_);
-                    hudSlot = static_cast<int>(targetFrameId % kSnapshotSlots);
-                    validHudSlot = hudlessRing_[hudSlot].valid && hudlessRing_[hudSlot].tex != nullptr;
-                }
-            }
-
-            if (validHudSlot && hudSlot >= 0)
-            {
-                const HudlessSnapshot& hl = hudlessRing_[hudSlot];
-                if (uiMaskInSrvState_)
-                {
-                    pushTransition(cmdList_, uiColorAlphaTex_, D3D12_RESOURCE_STATE_NON_PIXEL_SHADER_RESOURCE,
-                                   D3D12_RESOURCE_STATE_UNORDERED_ACCESS);
-                    uiMaskInSrvState_ = false;
-                }
-
-                const float hudColorMode = hudColorModeForFormat(bbComparableFmt);
-                uint32_t rootConsts[4] { width, height, 0u, 0u };
-                std::memcpy(&rootConsts[2], &hudColorMode, sizeof(float));
-                ID3D12DescriptorHeap* heaps[] = { auxHeap_ };
-                cmdList_->SetDescriptorHeaps(1, heaps);
-
-                D3D12_GPU_DESCRIPTOR_HANDLE coverGpu {};
-                coverGpu.ptr = heapGpuStart.ptr + static_cast<UINT64>(kCoverBaseDesc + hudSlot * 3) * descInc;
-                cmdList_->SetComputeRootSignature(hudCoverRootSig_);
-                cmdList_->SetPipelineState(hudCoverPso_);
-                cmdList_->SetComputeRoot32BitConstants(0, 4, rootConsts, 0);
-                cmdList_->SetComputeRootDescriptorTable(1, coverGpu);
-                cmdList_->Dispatch((width + 7u) / 8u, (height + 7u) / 8u, 1u);
-
-                pushTransition(cmdList_, uiColorAlphaTex_, D3D12_RESOURCE_STATE_UNORDERED_ACCESS,
-                               D3D12_RESOURCE_STATE_NON_PIXEL_SHADER_RESOURCE);
-                uiMaskInSrvState_ = true;
-
-                if (fgPhase.multiplier >= 2u && fgApartPso_ && fgApartRootSig_)
-                {
-                    pushTransition(cmdList_, fgApartTex_, D3D12_RESOURCE_STATE_NON_PIXEL_SHADER_RESOURCE,
-                                   D3D12_RESOURCE_STATE_UNORDERED_ACCESS);
-                    D3D12_GPU_DESCRIPTOR_HANDLE apartGpu {};
-                    apartGpu.ptr = heapGpuStart.ptr + static_cast<UINT64>(kApartBaseDesc + hudSlot * 3) * descInc;
-                    cmdList_->SetComputeRootSignature(fgApartRootSig_);
-                    cmdList_->SetPipelineState(fgApartPso_);
-                    cmdList_->SetComputeRoot32BitConstants(0, 4, rootConsts, 0);
-                    cmdList_->SetComputeRootDescriptorTable(1, apartGpu);
-                    cmdList_->Dispatch((width + 7u) / 8u, (height + 7u) / 8u, 1u);
-                    pushTransition(cmdList_, fgApartTex_, D3D12_RESOURCE_STATE_UNORDERED_ACCESS,
-                                   D3D12_RESOURCE_STATE_NON_PIXEL_SHADER_RESOURCE);
-                    hasValidFgApart_ = true;
-                    fgApartFrameId_ = targetFrameId;
-                }
-
-                colourForWarp = hl.tex;
-                useHudPairThisFrame = true;
+                snapshotHudlessOnCmdList(cmdList_, targetFrameId, taggedHudless_, taggedHudlessState_);
+                hudSlot = static_cast<int>(targetFrameId % kSnapshotSlots);
+                validHudSlot = hudlessRing_[hudSlot].valid && hudlessRing_[hudSlot].tex != nullptr;
             }
         }
-        else if (fgPhase.multiplier >= 2u && hasValidFgApart_ && uiMaskInSrvState_ && fgUnhudPso_ && fgUnhudRootSig_ &&
-                 targetFrameId >= fgApartFrameId_ && (targetFrameId - fgApartFrameId_) <= 2u)
+
+        if (validHudSlot && hudSlot >= 0 && ensureUiColorAlphaTexture(width, height))
         {
-            pushTransition(cmdList_, fgSceneTex_, D3D12_RESOURCE_STATE_NON_PIXEL_SHADER_RESOURCE,
-                           D3D12_RESOURCE_STATE_UNORDERED_ACCESS);
+            const HudlessSnapshot& hl = hudlessRing_[hudSlot];
+            if (uiMaskInSrvState_)
+            {
+                pushTransition(cmdList_, uiColorAlphaTex_, D3D12_RESOURCE_STATE_NON_PIXEL_SHADER_RESOURCE,
+                               D3D12_RESOURCE_STATE_UNORDERED_ACCESS);
+                uiMaskInSrvState_ = false;
+            }
+
+            const float hudColorMode = hudColorModeForFormat(bbComparableFmt);
             uint32_t rootConsts[4] { width, height, 0u, 0u };
+            std::memcpy(&rootConsts[2], &hudColorMode, sizeof(float));
             ID3D12DescriptorHeap* heaps[] = { auxHeap_ };
-            D3D12_GPU_DESCRIPTOR_HANDLE unhudGpu {};
-            unhudGpu.ptr = heapGpuStart.ptr + static_cast<UINT64>(kUnhudBaseDesc) * descInc;
             cmdList_->SetDescriptorHeaps(1, heaps);
-            cmdList_->SetComputeRootSignature(fgUnhudRootSig_);
-            cmdList_->SetPipelineState(fgUnhudPso_);
+
+            D3D12_GPU_DESCRIPTOR_HANDLE coverGpu {};
+            coverGpu.ptr = heapGpuStart.ptr + static_cast<UINT64>(kCoverBaseDesc + hudSlot * 3) * descInc;
+            cmdList_->SetComputeRootSignature(hudCoverRootSig_);
+            cmdList_->SetPipelineState(hudCoverPso_);
             cmdList_->SetComputeRoot32BitConstants(0, 4, rootConsts, 0);
-            cmdList_->SetComputeRootDescriptorTable(1, unhudGpu);
+            cmdList_->SetComputeRootDescriptorTable(1, coverGpu);
             cmdList_->Dispatch((width + 7u) / 8u, (height + 7u) / 8u, 1u);
-            pushTransition(cmdList_, fgSceneTex_, D3D12_RESOURCE_STATE_UNORDERED_ACCESS,
+
+            pushTransition(cmdList_, uiColorAlphaTex_, D3D12_RESOURCE_STATE_UNORDERED_ACCESS,
                            D3D12_RESOURCE_STATE_NON_PIXEL_SHADER_RESOURCE);
-            colourForWarp = fgSceneTex_;
+            uiMaskInSrvState_ = true;
+
+            colourForWarp = hl.tex;
             useHudPairThisFrame = true;
         }
     }
@@ -3625,7 +3540,8 @@ bool FrameWarpEngine::onBeforePresent(ID3D12CommandQueue* queue, ID3D12Resource*
                                           ensureEdgeBlurTexture(width, height, static_cast<uint32_t>(bbDesc.Format));
                  runEdgeBlur)
         {
-            if (!uiMaskInSrvState_)
+            const bool bindCover = useHudPairThisFrame && uiColorAlphaTex_ != nullptr;
+            if (bindCover && !uiMaskInSrvState_)
             {
                 pushTransition(cmdList_, uiColorAlphaTex_, D3D12_RESOURCE_STATE_UNORDERED_ACCESS,
                                D3D12_RESOURCE_STATE_NON_PIXEL_SHADER_RESOURCE);
@@ -3654,9 +3570,16 @@ bool FrameWarpEngine::onBeforePresent(ID3D12CommandQueue* queue, ID3D12Resource*
             device_->CreateShaderResourceView(outputTex_, &picSrv, eCpu);
 
             eCpu.ptr += descInc;
-            D3D12_SHADER_RESOURCE_VIEW_DESC covSrv = picSrv;
-            covSrv.Format = DXGI_FORMAT_R8G8B8A8_UNORM;
-            device_->CreateShaderResourceView(uiColorAlphaTex_, &covSrv, eCpu);
+            if (bindCover)
+            {
+                D3D12_SHADER_RESOURCE_VIEW_DESC covSrv = picSrv;
+                covSrv.Format = DXGI_FORMAT_R8G8B8A8_UNORM;
+                device_->CreateShaderResourceView(uiColorAlphaTex_, &covSrv, eCpu);
+            }
+            else
+            {
+                device_->CreateShaderResourceView(outputTex_, &picSrv, eCpu);
+            }
 
             eCpu.ptr += descInc;
             if (noWarpMaskForEval)
@@ -3667,7 +3590,7 @@ bool FrameWarpEngine::onBeforePresent(ID3D12CommandQueue* queue, ID3D12Resource*
             }
             else
             {
-                device_->CreateShaderResourceView(uiColorAlphaTex_, &covSrv, eCpu);
+                device_->CreateShaderResourceView(outputTex_, &picSrv, eCpu);
             }
 
             eCpu.ptr += descInc;
@@ -3744,6 +3667,7 @@ bool FrameWarpEngine::onBeforePresent(ID3D12CommandQueue* queue, ID3D12Resource*
 
     if (FAILED(cmdList_->Close()))
     {
+        logMessage(LogLevel::Error, "failed to close Frame Warp command list");
         ++status_.skippedFrames;
         return false;
     }
