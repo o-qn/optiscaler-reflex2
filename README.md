@@ -102,7 +102,11 @@ Consume the module in CMake via `add_subdirectory(optiscaler-reflex2)` and link 
    - Call `setHostFrameGenActive(active)` when external Frame Generation is active so 1x HUD and mask passes stay disabled.
    - Call `shutdown()` before destroying the D3D12 device. `LatewarpSession` intentionally never calls the host's NGX `Shutdown`.
 
-## Contributing & third-party notices
+## Contributing
 
 - See [CONTRIBUTING.md](CONTRIBUTING.md) for formatting, testing, and shader regeneration instructions.
-- See [THIRD_PARTY_NOTICES.md](THIRD_PARTY_NOTICES.md) for MIT attributions to [chasmlol/reflex2-framewarp-reshade](https://github.com/chasmlol/reflex2-framewarp-reshade) and [JeanueOW/reflex2warp](https://github.com/JeanueOW/reflex2warp).
+- See [THIRD_PARTY_NOTICES.md](THIRD_PARTY_NOTICES.md) for MIT notices covering files adapted from [JeanueOW/reflex2warp](https://github.com/JeanueOW/reflex2warp).
+
+## Inspiration
+
+Inspired by earlier ReShade-based Reflex 2 Frame Warp projects ([chasmlol/reflex2-framewarp-reshade](https://github.com/chasmlol/reflex2-framewarp-reshade) and [JeanueOW/reflex2warp](https://github.com/JeanueOW/reflex2warp)).

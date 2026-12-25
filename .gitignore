@@ -20,3 +20,5 @@ test_mv_camera
 test_draw_ahead
 test_latewarp_ngx
 *.cso
+__pycache__/
+*.pyc
