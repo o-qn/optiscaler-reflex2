@@ -90,13 +90,14 @@ struct WarpConfig
     bool autoStaticHud = true;           // Temporally lock static HUD in 1x when HUD-less is unavailable
     bool thirdPersonCharMask = false;    // Protect foreground 3rd-person character via depth + MV NoWarpMask
     float thirdPersonPivotMeters = 0.0f; // 0 = auto-estimate orbit pivot distance from camera translation
-    float hudDiffThreshold = 0.03f;      // Pixel difference threshold for HUD mask
+    float hudDiffThreshold =
+        0.03f; // [0.003..0.30] HUD diff sensitivity threshold (0.03 default; higher suppresses noise)
     float gunMaskDistanceMeters = 0.75f; // Exclude first-person weapon/hands nearer than this (0 disables)
     bool edgeBlur = false;               // Narrow-strip post-warp edge reflection (excludes HUD & masks)
     float edgeBlurStrength = 0.5f;       // [0.1..1.5] inward reflection reach scale
     uint32_t mirrorEdgePadPx = 0;        // [0..128] mirrored border padding (0 = off, multiples of 8)
     float overscanZoomIn = 0.0f;         // [0..0.25] narrow aimed FOV to pull real rendered margin pixels
-    float debugZoomOut = 0.0f;           // [0..1.0] widen aimed FOV to inspect warp edges (non-persistent)
+    float debugZoomOut = 0.0f;           // [0..2.0] widen aimed FOV to inspect warp edges (non-persistent)
     float drawAhead = 0.0f;              // [0..1.5] lead game camera via Raw Input (0 = off; offline SP only)
     bool drawAheadVertical = false;      // Opt-in vertical Draw Ahead lead
     bool fovScaledMaxAngle = true;       // Scale max warp angle by horizontal FOV relative to 90 deg

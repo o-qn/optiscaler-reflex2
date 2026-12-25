@@ -50,4 +50,4 @@ python scripts\shader_bytecode.py compile --shaders-dir shaders --out-dir build\
 python scripts\shader_bytecode.py verify --cso-dir build\shaders --header-dir include\reflex2
 ```
 
-Windows CI compiles all 12 shaders and verifies byte-for-byte parity against the headers committed in `include/reflex2/`.
+Windows CI compiles all 12 shaders, uploads the regenerated `*_cs_bytecode.h` headers as the `reflex2-shader-bytecodes` artifact, and verifies byte-for-byte parity against the headers committed in `include/reflex2/`. If you edit a shader on Linux without `fxc`, open a draft PR, download the `reflex2-shader-bytecodes` artifact from the Windows CI run (`gh run download <run-id> -n reflex2-shader-bytecodes`), copy the changed header(s) into `include/reflex2/`, and push again to pass verification.

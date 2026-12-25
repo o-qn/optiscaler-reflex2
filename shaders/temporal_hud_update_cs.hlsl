@@ -6,6 +6,7 @@ Texture2D<float4> CurBackbuffer : register(t0);
 Texture2D<float4> PrevBackbuffer : register(t1);
 Texture2D<float> PrevConf : register(t2);
 RWTexture2D<float> OutConf : register(u0);
+SamplerState LinearClamp : register(s0);
 
 cbuffer TemporalCameras : register(b0)
 {
@@ -68,9 +69,8 @@ void main(uint3 dtid : SV_DispatchThreadID)
 
     if (HasTurn > 0.5f && inBounds && shift >= 2.25f)
     {
-        const int2 maxCoord = int2(int(Width) - 1, int(Height) - 1);
-        const int2 q = clamp(int2(at + moved), int2(0, 0), maxCoord);
-        const float3 cPrevQ = normalizeColor(PrevBackbuffer.Load(int3(q, 0)).rgb, ColorMode);
+        const float2 prevUv = saturate((at + moved) / size);
+        const float3 cPrevQ = normalizeColor(PrevBackbuffer.SampleLevel(LinearClamp, prevUv, 0.0f).rgb, ColorMode);
         const float bgChange = maxRgb(abs(cPrevQ - cPrev));
         const float reprojErr = maxRgb(abs(cNow - cPrevQ));
 
