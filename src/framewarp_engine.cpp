@@ -262,7 +262,7 @@ bool createComputePass(ID3D12Device* device, PfnSerializeRootSig serializeRootSi
 
 bool createCbvComputePass(ID3D12Device* device, PfnSerializeRootSig serializeRootSig, UINT numSrvs, UINT numConstants,
                           const void* bytecode, size_t bytecodeSize, ID3D12RootSignature*& outRootSig,
-                          ID3D12PipelineState*& outPso)
+                          ID3D12PipelineState*& outPso, bool addLinearClampSampler = false)
 {
     D3D12_DESCRIPTOR_RANGE ranges[2] {};
     ranges[0].RangeType = D3D12_DESCRIPTOR_RANGE_TYPE_SRV;
@@ -294,11 +294,26 @@ bool createCbvComputePass(ID3D12Device* device, PfnSerializeRootSig serializeRoo
     params[2].DescriptorTable.pDescriptorRanges = ranges;
     params[2].ShaderVisibility = D3D12_SHADER_VISIBILITY_ALL;
 
+    D3D12_STATIC_SAMPLER_DESC linearClamp {};
+    linearClamp.Filter = D3D12_FILTER_MIN_MAG_MIP_LINEAR;
+    linearClamp.AddressU = D3D12_TEXTURE_ADDRESS_MODE_CLAMP;
+    linearClamp.AddressV = D3D12_TEXTURE_ADDRESS_MODE_CLAMP;
+    linearClamp.AddressW = D3D12_TEXTURE_ADDRESS_MODE_CLAMP;
+    linearClamp.MipLODBias = 0.0f;
+    linearClamp.MaxAnisotropy = 1;
+    linearClamp.ComparisonFunc = D3D12_COMPARISON_FUNC_NEVER;
+    linearClamp.BorderColor = D3D12_STATIC_BORDER_COLOR_TRANSPARENT_BLACK;
+    linearClamp.MinLOD = 0.0f;
+    linearClamp.MaxLOD = D3D12_FLOAT32_MAX;
+    linearClamp.ShaderRegister = 0;
+    linearClamp.RegisterSpace = 0;
+    linearClamp.ShaderVisibility = D3D12_SHADER_VISIBILITY_ALL;
+
     D3D12_ROOT_SIGNATURE_DESC rsDesc {};
     rsDesc.NumParameters = 3;
     rsDesc.pParameters = params;
-    rsDesc.NumStaticSamplers = 0;
-    rsDesc.pStaticSamplers = nullptr;
+    rsDesc.NumStaticSamplers = addLinearClampSampler ? 1u : 0u;
+    rsDesc.pStaticSamplers = addLinearClampSampler ? &linearClamp : nullptr;
     rsDesc.Flags = D3D12_ROOT_SIGNATURE_FLAG_NONE;
 
     ID3DBlob* sigBlob = nullptr;
@@ -332,7 +347,7 @@ bool createCbvComputePass(ID3D12Device* device, PfnSerializeRootSig serializeRoo
 bool createEdgeBlurPass(ID3D12Device* device, PfnSerializeRootSig serializeRootSig, const void* bytecode,
                         size_t bytecodeSize, ID3D12RootSignature*& outRootSig, ID3D12PipelineState*& outPso)
 {
-    return createCbvComputePass(device, serializeRootSig, 3u, 8u, bytecode, bytecodeSize, outRootSig, outPso);
+    return createCbvComputePass(device, serializeRootSig, 3u, 8u, bytecode, bytecodeSize, outRootSig, outPso, true);
 }
 
 } // namespace
@@ -1111,7 +1126,8 @@ bool FrameWarpEngine::ensureAuxPipelines()
     if (!temporalHudUpdatePso_)
     {
         createCbvComputePass(device_, serializeRootSig, 3u, 8u, kTemporalHudUpdateCsBytecode,
-                             sizeof(kTemporalHudUpdateCsBytecode), temporalHudUpdateRootSig_, temporalHudUpdatePso_);
+                             sizeof(kTemporalHudUpdateCsBytecode), temporalHudUpdateRootSig_, temporalHudUpdatePso_,
+                             true);
     }
     if (!temporalHudMaskPso_)
     {
@@ -2937,8 +2953,12 @@ bool FrameWarpEngine::onBeforePresent(ID3D12CommandQueue* queue, ID3D12Resource*
             }
 
             const float hudColorMode = hudColorModeForFormat(bbComparableFmt);
+            const float hudDiffThreshold = (std::isfinite(config_.hudDiffThreshold) && config_.hudDiffThreshold > 0.0f)
+                                               ? std::clamp(config_.hudDiffThreshold, 0.003f, 0.30f)
+                                               : 0.03f;
             uint32_t rootConsts[4] { width, height, 0u, 0u };
             std::memcpy(&rootConsts[2], &hudColorMode, sizeof(float));
+            std::memcpy(&rootConsts[3], &hudDiffThreshold, sizeof(float));
             ID3D12DescriptorHeap* heaps[] = { auxHeap_ };
             cmdList_->SetDescriptorHeaps(1, heaps);
 

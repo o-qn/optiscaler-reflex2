@@ -7,6 +7,7 @@ Texture2D<float4> PictureTex : register(t0);
 Texture2D<float4> CoverTex : register(t1);
 Texture2D<float> MaskTex : register(t2);
 RWTexture2D<float4> OutputTex : register(u0);
+SamplerState LinearClamp : register(s0);
 
 cbuffer Cameras : register(b0)
 {
@@ -41,6 +42,20 @@ float coverAt(int2 p)
     if (HasCover <= 0.5f)
         return 0.0f;
     return CoverTex.Load(int3(p, 0)).a;
+}
+
+float maskSample(float2 uv)
+{
+    if (HasMask <= 0.5f || MaskWidth <= 0.5f || MaskHeight <= 0.5f)
+        return 0.0f;
+    return MaskTex.SampleLevel(LinearClamp, uv, 0.0f);
+}
+
+float coverSample(float2 uv)
+{
+    if (HasCover <= 0.5f)
+        return 0.0f;
+    return CoverTex.SampleLevel(LinearClamp, uv, 0.0f).a;
 }
 
 [numthreads(8, 8, 1)]
@@ -78,20 +93,20 @@ void main(uint3 dtid : SV_DispatchThreadID)
                 [unroll] for (int i = 0; i < 8; ++i)
                 {
                     const float2 q = centre + span * ((float(i) + 0.5f) * 0.25f - 1.0f);
-                    const int2 k = clamp(int2(q), int2(0, 0), int2(int(Width) - 1, int(Height) - 1));
                     const bool inBounds = all(q >= float2(0.0f, 0.0f)) && all(q < size);
-                    const float w = (inBounds && coverAt(k) <= 0.001f && maskAt(k, size) < 0.5f) ? 1.0f : 0.0f;
-                    sum += PictureTex.Load(int3(k, 0)).rgb * w;
+                    const float2 uv = saturate(q / size);
+                    const float w = (inBounds && coverSample(uv) <= 0.001f && maskSample(uv) < 0.05f) ? 1.0f : 0.0f;
+                    sum += PictureTex.SampleLevel(LinearClamp, uv, 0.0f).rgb * w;
                     weight += w;
                 }
 
                 [branch] if (weight == 0.0f)
                 {
-                    const int2 k = clamp(int2(centre + 2.0f * delta / dLen), int2(0, 0),
-                                         int2(int(Width) - 1, int(Height) - 1));
-                    if (coverAt(k) <= 0.001f && maskAt(k, size) < 0.5f)
+                    const float2 qFallback = clamp(centre + 2.0f * delta / dLen, float2(0.5f, 0.5f), size - 0.5f);
+                    const float2 uvFallback = qFallback / size;
+                    if (coverSample(uvFallback) <= 0.001f && maskSample(uvFallback) < 0.05f)
                     {
-                        sum = PictureTex.Load(int3(k, 0)).rgb;
+                        sum = PictureTex.SampleLevel(LinearClamp, uvFallback, 0.0f).rgb;
                         weight = 1.0f;
                     }
                 }

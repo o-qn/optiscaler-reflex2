@@ -78,15 +78,18 @@ jobs:
           if errorlevel 1 exit /b 1
           ctest --test-dir build -C Release --output-on-failure
 
-      - name: Compile and verify SM5.0 HLSL shaders
+      - name: Compile SM5.0 HLSL shaders
         shell: cmd
         run: |
           python scripts\shader_bytecode.py compile --shaders-dir shaders --out-dir build\shaders --wrap-dir build\shader_headers
-          if errorlevel 1 exit /b 1
-          python scripts\shader_bytecode.py verify --cso-dir build\shaders --header-dir include\reflex2
 
       - name: Upload SM5.0 shader bytecode headers
         uses: actions/upload-artifact@v4
         with:
           name: reflex2-shader-bytecodes
           path: build/shader_headers/*_cs_bytecode.h
+
+      - name: Verify SM5.0 shader bytecodes match committed headers
+        shell: cmd
+        run: |
+          python scripts\shader_bytecode.py verify --cso-dir build\shaders --header-dir include\reflex2
