@@ -170,33 +170,109 @@ Vec3 rotateAroundUnitAxis(const Vec3& v, const Vec3& axis, float cosA, float sin
     return vec3Add(vec3Add(vec3Scale(v, cosA), vec3Scale(crossAv, sinA)), vec3Scale(axis, dotAv * (1.0f - cosA)));
 }
 
+Vec3 horizontalForward(const Vec3& fwd, const Vec3& up, const Vec3& worldUp)
+{
+    const Vec3 hCand = vec3Sub(fwd, vec3Scale(worldUp, vec3Dot(fwd, worldUp)));
+    if (vec3Length(hCand) > 1e-3f)
+        return vec3Normalize(hCand);
+
+    const float poleSign = (vec3Dot(fwd, worldUp) >= 0.0f) ? 1.0f : -1.0f;
+    return vec3Normalize(vec3Scale(vec3Sub(up, vec3Scale(worldUp, vec3Dot(up, worldUp))), -poleSign));
+}
+
 } // namespace
 
+MirrorPadLayout computeMirrorPadLayout(uint32_t width, uint32_t height, uint32_t padPx, uint32_t depthSubW,
+                                       uint32_t depthSubH)
+{
+    MirrorPadLayout layout {};
+    if (width == 0u || height == 0u || padPx == 0u || depthSubW == 0u || depthSubH == 0u)
+        return layout;
+
+    layout.paddedW = width + 2u * padPx;
+    layout.paddedH = height + 2u * padPx;
+    const uint32_t rawDepthPadX = (padPx * depthSubW + width / 2u) / width;
+    const uint32_t rawDepthPadY = (padPx * depthSubH + height / 2u) / height;
+    const uint32_t depthPadX = (std::max) (1u, rawDepthPadX);
+    const uint32_t depthPadY = (std::max) (1u, rawDepthPadY);
+    layout.paddedDepthW = depthSubW + 2u * depthPadX;
+    layout.paddedDepthH = depthSubH + 2u * depthPadY;
+    layout.scaleX = static_cast<float>(layout.paddedW) / static_cast<float>(width);
+    layout.scaleY = static_cast<float>(layout.paddedH) / static_cast<float>(height);
+    layout.invScaleX = static_cast<float>(width) / static_cast<float>(layout.paddedW);
+    layout.invScaleY = static_cast<float>(height) / static_cast<float>(layout.paddedH);
+    return layout;
+}
+
+bool inferWorldUp(const Vec3& right, const Vec3& up, Vec3& outWorldUp, const Vec3* worldUpHint)
+{
+    const Vec3 r0 = vec3Normalize(right);
+    const Vec3 u0 = vec3Normalize(up);
+
+    if (worldUpHint)
+    {
+        const Vec3 h = vec3Normalize(*worldUpHint);
+        if (vec3Length(h) > 0.5f && vec3Dot(u0, h) > 0.02f && std::fabs(vec3Dot(r0, h)) < 0.15f)
+        {
+            outWorldUp = h;
+            return true;
+        }
+    }
+
+    const bool zCand = (u0.z > 0.02f && std::fabs(r0.z) < 0.15f);
+    const bool yCand = (u0.y > 0.02f && std::fabs(r0.y) < 0.15f);
+    if (zCand && !yCand)
+    {
+        outWorldUp = { 0.0f, 0.0f, 1.0f }; // Z-up (e.g. Cyberpunk 2077)
+        return true;
+    }
+    if (yCand && !zCand)
+    {
+        outWorldUp = { 0.0f, 1.0f, 0.0f }; // Y-up
+        return true;
+    }
+    if (zCand && yCand)
+    {
+        outWorldUp = (u0.z > u0.y) ? Vec3 { 0.0f, 0.0f, 1.0f } : Vec3 { 0.0f, 1.0f, 0.0f };
+        return true;
+    }
+
+    outWorldUp = u0;
+    return false;
+}
+
 void rotateCameraBasis(const Vec3& right, const Vec3& up, const Vec3& fwd, float yawRad, float pitchRad, Vec3& outRight,
-                       Vec3& outUp, Vec3& outFwd)
+                       Vec3& outUp, Vec3& outFwd, const Vec3* worldUpHint)
 {
     const Vec3 r0 = vec3Normalize(right);
     const Vec3 u0 = vec3Normalize(up);
     const Vec3 f0 = vec3Normalize(fwd);
 
     // 1. Infer world-up axis so yawing a pitched camera does not introduce roll.
-    Vec3 worldUp = u0;
-    if (std::fabs(u0.z) > std::fabs(u0.y) && u0.z > 0.2f && std::fabs(r0.z) < 0.15f)
-        worldUp = { 0.0f, 0.0f, 1.0f }; // Z-up (e.g. Cyberpunk 2077)
-    else if (std::fabs(u0.y) >= std::fabs(u0.z) && u0.y > 0.2f && std::fabs(r0.y) < 0.15f)
-        worldUp = { 0.0f, 1.0f, 0.0f }; // Y-up
+    Vec3 worldUp {};
+    const bool hasWorldUp = inferWorldUp(r0, u0, worldUp, worldUpHint);
 
     // Choose yaw axis sign so positive yawRad always tilts forward toward right
-    // regardless of coordinate-system handedness.
-    const Vec3 yawAxis = (vec3Dot(vec3Cross(worldUp, f0), r0) >= 0.0f) ? worldUp : vec3Scale(worldUp, -1.0f);
+    // regardless of coordinate-system handedness or steep pitch near the poles.
+    const Vec3 yawRef = hasWorldUp ? horizontalForward(f0, u0, worldUp) : f0;
+    const Vec3 yawAxis = (vec3Dot(vec3Cross(worldUp, yawRef), r0) >= 0.0f) ? worldUp : vec3Scale(worldUp, -1.0f);
     const float cy = std::cos(yawRad);
     const float sy = std::sin(yawRad);
     const Vec3 f1 = rotateAroundUnitAxis(f0, yawAxis, cy, sy);
     const Vec3 r1 = rotateAroundUnitAxis(r0, yawAxis, cy, sy);
     const Vec3 u1 = rotateAroundUnitAxis(u0, yawAxis, cy, sy);
 
-    // 2. Pitch around yawed right axis (positive pitch tilts forward toward up).
-    const float clampedPitch = std::clamp(pitchRad, -1.48f, 1.48f);
+    // 2. Pitch around yawed right axis (positive pitch tilts forward toward up),
+    //    clamping both delta pitch and total elevation so warps never flip over the pole.
+    float clampedPitch = std::clamp(pitchRad, -1.48f, 1.48f);
+    if (hasWorldUp)
+    {
+        constexpr float kMaxElevRad = 1.5358897f; // ~88 deg
+        const float curElev = std::asin(std::clamp(vec3Dot(f1, worldUp), -1.0f, 1.0f));
+        const float maxElev = (std::max) (kMaxElevRad, std::fabs(curElev));
+        const float targetElev = std::clamp(curElev + clampedPitch, -maxElev, maxElev);
+        clampedPitch = targetElev - curElev;
+    }
     const float cp = std::cos(clampedPitch);
     const float sp = std::sin(clampedPitch);
     Vec3 f2 = vec3Add(vec3Scale(f1, cp), vec3Scale(u1, sp));
@@ -211,6 +287,39 @@ void rotateCameraBasis(const Vec3& right, const Vec3& up, const Vec3& fwd, float
     outRight = r2;
     outUp = u2;
     outFwd = f2;
+}
+
+void extractCameraDeltaAngles(const Vec3& prevRight, const Vec3& prevUp, const Vec3& prevFwd, const Vec3& curRight,
+                              const Vec3& curUp, const Vec3& curFwd, float& outYawRad, float& outPitchRad,
+                              const Vec3* worldUpHint)
+{
+    const Vec3 pr = vec3Normalize(prevRight);
+    const Vec3 pu = vec3Normalize(prevUp);
+    const Vec3 pf = vec3Normalize(prevFwd);
+    const Vec3 cr = vec3Normalize(curRight);
+    const Vec3 cu = vec3Normalize(curUp);
+    const Vec3 cf = vec3Normalize(curFwd);
+
+    Vec3 worldUp {};
+    const bool hasWorldUp = inferWorldUp(pr, pu, worldUp, worldUpHint);
+    if (hasWorldUp && vec3Dot(cu, worldUp) > 0.02f && std::fabs(vec3Dot(cr, worldUp)) < 0.15f)
+    {
+        const Vec3 prH = vec3Normalize(vec3Sub(pr, vec3Scale(worldUp, vec3Dot(pr, worldUp))));
+        const Vec3 crH = vec3Normalize(vec3Sub(cr, vec3Scale(worldUp, vec3Dot(cr, worldUp))));
+        Vec3 prevH = horizontalForward(pf, pu, worldUp);
+        prevH = vec3Normalize(vec3Sub(prevH, vec3Scale(prH, vec3Dot(prevH, prH))));
+        if (vec3Length(prH) > 0.5f && vec3Length(crH) > 0.5f && vec3Length(prevH) > 0.5f)
+        {
+            outYawRad = std::atan2(-vec3Dot(crH, prevH), vec3Dot(crH, prH));
+            outPitchRad = std::asin(std::clamp(vec3Dot(cf, worldUp), -1.0f, 1.0f)) -
+                          std::asin(std::clamp(vec3Dot(pf, worldUp), -1.0f, 1.0f));
+            return;
+        }
+    }
+
+    const float fwdProj = (std::max) (0.01f, vec3Dot(cf, pf));
+    outYawRad = std::atan2(vec3Dot(cf, pr), fwdProj);
+    outPitchRad = std::atan2(vec3Dot(cf, pu), fwdProj);
 }
 
 Mat4 applyProjectionZoom(const Mat4& proj, float overscanZoomIn, float debugZoomOut)

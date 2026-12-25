@@ -29,10 +29,37 @@ void mat4TransformRowVec4(const float v[4], const Mat4& m, float out[4]);
 // Builds row-major row-vector WorldToView from camera position and basis vectors.
 Mat4 buildWorldToView(const Vec3& pos, const Vec3& right, const Vec3& up, const Vec3& fwd);
 
+struct MirrorPadLayout
+{
+    uint32_t paddedW = 0;
+    uint32_t paddedH = 0;
+    uint32_t paddedDepthW = 0;
+    uint32_t paddedDepthH = 0;
+    float scaleX = 1.0f;
+    float scaleY = 1.0f;
+    float invScaleX = 1.0f;
+    float invScaleY = 1.0f;
+};
+
+// Computes padded color/depth texture dimensions and shared UV/projection scale factors
+// so padded depth covers the exact same normalized frustum as padded color at any upscaling ratio.
+MirrorPadLayout computeMirrorPadLayout(uint32_t width, uint32_t height, uint32_t padPx, uint32_t depthSubW,
+                                       uint32_t depthSubH);
+
+// Infers a canonical world-up axis ({0, 1, 0} or {0, 0, 1}) for a non-rolled camera basis.
+// Returns false when the camera is rolled/inverted (outWorldUp falls back to normalized up).
+bool inferWorldUp(const Vec3& right, const Vec3& up, Vec3& outWorldUp, const Vec3* worldUpHint = nullptr);
+
 // Applies yaw (positive turns toward right) and pitch (positive pitches toward up)
 // while preserving the input basis handedness and unit orthogonality.
 void rotateCameraBasis(const Vec3& right, const Vec3& up, const Vec3& fwd, float yawRad, float pitchRad, Vec3& outRight,
-                       Vec3& outUp, Vec3& outFwd);
+                       Vec3& outUp, Vec3& outFwd, const Vec3* worldUpHint = nullptr);
+
+// Extracts (yawRad, pitchRad) rotating (prevRight, prevUp, prevFwd) to (curRight, curUp, curFwd)
+// in rotateCameraBasis's world-up yaw + local pitch convention (falls back to local-frame angles when rolled).
+void extractCameraDeltaAngles(const Vec3& prevRight, const Vec3& prevUp, const Vec3& prevFwd, const Vec3& curRight,
+                              const Vec3& curUp, const Vec3& curFwd, float& outYawRad, float& outPitchRad,
+                              const Vec3* worldUpHint = nullptr);
 
 // Scales X/Y projection focal lengths by (1 + overscanZoomIn) / (1 + debugZoomOut).
 // overscanZoomIn in [0, 0.25] narrows aimed FOV so Frame Warp pulls real rendered margin
