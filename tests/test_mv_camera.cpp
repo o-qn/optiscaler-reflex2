@@ -1,6 +1,9 @@
 #include "reflex2/math.h"
 #include "reflex2/mv_camera.h"
 
+#ifdef NDEBUG
+#undef NDEBUG
+#endif
 #include <cassert>
 #include <cmath>
 #include <cstdio>
