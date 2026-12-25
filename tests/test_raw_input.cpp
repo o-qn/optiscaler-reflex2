@@ -1,6 +1,8 @@
 #include "reflex2/raw_input.h"
 
+#include <atomic>
 #include <cstdio>
+#include <thread>
 
 using namespace reflex2;
 
@@ -196,6 +198,232 @@ bool testTravelLeadAndLatestSamples()
     return true;
 }
 
+bool testTicksToUsNoOverflow()
+{
+    if (RawMouseInput::ticksToUs(0, 10000000LL) != 0u || RawMouseInput::ticksToUs(-50, 10000000LL) != 0u ||
+        RawMouseInput::ticksToUs(100, 0) != 0u || RawMouseInput::ticksToUs(100, -10) != 0u)
+    {
+        std::fprintf(stderr, "ticksToUs should return 0 for non-positive inputs\n");
+        return false;
+    }
+
+    if (RawMouseInput::ticksToUs(25, 10000000LL) != 2u || RawMouseInput::ticksToUs(10000005LL, 10000000LL) != 1000000u)
+    {
+        std::fprintf(stderr, "ticksToUs small interval conversion failed\n");
+        return false;
+    }
+
+    // 30 days at 10 MHz overflows naive (ticks * 1'000'000LL) signed 64-bit multiplication.
+    constexpr int64_t kFreq10MHz = 10000000LL;
+    constexpr int64_t kDays30 = 86400LL * 30LL;
+    const uint64_t got30d = RawMouseInput::ticksToUs(kFreq10MHz * kDays30 + 35, kFreq10MHz);
+    const uint64_t exp30d = static_cast<uint64_t>(kDays30) * 1000000ull + 3u;
+    if (got30d != exp30d)
+    {
+        std::fprintf(stderr, "ticksToUs 30d@10MHz failed: got=%llu expected=%llu\n",
+                     static_cast<unsigned long long>(got30d), static_cast<unsigned long long>(exp30d));
+        return false;
+    }
+
+    // 100 days at 1 GHz + fractional microsecond remainder.
+    constexpr int64_t kFreq1GHz = 1000000000LL;
+    constexpr int64_t kDays100 = 86400LL * 100LL;
+    const uint64_t got100d = RawMouseInput::ticksToUs(kFreq1GHz * kDays100 + 7500LL, kFreq1GHz);
+    const uint64_t exp100d = static_cast<uint64_t>(kDays100) * 1000000ull + 7u;
+    if (got100d != exp100d)
+    {
+        std::fprintf(stderr, "ticksToUs 100d@1GHz failed: got=%llu expected=%llu\n",
+                     static_cast<unsigned long long>(got100d), static_cast<unsigned long long>(exp100d));
+        return false;
+    }
+    return true;
+}
+
+bool testConsumedLeadMonotonicityAndEviction()
+{
+    MouseDeltaRing ring;
+    const uint64_t s1 = ring.push(3, -1, 1000);
+    const uint64_t s2 = ring.push(7, -5, 2000);
+    ring.markConsumed(s2, 12, -8);
+
+    // Out-of-order older sequence must not clobber consumedLead.
+    ring.markConsumed(s1, 99, 99);
+    int64_t lx = 0;
+    int64_t ly = 0;
+    ring.consumedLead(lx, ly);
+    if (lx != 12 || ly != -8)
+    {
+        std::fprintf(stderr, "stale markConsumed overwrote consumedLead: got (%lld, %lld)\n",
+                     static_cast<long long>(lx), static_cast<long long>(ly));
+        return false;
+    }
+
+    // Same-sequence call (Draw Ahead settle) must update consumedLead while keeping consumedSnapshot.
+    ring.markConsumed(s2, 0, 0);
+    ring.consumedLead(lx, ly);
+    uint64_t cSeq = 0;
+    int64_t cx = 0;
+    int64_t cy = 0;
+    uint64_t ctx = 0;
+    uint64_t cty = 0;
+    ring.consumedTravelSnapshot(cSeq, cx, cy, ctx, cty);
+    if (lx != 0 || ly != 0 || cSeq != s2 || cx != 10 || cy != -6 || ctx != 10 || cty != 6)
+    {
+        std::fprintf(stderr,
+                     "same-seq markConsumed settle failed: lead=(%lld,%lld) seq=%llu tot=(%lld,%lld) trv=(%llu,%llu)\n",
+                     static_cast<long long>(lx), static_cast<long long>(ly), static_cast<unsigned long long>(cSeq),
+                     static_cast<long long>(cx), static_cast<long long>(cy), static_cast<unsigned long long>(ctx),
+                     static_cast<unsigned long long>(cty));
+        return false;
+    }
+
+    // Evict s2 from the ring and confirm consumedTravelSnapshot returns its saved fallback values.
+    constexpr size_t kExtra = MouseDeltaRing::kCapacity + 64u;
+    for (size_t i = 0; i < kExtra; ++i)
+        ring.push(1, 1, 3000ull + static_cast<uint64_t>(i) * 100ull);
+
+    ring.consumedTravelSnapshot(cSeq, cx, cy, ctx, cty);
+    if (cSeq != s2 || cx != 10 || cy != -6 || ctx != 10 || cty != 6)
+    {
+        std::fprintf(stderr, "evicted consumedTravelSnapshot failed: seq=%llu tot=(%lld,%lld) trv=(%llu,%llu)\n",
+                     static_cast<unsigned long long>(cSeq), static_cast<long long>(cx), static_cast<long long>(cy),
+                     static_cast<unsigned long long>(ctx), static_cast<unsigned long long>(cty));
+        return false;
+    }
+    return true;
+}
+
+bool testConcurrentProducerReaders()
+{
+    MouseDeltaRing ring;
+    std::atomic<bool> done { false };
+    std::atomic<bool> failed { false };
+    constexpr uint64_t kTotalPushes = 40000ull;
+
+    std::thread producer(
+        [&]()
+        {
+            for (uint64_t i = 1ull; i <= kTotalPushes; ++i)
+            {
+                const uint64_t seq = ring.push(1, -2, i * 100ull);
+                if ((i & 15ull) == 0ull)
+                {
+                    const int64_t lead = static_cast<int64_t>(i & 7ull);
+                    ring.markConsumed(seq, lead, -lead);
+                }
+            }
+            done.store(true, std::memory_order_release);
+        });
+
+    auto readerWork = [&]()
+    {
+        uint64_t prevTs = 0u;
+        MouseSample buf[16] {};
+        while (!done.load(std::memory_order_acquire))
+        {
+            int64_t x = 0;
+            int64_t y = 0;
+            uint64_t tx = 0;
+            uint64_t ty = 0;
+            ring.currentTotals(x, y);
+            if (y != -2 * x)
+                failed.store(true, std::memory_order_release);
+
+            ring.currentTotalsAndTravel(x, y, tx, ty);
+            if (y != -2 * x || x < 0 || tx != static_cast<uint64_t>(x) || ty != 2u * tx)
+                failed.store(true, std::memory_order_release);
+
+            const uint64_t ts = ring.latestTimestampUs();
+            if (ts != 0u && (ts < prevTs || (ts % 100ull) != 0ull))
+                failed.store(true, std::memory_order_release);
+            if (ts > prevTs)
+                prevTs = ts;
+
+            uint64_t cSeq = 0;
+            int64_t cx = 0;
+            int64_t cy = 0;
+            uint64_t ctx = 0;
+            uint64_t cty = 0;
+            ring.consumedTravelSnapshot(cSeq, cx, cy, ctx, cty);
+            if (cy != -2 * cx || cx < 0 || ctx != static_cast<uint64_t>(cx) || cty != 2u * ctx)
+                failed.store(true, std::memory_order_release);
+
+            const size_t got = ring.latestSamples(buf, 16u);
+            for (size_t i = 0; i < got; ++i)
+            {
+                if (buf[i].totalY != -2 * buf[i].totalX)
+                    failed.store(true, std::memory_order_release);
+                if (i > 0 && buf[i].timestampUs >= buf[i - 1].timestampUs)
+                    failed.store(true, std::memory_order_release);
+            }
+
+            if (ts > 500ull && ring.totalsAndTravelAt(ts - 500ull, 0u, cx, cy, ctx, cty))
+            {
+                if (cy != -2 * cx || cx < 0 || ctx != static_cast<uint64_t>(cx) || cty != 2u * ctx)
+                    failed.store(true, std::memory_order_release);
+            }
+
+            int32_t sdx = 0;
+            int32_t sdy = 0;
+            ring.sumRange(ts > 1000ull ? ts - 1000ull : 0ull, ts, sdx, sdy);
+            if (sdy != -2 * sdx)
+                failed.store(true, std::memory_order_release);
+        }
+    };
+
+    std::thread reader1(readerWork);
+    std::thread reader2(readerWork);
+    producer.join();
+    reader1.join();
+    reader2.join();
+
+    if (failed.load(std::memory_order_acquire))
+    {
+        std::fprintf(stderr, "concurrent producer/reader invariant failed\n");
+        return false;
+    }
+
+    int64_t x = 0;
+    int64_t y = 0;
+    uint64_t tx = 0;
+    uint64_t ty = 0;
+    ring.currentTotalsAndTravel(x, y, tx, ty);
+    if (x != static_cast<int64_t>(kTotalPushes) || y != -2 * static_cast<int64_t>(kTotalPushes) || tx != kTotalPushes ||
+        ty != 2ull * kTotalPushes)
+    {
+        std::fprintf(stderr, "concurrent final totals mismatch: (%lld,%lld) trv=(%llu,%llu)\n",
+                     static_cast<long long>(x), static_cast<long long>(y), static_cast<unsigned long long>(tx),
+                     static_cast<unsigned long long>(ty));
+        return false;
+    }
+    return true;
+}
+
+bool testRawMouseInputLifecycle()
+{
+    RawMouseInput input;
+    const bool started = input.start();
+    if (input.isRunning() != started)
+    {
+        std::fprintf(stderr, "RawMouseInput::isRunning mismatch after start()\n");
+        return false;
+    }
+#ifndef _WIN32
+    if (started)
+    {
+        std::fprintf(stderr, "RawMouseInput::start() should return false on non-Windows\n");
+        return false;
+    }
+#endif
+    input.stop();
+    if (input.isRunning())
+    {
+        std::fprintf(stderr, "RawMouseInput::isRunning should be false after stop()\n");
+        return false;
+    }
+    return true;
+}
+
 } // namespace
 
 int main()
@@ -207,6 +435,14 @@ int main()
     if (!testConsumedSequenceAndFloor())
         return 1;
     if (!testTravelLeadAndLatestSamples())
+        return 1;
+    if (!testTicksToUsNoOverflow())
+        return 1;
+    if (!testConsumedLeadMonotonicityAndEviction())
+        return 1;
+    if (!testConcurrentProducerReaders())
+        return 1;
+    if (!testRawMouseInputLifecycle())
         return 1;
     std::printf("test_raw_input: all tests passed\n");
     return 0;

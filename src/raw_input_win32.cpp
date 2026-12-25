@@ -25,9 +25,7 @@ uint64_t queryQpcUs()
     }();
     LARGE_INTEGER now {};
     QueryPerformanceCounter(&now);
-    if (freq.QuadPart <= 0)
-        return 0;
-    return static_cast<uint64_t>((now.QuadPart * 1000000LL) / freq.QuadPart);
+    return RawMouseInput::ticksToUs(now.QuadPart, freq.QuadPart);
 }
 
 struct ThreadContext
@@ -35,8 +33,19 @@ struct ThreadContext
     MouseDeltaRing* ring = nullptr;
     std::atomic<bool>* stopRequested = nullptr;
     HANDLE readyEvent = nullptr;
-    bool registered = false;
+    std::atomic<bool> registered { false };
+    std::atomic<uint32_t> refs { 2 };
 };
+
+void releaseThreadContext(ThreadContext* ctx)
+{
+    if (ctx && ctx->refs.fetch_sub(1, std::memory_order_acq_rel) == 1u)
+    {
+        if (ctx->readyEvent)
+            CloseHandle(ctx->readyEvent);
+        delete ctx;
+    }
+}
 
 LRESULT CALLBACK rawInputWndProc(HWND hwnd, UINT msg, WPARAM wParam, LPARAM lParam)
 {
@@ -45,8 +54,9 @@ LRESULT CALLBACK rawInputWndProc(HWND hwnd, UINT msg, WPARAM wParam, LPARAM lPar
     {
         RAWINPUT raw {};
         UINT size = sizeof(raw);
-        if (GetRawInputData(reinterpret_cast<HRAWINPUT>(lParam), RID_INPUT, &raw, &size, sizeof(RAWINPUTHEADER)) ==
-                size &&
+        const UINT bytesRead =
+            GetRawInputData(reinterpret_cast<HRAWINPUT>(lParam), RID_INPUT, &raw, &size, sizeof(RAWINPUTHEADER));
+        if (bytesRead != static_cast<UINT>(-1) && bytesRead >= sizeof(RAWINPUTHEADER) + sizeof(RAWMOUSE) &&
             raw.header.dwType == RIM_TYPEMOUSE)
         {
             if ((raw.data.mouse.usFlags & MOUSE_MOVE_ABSOLUTE) == 0 &&
@@ -68,6 +78,8 @@ LRESULT CALLBACK rawInputWndProc(HWND hwnd, UINT msg, WPARAM wParam, LPARAM lPar
 DWORD WINAPI rawInputThreadProc(LPVOID param)
 {
     auto* ctx = static_cast<ThreadContext*>(param);
+    MouseDeltaRing* ring = ctx->ring;
+    std::atomic<bool>* stopRequested = ctx->stopRequested;
     const HINSTANCE hInst = GetModuleHandleW(nullptr);
 
     WNDCLASSEXW wc {};
@@ -77,25 +89,27 @@ DWORD WINAPI rawInputThreadProc(LPVOID param)
     wc.lpszClassName = kRawInputWindowClass;
     RegisterClassExW(&wc);
 
+    bool regOk = false;
     HWND hwnd = CreateWindowExW(0, kRawInputWindowClass, L"", 0, 0, 0, 0, 0, HWND_MESSAGE, nullptr, hInst, nullptr);
     if (hwnd)
     {
-        SetWindowLongPtrW(hwnd, GWLP_USERDATA, reinterpret_cast<LONG_PTR>(ctx->ring));
+        SetWindowLongPtrW(hwnd, GWLP_USERDATA, reinterpret_cast<LONG_PTR>(ring));
         RAWINPUTDEVICE rid {};
         rid.usUsagePage = 0x01; // HID_USAGE_PAGE_GENERIC
         rid.usUsage = 0x02;     // HID_USAGE_GENERIC_MOUSE
         rid.dwFlags = RIDEV_INPUTSINK;
         rid.hwndTarget = hwnd;
-        ctx->registered = RegisterRawInputDevices(&rid, 1, sizeof(rid)) == TRUE;
+        regOk = RegisterRawInputDevices(&rid, 1, sizeof(rid)) == TRUE;
     }
 
+    ctx->registered.store(regOk, std::memory_order_release);
     if (ctx->readyEvent)
         SetEvent(ctx->readyEvent);
 
-    if (hwnd && ctx->registered)
+    if (hwnd && regOk)
     {
         MSG msg {};
-        while (!ctx->stopRequested->load(std::memory_order_acquire) && GetMessageW(&msg, nullptr, 0, 0) > 0)
+        while (!stopRequested->load(std::memory_order_acquire) && GetMessageW(&msg, nullptr, 0, 0) > 0)
         {
             TranslateMessage(&msg);
             DispatchMessageW(&msg);
@@ -112,6 +126,7 @@ DWORD WINAPI rawInputThreadProc(LPVOID param)
         DestroyWindow(hwnd);
     }
 
+    releaseThreadContext(ctx);
     return 0;
 }
 
@@ -133,37 +148,34 @@ bool RawMouseInput::start()
     ctx->ring = &ring_;
     ctx->stopRequested = &stopRequested_;
     ctx->readyEvent = CreateEventW(nullptr, TRUE, FALSE, nullptr);
+    if (!ctx->readyEvent)
+    {
+        delete ctx;
+        return false;
+    }
 
     DWORD tid = 0;
     HANDLE hThread = CreateThread(nullptr, 0, rawInputThreadProc, ctx, 0, &tid);
     if (!hThread)
     {
-        if (ctx->readyEvent)
-            CloseHandle(ctx->readyEvent);
+        CloseHandle(ctx->readyEvent);
         delete ctx;
         return false;
     }
 
-    if (ctx->readyEvent)
-    {
-        WaitForSingleObject(ctx->readyEvent, 2000);
-        CloseHandle(ctx->readyEvent);
-        ctx->readyEvent = nullptr;
-    }
+    const DWORD waitRes = WaitForSingleObject(ctx->readyEvent, 2000);
+    const bool ok = (waitRes == WAIT_OBJECT_0) && ctx->registered.load(std::memory_order_acquire);
+    releaseThreadContext(ctx);
 
-    const bool ok = ctx->registered;
     threadHandle_ = hThread;
     threadId_ = tid;
 
     if (!ok)
     {
         stop();
-        delete ctx;
         return false;
     }
 
-    // Worker does not touch ctx after signalling readyEvent.
-    delete ctx;
     running_.store(true, std::memory_order_release);
     return true;
 }
@@ -175,7 +187,7 @@ void RawMouseInput::stop()
         PostThreadMessageW(threadId_, WM_QUIT, 0, 0);
     if (threadHandle_)
     {
-        WaitForSingleObject(static_cast<HANDLE>(threadHandle_), 1000);
+        WaitForSingleObject(static_cast<HANDLE>(threadHandle_), 2000);
         CloseHandle(static_cast<HANDLE>(threadHandle_));
         threadHandle_ = nullptr;
     }
