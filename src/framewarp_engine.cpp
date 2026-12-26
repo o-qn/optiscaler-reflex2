@@ -89,6 +89,11 @@ void FrameWarpEngine::shutdown()
     latestUpscalerCam_ = CameraConstants {};
     hasUpscalerAnchor_ = false;
     upscalerAnchorUs_ = 0;
+    {
+        std::scoped_lock extLock(externalMouseMutex_);
+        externalMouse_ = ExternalMouseAnchor {};
+    }
+    lastConsumedExternalMouseUs_ = 0;
     upscalerAnchorMouseX_ = 0;
     upscalerAnchorMouseY_ = 0;
     upscalerAnchorMouseSeq_ = 0;
@@ -412,6 +417,37 @@ void FrameWarpEngine::onPresentStart(uint32_t frameId)
     hasPresentingFrameId_ = true;
 }
 
+void FrameWarpEngine::onGameMouseRead()
+{
+    int64_t mx = 0;
+    int64_t my = 0;
+    uint64_t seq = 0;
+    uint64_t tx = 0;
+    uint64_t ty = 0;
+    int64_t leadX = 0;
+    int64_t leadY = 0;
+    if (liveMouseActive_.load(std::memory_order_acquire))
+    {
+        rawInput_.ring().consumedTravelSnapshot(seq, mx, my, tx, ty);
+        rawInput_.ring().consumedLead(leadX, leadY);
+    }
+    else
+    {
+        rawInput_.ring().currentTotalsAndTravel(mx, my, tx, ty);
+        seq = rawInput_.ring().currentSeq();
+    }
+
+    const uint64_t nowUs = RawMouseInput::nowUs();
+    std::scoped_lock lock(externalMouseMutex_);
+    externalMouse_.valid = true;
+    externalMouse_.timestampUs = nowUs;
+    externalMouse_.totalX = mx + leadX;
+    externalMouse_.totalY = my + leadY;
+    externalMouse_.seq = seq;
+    externalMouse_.travelX = tx;
+    externalMouse_.travelY = ty;
+}
+
 void FrameWarpEngine::onUpscalerInputs(const UpscalerFrameInputs& in, ID3D12GraphicsCommandList* cmdList)
 {
     std::scoped_lock lock(stateMutex_);
@@ -466,7 +502,25 @@ void FrameWarpEngine::onUpscalerInputs(const UpscalerFrameInputs& in, ID3D12Grap
     uint64_t curConsumedTravelY = 0;
     int64_t curLeadX = 0;
     int64_t curLeadY = 0;
-    if (liveMouseActive_.load(std::memory_order_acquire))
+    ExternalMouseAnchor ext {};
+    {
+        std::scoped_lock extLock(externalMouseMutex_);
+        ext = externalMouse_;
+    }
+    const bool useExternalAnchor = ext.valid && nowUs >= ext.timestampUs && (nowUs - ext.timestampUs) <= 100000ull &&
+                                   ext.timestampUs > lastConsumedExternalMouseUs_;
+    uint64_t anchorTsUs = nowUs;
+    if (useExternalAnchor)
+    {
+        curConsumedX = ext.totalX;
+        curConsumedY = ext.totalY;
+        curConsumedSeq = ext.seq;
+        curConsumedTravelX = ext.travelX;
+        curConsumedTravelY = ext.travelY;
+        anchorTsUs = ext.timestampUs;
+        lastConsumedExternalMouseUs_ = ext.timestampUs;
+    }
+    else if (liveMouseActive_.load(std::memory_order_acquire))
     {
         rawInput_.ring().consumedTravelSnapshot(curConsumedSeq, curConsumedX, curConsumedY, curConsumedTravelX,
                                                 curConsumedTravelY);
@@ -507,7 +561,7 @@ void FrameWarpEngine::onUpscalerInputs(const UpscalerFrameInputs& in, ID3D12Grap
     lastUpscalerDeltaConsumedY_ = dConsumedY;
     hasPrevUpscalerMouse_ = true;
 
-    upscalerAnchorUs_ = nowUs;
+    upscalerAnchorUs_ = anchorTsUs;
     upscalerAnchorMouseX_ = curConsumedX;
     upscalerAnchorMouseY_ = curConsumedY;
     upscalerAnchorMouseSeq_ = curConsumedSeq;
@@ -639,6 +693,40 @@ void FrameWarpEngine::completePendingLatencySample(bool waitedOnPreviousFence)
         status_.turnLatencyMs = turnLatencyEmaMs_;
     }
     pendingLatSample_.valid = false;
+}
+
+void FrameWarpEngine::submitMvProbeOnly(ID3D12CommandQueue* queue, int depthSlot, int mvSlot)
+{
+    if (!initialized_ || !queue || mvSlot < 0 || !cmdList_ || !mvProbePso_ || !mvProbeRootSig_ || !auxHeap_)
+        return;
+
+    const uint32_t presentSlotIdx = static_cast<uint32_t>(presentCount_ % kPresentSlots);
+    FrameSlot& slot = slots_[presentSlotIdx];
+    if (!slot.alloc || !slot.mvProbeReadback || !slot.mvProbeMap)
+        return;
+
+    const bool needWait = (fence_ && fenceValue_ > 0ull && fence_->GetCompletedValue() < fenceValue_);
+    if (needWait && !waitForGpuFence(fenceValue_, 100u))
+        return;
+
+    completePendingLatencySample(needWait);
+    processCompletedMvProbes();
+    flushRetiredResources(false);
+
+    if (FAILED(slot.alloc->Reset()) || FAILED(cmdList_->Reset(slot.alloc, nullptr)))
+        return;
+
+    dispatchDepthExtractPass(presentSlotIdx, depthSlot);
+    const bool submitted = dispatchMvProbePass(presentSlotIdx, depthSlot, mvSlot, true);
+    if (FAILED(cmdList_->Close()) || !submitted)
+        return;
+
+    ID3D12CommandList* lists[] = { cmdList_ };
+    queue->ExecuteCommandLists(1, lists);
+    slot.fenceValue = ++fenceValue_;
+    queue->Signal(fence_, slot.fenceValue);
+    slot.mvProbeFenceValue = slot.fenceValue;
+    slot.mvProbePending = true;
 }
 
 bool FrameWarpEngine::onBeforePresent(ID3D12CommandQueue* queue, ID3D12Resource* backbuffer, uint32_t frameId)
@@ -1034,7 +1122,11 @@ bool FrameWarpEngine::onBeforePresent(ID3D12CommandQueue* queue, ID3D12Resource*
                                                       yawDeltaDeg, pitchDeltaDeg, pauseReason, reversalScale))
     {
         if (pauseReason == WarpPauseReason::CameraStillDuringMouse)
+        {
             temporalHud_.reset();
+            if (useUniversalPath && mvSlot >= 0)
+                submitMvProbeOnly(queue, depthSlot, mvSlot);
+        }
         {
             std::scoped_lock daLock(drawAheadMutex_);
             drawAheadState_.paused = true;

@@ -632,6 +632,41 @@ bool testPitchedYawCalibrationAndAnchor()
     return true;
 }
 
+bool testUniversalMenuPauseRecovery()
+{
+    CameraTracker tracker;
+    WarpConfig cfg;
+    cfg.autoSensitivity = true;
+    cfg.skipWhenCameraStill = true;
+
+    const CameraConstants cam = makeCam(1, 0.0f, 0.0f);
+    for (int i = 0; i < 6; ++i)
+        tracker.updateCalibrationFromAngles(0.0f, 0.0f, 15, 0, 15, 0, 16000);
+
+    CameraConstants target {};
+    float yawDeg = 0.0f;
+    float pitchDeg = 0.0f;
+    WarpPauseReason pause = WarpPauseReason::None;
+    if (tracker.computeTargetCameraFromAnchor(cam, cam, 15, 0, cfg, target, yawDeg, pitchDeg, pause) ||
+        pause != WarpPauseReason::CameraStillDuringMouse)
+    {
+        std::fprintf(stderr, "Expected CameraStillDuringMouse pause after still MV-probe samples (pause=%d)\n",
+                     static_cast<int>(pause));
+        return false;
+    }
+
+    // Subsequent MV probe reporting real camera motion must immediately clear the pause state.
+    tracker.updateCalibrationFromAngles(1.5f, 0.0f, 15, 0, 15, 0, 16000);
+    if (!tracker.computeTargetCameraFromAnchor(cam, cam, 15, 0, cfg, target, yawDeg, pitchDeg, pause) ||
+        pause != WarpPauseReason::None)
+    {
+        std::fprintf(stderr, "Expected CameraStillDuringMouse to clear after moving MV-probe sample (pause=%d)\n",
+                     static_cast<int>(pause));
+        return false;
+    }
+    return true;
+}
+
 } // namespace
 
 int main()
@@ -655,6 +690,8 @@ int main()
     if (!testDuplicateSimulationStartIgnored())
         return 1;
     if (!testPitchedYawCalibrationAndAnchor())
+        return 1;
+    if (!testUniversalMenuPauseRecovery())
         return 1;
     std::printf("test_camera_tracker: all tests passed\n");
     return 0;

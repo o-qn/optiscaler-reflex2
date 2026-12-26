@@ -76,6 +76,11 @@ class FrameWarpEngine
     void onSimulationStart(uint32_t frameId);
     void onPresentStart(uint32_t frameId);
 
+    // Called when a non-WM_INPUT API (e.g. DirectInput8 GetDeviceState/GetDeviceData)
+    // reads mouse input for the upcoming frame, establishing the simulation-start anchor
+    // for Universal (MV) mode when Streamline/Reflex markers are unavailable.
+    void onGameMouseRead();
+
     // Called from Streamline slSetTag / slSetTagForFrame hook.
     void onStreamlineResources(ID3D12Resource* depth, uint32_t depthW, uint32_t depthH, ID3D12Resource* hudless,
                                uint32_t hudlessW, uint32_t hudlessH, uint32_t depthState = 0, uint32_t hudlessState = 0,
@@ -221,6 +226,7 @@ class FrameWarpEngine
                                    const FgPresentPhase& fgPhase, const CameraConstants& sourceCam,
                                    ID3D12Resource*& inOutMask, uint32_t& inOutMaskW, uint32_t& inOutMaskH);
     bool dispatchMvProbePass(uint32_t presentSlotIdx, int depthSlot, int mvSlot, bool useUniversalPath);
+    void submitMvProbeOnly(ID3D12CommandQueue* queue, int depthSlot, int mvSlot);
     void dispatchMirrorPadPasses(uint32_t presentSlotIdx, uint32_t width, uint32_t height, uint32_t bbComparableFmt,
                                  float scaleX, float scaleY, ID3D12Resource* colourForWarp, bool useHudPairThisFrame,
                                  int depthSlot, ID3D12Resource* depthTex, uint32_t depthSubW, uint32_t depthSubH,
@@ -279,6 +285,19 @@ class FrameWarpEngine
     CameraConstants latestUpscalerCam_ {};
     bool hasUpscalerAnchor_ = false;
     uint64_t upscalerAnchorUs_ = 0;
+    struct ExternalMouseAnchor
+    {
+        bool valid = false;
+        uint64_t timestampUs = 0;
+        int64_t totalX = 0;
+        int64_t totalY = 0;
+        uint64_t seq = 0;
+        uint64_t travelX = 0;
+        uint64_t travelY = 0;
+    };
+    mutable std::mutex externalMouseMutex_;
+    ExternalMouseAnchor externalMouse_ {};
+    uint64_t lastConsumedExternalMouseUs_ = 0;
     int64_t upscalerAnchorMouseX_ = 0;
     int64_t upscalerAnchorMouseY_ = 0;
     uint64_t upscalerAnchorMouseSeq_ = 0;
