@@ -114,6 +114,7 @@ void FrameWarpEngine::shutdown()
     lastUpscalerDeltaConsumedX_ = 0;
     lastUpscalerDeltaConsumedY_ = 0;
     hasPrevUpscalerMouse_ = false;
+    prevUpscalerUsedExternalAnchor_ = false;
     presentingFrameId_ = 0;
     hasPresentingFrameId_ = false;
     presentCount_ = 0;
@@ -437,6 +438,10 @@ void FrameWarpEngine::onGameMouseRead()
         seq = rawInput_.ring().currentSeq();
     }
 
+    int64_t arrivedX = 0;
+    int64_t arrivedY = 0;
+    rawInput_.ring().currentTotals(arrivedX, arrivedY);
+
     const uint64_t nowUs = RawMouseInput::nowUs();
     std::scoped_lock lock(externalMouseMutex_);
     externalMouse_.valid = true;
@@ -446,6 +451,8 @@ void FrameWarpEngine::onGameMouseRead()
     externalMouse_.seq = seq;
     externalMouse_.travelX = tx;
     externalMouse_.travelY = ty;
+    externalMouse_.arrivedX = arrivedX;
+    externalMouse_.arrivedY = arrivedY;
 }
 
 void FrameWarpEngine::onUpscalerInputs(const UpscalerFrameInputs& in, ID3D12GraphicsCommandList* cmdList)
@@ -537,26 +544,35 @@ void FrameWarpEngine::onUpscalerInputs(const UpscalerFrameInputs& in, ID3D12Grap
 
     int64_t curArrivedX = 0;
     int64_t curArrivedY = 0;
-    rawInput_.ring().currentTotals(curArrivedX, curArrivedY);
+    if (useExternalAnchor)
+    {
+        curArrivedX = ext.arrivedX;
+        curArrivedY = ext.arrivedY;
+    }
+    else
+    {
+        rawInput_.ring().currentTotals(curArrivedX, curArrivedY);
+    }
 
     int32_t dConsumedX = 0;
     int32_t dConsumedY = 0;
     int32_t dArrivedX = 0;
     int32_t dArrivedY = 0;
     uint64_t dtUs = 0;
-    if (hasPrevUpscalerMouse_)
+    if (hasPrevUpscalerMouse_ && useExternalAnchor == prevUpscalerUsedExternalAnchor_)
     {
         dConsumedX = static_cast<int32_t>(curConsumedX - prevUpscalerConsumedX_);
         dConsumedY = static_cast<int32_t>(curConsumedY - prevUpscalerConsumedY_);
         dArrivedX = static_cast<int32_t>(curArrivedX - prevUpscalerArrivedX_);
         dArrivedY = static_cast<int32_t>(curArrivedY - prevUpscalerArrivedY_);
-        dtUs = (nowUs > prevUpscalerTsUs_) ? (nowUs - prevUpscalerTsUs_) : 0ull;
+        dtUs = (anchorTsUs > prevUpscalerTsUs_) ? (anchorTsUs - prevUpscalerTsUs_) : 0ull;
     }
     prevUpscalerConsumedX_ = curConsumedX;
     prevUpscalerConsumedY_ = curConsumedY;
     prevUpscalerArrivedX_ = curArrivedX;
     prevUpscalerArrivedY_ = curArrivedY;
-    prevUpscalerTsUs_ = nowUs;
+    prevUpscalerTsUs_ = anchorTsUs;
+    prevUpscalerUsedExternalAnchor_ = useExternalAnchor;
     lastUpscalerDeltaConsumedX_ = dConsumedX;
     lastUpscalerDeltaConsumedY_ = dConsumedY;
     hasPrevUpscalerMouse_ = true;
@@ -697,7 +713,8 @@ void FrameWarpEngine::completePendingLatencySample(bool waitedOnPreviousFence)
 
 void FrameWarpEngine::submitMvProbeOnly(ID3D12CommandQueue* queue, int depthSlot, int mvSlot)
 {
-    if (!initialized_ || !queue || mvSlot < 0 || !cmdList_ || !mvProbePso_ || !mvProbeRootSig_ || !auxHeap_)
+    if (!initialized_ || !queue || mvSlot < 0 || mvRing_[mvSlot].probed || !cmdList_ || !mvProbePso_ ||
+        !mvProbeRootSig_ || !auxHeap_)
         return;
 
     const uint32_t presentSlotIdx = static_cast<uint32_t>(presentCount_ % kPresentSlots);
@@ -727,6 +744,7 @@ void FrameWarpEngine::submitMvProbeOnly(ID3D12CommandQueue* queue, int depthSlot
     queue->Signal(fence_, slot.fenceValue);
     slot.mvProbeFenceValue = slot.fenceValue;
     slot.mvProbePending = true;
+    mvRing_[mvSlot].probed = true;
 }
 
 bool FrameWarpEngine::onBeforePresent(ID3D12CommandQueue* queue, ID3D12Resource* backbuffer, uint32_t frameId)
@@ -1423,6 +1441,8 @@ bool FrameWarpEngine::onBeforePresent(ID3D12CommandQueue* queue, ID3D12Resource*
     {
         slot.mvProbeFenceValue = slot.fenceValue;
         slot.mvProbePending = true;
+        if (mvSlot >= 0)
+            mvRing_[mvSlot].probed = true;
     }
 
     if (!evalOk)

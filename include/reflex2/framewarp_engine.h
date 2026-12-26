@@ -176,6 +176,7 @@ class FrameWarpEngine
         int32_t deltaArrivedY = 0;
         uint64_t dtUs = 0;
         bool valid = false;
+        bool probed = false;
     };
 
     struct RetiredResource
@@ -294,6 +295,8 @@ class FrameWarpEngine
         uint64_t seq = 0;
         uint64_t travelX = 0;
         uint64_t travelY = 0;
+        int64_t arrivedX = 0;
+        int64_t arrivedY = 0;
     };
     mutable std::mutex externalMouseMutex_;
     ExternalMouseAnchor externalMouse_ {};
@@ -311,6 +314,7 @@ class FrameWarpEngine
     int32_t lastUpscalerDeltaConsumedX_ = 0;
     int32_t lastUpscalerDeltaConsumedY_ = 0;
     bool hasPrevUpscalerMouse_ = false;
+    bool prevUpscalerUsedExternalAnchor_ = false;
 
     uint32_t presentingFrameId_ = 0;
     bool hasPresentingFrameId_ = false;
