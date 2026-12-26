@@ -522,8 +522,8 @@ void FrameWarpEngine::dispatchCharacterMaskPass(uint32_t presentSlotIdx, uint32_
 bool FrameWarpEngine::dispatchMvProbePass(uint32_t presentSlotIdx, int depthSlot, int mvSlot, bool useUniversalPath)
 {
     FrameSlot& slot = slots_[presentSlotIdx];
-    if (!useUniversalPath || mvSlot < 0 || !mvProbePso_ || !mvProbeRootSig_ || !auxHeap_ || !slot.mvProbeReadback ||
-        !slot.mvProbeMap || !ensureMvProbeTexture())
+    if (!useUniversalPath || mvSlot < 0 || mvRing_[mvSlot].probed || !mvProbePso_ || !mvProbeRootSig_ || !auxHeap_ ||
+        !slot.mvProbeReadback || !slot.mvProbeMap || !ensureMvProbeTexture())
     {
         return false;
     }

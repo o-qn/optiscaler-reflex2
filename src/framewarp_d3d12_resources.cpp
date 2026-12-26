@@ -1006,6 +1006,7 @@ void FrameWarpEngine::snapshotMvOnCmdList(ID3D12GraphicsCommandList* cmdList, co
     entry.deltaArrivedY = dArrivedY;
     entry.dtUs = dtUs;
     entry.valid = true;
+    entry.probed = false;
 }
 
 void FrameWarpEngine::snapshotDepthOnCmdList(ID3D12GraphicsCommandList* cmdList, uint32_t frameId, ID3D12Resource* src,
