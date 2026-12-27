@@ -603,6 +603,9 @@ void FrameWarpEngine::onStreamlineResources(ID3D12Resource* depth, uint32_t dept
                                             uint32_t hudlessLifecycle)
 {
     std::scoped_lock lock(stateMutex_);
+    if (!initialized_ || !config_.enabled)
+        return;
+
     uint32_t snapFrameId = frameId;
     if (snapFrameId == 0u)
     {
@@ -634,7 +637,7 @@ void FrameWarpEngine::onStreamlineResources(ID3D12Resource* depth, uint32_t dept
         hasTaggedHudlessFrameId_ = (snapFrameId != 0u);
     }
 
-    if (!initialized_ || !config_.enabled || !cmdList || snapFrameId == 0u)
+    if (!cmdList || snapFrameId == 0u)
         return;
 
     if (depth)
@@ -799,6 +802,10 @@ bool FrameWarpEngine::onBeforePresent(ID3D12CommandQueue* queue, ID3D12Resource*
             }
         }
         temporalHud_.reset();
+        setTaggedResource(taggedDepth_, nullptr);
+        setTaggedResource(taggedHudless_, nullptr);
+        hasTaggedDepthFrameId_ = false;
+        hasTaggedHudlessFrameId_ = false;
         {
             std::scoped_lock daLock(drawAheadMutex_);
             drawAheadState_.paused = true;
