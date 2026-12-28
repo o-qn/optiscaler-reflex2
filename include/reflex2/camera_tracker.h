@@ -16,6 +16,7 @@ class CameraTracker
     static constexpr size_t kSimStartRingSize = 64;
     static constexpr size_t kCalibWindowSize = 15;
     static constexpr size_t kPivotWindowSize = 25;
+    static constexpr uint32_t kWorldUpConfirmFrames = 3;
     static constexpr int kTrustOn = 3;
     static constexpr int kTrustMax = 12;
     static constexpr int kTrustCut = 3;
@@ -126,9 +127,14 @@ class CameraTracker
     size_t pivotNext_ = 0;
     size_t pivotCount_ = 0;
     float pivotMeters_ = 0.0f;
+    uint32_t pivotStationaryFrames_ = 0;
 
     Vec3 worldUpHint_ {};
     bool hasWorldUpHint_ = false;
+    uint32_t worldUpVotesY_ = 0;
+    uint32_t worldUpVotesZ_ = 0;
+    uint32_t lastWorldUpFrameId_ = 0;
+    bool hasLastWorldUpFrameId_ = false;
 
     uint32_t stillMouseFrames_ = 0;
     float stillMouseAccum_ = 0.0f;

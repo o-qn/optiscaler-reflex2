@@ -293,6 +293,134 @@ bool testConsumedLeadMonotonicityAndEviction()
     return true;
 }
 
+bool testEvictedMarkConsumedDoesNotCacheFutureTotals()
+{
+    // Case 1: valid fallback exists for s1, then s2 is evicted before markConsumed(s2).
+    {
+        MouseDeltaRing ring;
+        const uint64_t s1 = ring.push(5, -2, 1000);
+        const uint64_t s2 = ring.push(9, 4, 2000);
+        ring.markConsumed(s1, 3, -1);
+
+        constexpr size_t kExtra = MouseDeltaRing::kCapacity + 128u;
+        for (size_t i = 0; i < kExtra; ++i)
+            ring.push(1, -2, 3000ull + static_cast<uint64_t>(i) * 100ull);
+
+        ring.markConsumed(s2, 7, -3);
+
+        uint64_t cSeq = 0;
+        int64_t cx = 0;
+        int64_t cy = 0;
+        uint64_t ctx = 0;
+        uint64_t cty = 0;
+        ring.consumedTravelSnapshot(cSeq, cx, cy, ctx, cty);
+        if (cSeq != s1 || cx != 5 || cy != -2 || ctx != 5 || cty != 2)
+        {
+            std::fprintf(stderr,
+                         "evicted markConsumed cached future totals: seq=%llu tot=(%lld,%lld) trv=(%llu,%llu)\n",
+                         static_cast<unsigned long long>(cSeq), static_cast<long long>(cx), static_cast<long long>(cy),
+                         static_cast<unsigned long long>(ctx), static_cast<unsigned long long>(cty));
+            return false;
+        }
+    }
+
+    // Case 2: no prior fallback exists; markConsumed on an evicted seq must stay zeroed.
+    {
+        MouseDeltaRing ring;
+        const uint64_t s1 = ring.push(4, -8, 1000);
+        constexpr size_t kExtra = MouseDeltaRing::kCapacity + 64u;
+        for (size_t i = 0; i < kExtra; ++i)
+            ring.push(1, -2, 2000ull + static_cast<uint64_t>(i) * 100ull);
+
+        ring.markConsumed(s1, 2, -2);
+        uint64_t cSeq = 99;
+        int64_t cx = 99;
+        int64_t cy = 99;
+        uint64_t ctx = 99;
+        uint64_t cty = 99;
+        ring.consumedTravelSnapshot(cSeq, cx, cy, ctx, cty);
+        if (cSeq != 0 || cx != 0 || cy != 0 || ctx != 0 || cty != 0)
+        {
+            std::fprintf(stderr, "evicted first markConsumed leaked totals: seq=%llu tot=(%lld,%lld)\n",
+                         static_cast<unsigned long long>(cSeq), static_cast<long long>(cx), static_cast<long long>(cy));
+            return false;
+        }
+    }
+    return true;
+}
+
+bool testConcurrentMarkConsumedAndReaders()
+{
+    MouseDeltaRing ring;
+    std::atomic<bool> done { false };
+    std::atomic<bool> failed { false };
+    constexpr uint64_t kTotalPushes = 30000ull;
+
+    std::thread producer(
+        [&]()
+        {
+            for (uint64_t i = 1ull; i <= kTotalPushes; ++i)
+                ring.push(1, -2, i * 100ull);
+            done.store(true, std::memory_order_release);
+        });
+
+    auto consumerWork = [&](uint64_t stride)
+    {
+        while (!done.load(std::memory_order_acquire))
+        {
+            const uint64_t cur = ring.currentSeq();
+            if (cur == 0)
+                continue;
+            const uint64_t target = (cur > stride) ? (cur - stride) : cur;
+            const int64_t lead = static_cast<int64_t>(target & 15ull);
+            ring.markConsumed(target, lead, -lead);
+            if (target > 50u)
+                ring.markConsumed(target - 50u, 999, 999);
+        }
+    };
+
+    auto readerWork = [&]()
+    {
+        uint64_t prevSeq = 0;
+        while (!done.load(std::memory_order_acquire))
+        {
+            uint64_t cSeq = 0;
+            int64_t cx = 0;
+            int64_t cy = 0;
+            uint64_t ctx = 0;
+            uint64_t cty = 0;
+            ring.consumedTravelSnapshot(cSeq, cx, cy, ctx, cty);
+            if (cSeq < prevSeq || cy != -2 * cx || cx < 0 || ctx != static_cast<uint64_t>(cx) || cty != 2u * ctx)
+                failed.store(true, std::memory_order_release);
+            if (cSeq > prevSeq)
+                prevSeq = cSeq;
+
+            int64_t lx = 0;
+            int64_t ly = 0;
+            ring.consumedLead(lx, ly);
+            if (ly != -lx)
+                failed.store(true, std::memory_order_release);
+        }
+    };
+
+    std::thread consumer1(consumerWork, 0u);
+    std::thread consumer2(consumerWork, 4096u);
+    std::thread reader1(readerWork);
+    std::thread reader2(readerWork);
+    producer.join();
+    consumer1.join();
+    consumer2.join();
+    reader1.join();
+    reader2.join();
+
+    if (failed.load(std::memory_order_acquire))
+    {
+        std::fprintf(stderr, "concurrent markConsumed/reader invariant failed\n");
+        return false;
+    }
+    return true;
+}
+
 bool testConcurrentProducerReaders()
 {
     MouseDeltaRing ring;
@@ -439,6 +567,10 @@ int main()
     if (!testTicksToUsNoOverflow())
         return 1;
     if (!testConsumedLeadMonotonicityAndEviction())
+        return 1;
+    if (!testEvictedMarkConsumedDoesNotCacheFutureTotals())
+        return 1;
+    if (!testConcurrentMarkConsumedAndReaders())
         return 1;
     if (!testConcurrentProducerReaders())
         return 1;

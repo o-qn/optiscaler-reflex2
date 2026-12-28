@@ -250,6 +250,13 @@ bool inferWorldUp(const Vec3& right, const Vec3& up, Vec3& outWorldUp, const Vec
     }
     if (zCand && yCand)
     {
+        // A single steep-pitched frame cannot distinguish Y-up from Z-up (e.g. Y-up pitched -60 deg
+        // facing +Z vs Z-up pitched +30 deg facing -Y). Keep local-frame fallback until a hint is confirmed.
+        if (std::min(u0.y, u0.z) > 0.25f)
+        {
+            outWorldUp = u0;
+            return false;
+        }
         outWorldUp = (u0.z > u0.y) ? Vec3 { 0.0f, 0.0f, 1.0f } : Vec3 { 0.0f, 1.0f, 0.0f };
         return true;
     }
