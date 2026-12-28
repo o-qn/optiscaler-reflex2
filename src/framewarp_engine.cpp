@@ -1709,16 +1709,11 @@ bool FrameWarpEngine::onBeforePresent(ID3D12CommandQueue* queue, ID3D12Resource*
         return false;
     }
 
-    // Use camera-centered worldToView (pos = {0, 0, 0}) for the rendered camera to preserve FP32
-    // precision in large worlds (e.g. Night City), and orbit the target eye around the 3rd-person pivot.
+    // Use camera-centered worldToView (pos = {0, 0, 0}) for both rendered and target
+    // to preserve FP32 precision in large worlds (e.g. Night City) and avoid translation erosion.
     const Vec3 zeroPos { 0.0f, 0.0f, 0.0f };
-    const float orbitMeters =
-        (cameraTracker_.pivotSampleCount() >= 5u && cameraTracker_.estimatedPivotDistance() > 0.35f)
-            ? cameraTracker_.estimatedPivotDistance()
-            : 0.0f;
     const Mat4 centeredRenderedW2V = math::buildWorldToView(zeroPos, sourceCam.right, sourceCam.up, sourceCam.fwd);
-    Vec3 targetEyeOffset = math::computeOrbitEyeOffset(sourceCam.fwd, targetCam.fwd, orbitMeters);
-    Mat4 centeredTargetW2V = math::buildWorldToView(targetEyeOffset, targetCam.right, targetCam.up, targetCam.fwd);
+    Mat4 centeredTargetW2V = math::buildWorldToView(zeroPos, targetCam.right, targetCam.up, targetCam.fwd);
     Mat4 targetProj = math::applyProjectionZoom(targetCam.viewToClip, config_.overscanZoomIn, config_.debugZoomOut);
 
     float matrixPayload[32] {};
@@ -2013,8 +2008,7 @@ bool FrameWarpEngine::onBeforePresent(ID3D12CommandQueue* queue, ID3D12Resource*
     if (cameraTracker_.computeTargetCameraFromAnchor(sourceCam, anchorCam, anchorDx, anchorDy, config_, targetCam,
                                                      yawDeltaDeg, pitchDeltaDeg, pauseReason))
     {
-        targetEyeOffset = math::computeOrbitEyeOffset(sourceCam.fwd, targetCam.fwd, orbitMeters);
-        centeredTargetW2V = math::buildWorldToView(targetEyeOffset, targetCam.right, targetCam.up, targetCam.fwd);
+        centeredTargetW2V = math::buildWorldToView(zeroPos, targetCam.right, targetCam.up, targetCam.fwd);
         targetProj = math::applyProjectionZoom(targetCam.viewToClip, config_.overscanZoomIn, config_.debugZoomOut);
         math::buildLatewarpMatrixBuffer(matrixPayload, centeredTargetW2V, targetProj, centeredRenderedW2V,
                                         sourceCam.viewToClip);
