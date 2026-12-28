@@ -94,12 +94,16 @@ class FrameWarpEngine
     struct DepthSnapshot
     {
         ID3D12Resource* tex = nullptr;
+        ID3D12Resource* rawTex = nullptr;
         uint32_t width = 0;
         uint32_t height = 0;
         uint32_t format = 0;
+        uint32_t rawFormat = 0;
+        uint32_t rawSrvFormat = 0;
         uint32_t frameId = 0;
         uint32_t depthW = 0;
         uint32_t depthH = 0;
+        bool needsExtract = false;
         bool valid = false;
     };
 
@@ -121,10 +125,12 @@ class FrameWarpEngine
     };
 
     bool ensureCommandObjects();
+    bool waitForGpuFence(uint64_t targetFence, uint32_t timeoutMs);
     bool ensureTextures(uint32_t width, uint32_t height, uint32_t dxgiFormat);
     bool ensureGunMaskTexture(uint32_t width, uint32_t height);
     bool ensureEdgeBlurTexture(uint32_t width, uint32_t height, uint32_t dxgiFormat);
-    bool ensureDepthSnapshot(uint32_t slot, uint32_t width, uint32_t height, uint32_t readableFormat, uint32_t flags);
+    bool ensureDepthSnapshot(uint32_t slot, uint32_t width, uint32_t height, uint32_t readableFormat, uint32_t flags,
+                             bool needsExtract = false, uint32_t rawFormat = 0, uint32_t rawSrvFormat = 0);
     bool ensureHudlessSnapshot(uint32_t slot, uint32_t width, uint32_t height, uint32_t rawFormat);
     void snapshotDepthOnCmdList(ID3D12GraphicsCommandList* cmdList, uint32_t frameId, ID3D12Resource* src,
                                 uint32_t srcW, uint32_t srcH, uint32_t srcState);
@@ -134,6 +140,7 @@ class FrameWarpEngine
     void updateAuxColorDescriptors(uint32_t slot);
     void updateAuxUnhudDescriptors();
     void updateAuxMaskDescriptors(uint32_t slot);
+    void updateAuxDepthExtractDescriptors(uint32_t slot);
     void updateAuxEdgeBlurDescriptors();
     void rebuildAllAuxDescriptors();
     void setTaggedResource(ID3D12Resource*& slot, ID3D12Resource* incoming);
@@ -153,9 +160,14 @@ class FrameWarpEngine
     CameraConstants prevCalibCam_ {};
     bool hasPrevCalibCam_ = false;
     uint64_t prevCalibTimestampUs_ = 0;
+    bool hasSeenStreamlineCam_ = false;
+    uint64_t lastStreamlineCamUs_ = 0;
+    bool hasSeenStreamlineDepth_ = false;
+    uint64_t lastStreamlineDepthUs_ = 0;
 
     uint32_t presentingFrameId_ = 0;
     bool hasPresentingFrameId_ = false;
+    uint64_t lastPresentStartUs_ = 0;
     uint64_t presentCount_ = 0;
 
     ID3D12Resource* taggedDepth_ = nullptr;
@@ -204,6 +216,8 @@ class FrameWarpEngine
     ID3D12PipelineState* fgUnhudPso_ = nullptr;
     ID3D12RootSignature* edgeBlurRootSig_ = nullptr;
     ID3D12PipelineState* edgeBlurPso_ = nullptr;
+    ID3D12RootSignature* depthExtractRootSig_ = nullptr;
+    ID3D12PipelineState* depthExtractPso_ = nullptr;
     ID3D12DescriptorHeap* auxHeap_ = nullptr;
 
     bool uiMaskInSrvState_ = false;
@@ -233,7 +247,7 @@ class FrameWarpEngine
     float gpuQueueEmaMs_ = 0.0f;
     std::atomic<bool> hostFgActive_ { false };
     std::atomic<bool> liveMouseActive_ { false };
-    bool initialized_ = false;
+    std::atomic<bool> initialized_ { false };
 };
 
 } // namespace reflex2

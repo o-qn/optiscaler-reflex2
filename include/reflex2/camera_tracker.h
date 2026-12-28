@@ -70,6 +70,11 @@ class CameraTracker
         float perCount = 0.0f; // signed degrees per mouse count
         bool known = false;
         int trust = 0;
+        float easingResidualDeg = 0.0f;
+        int32_t stretchCounts = 0;
+        int32_t stretchTravel = 0;
+        float stretchAngleDeg = 0.0f;
+        uint32_t stretchFrames = 0;
     };
 
     struct SimStartEntry
@@ -84,6 +89,7 @@ class CameraTracker
     };
 
     static void updateAxis(AxisCalib& axis, int32_t counts, float angleDeg);
+    void updateWorldUpHintLocked(const CameraConstants& cam);
 
     mutable std::mutex mutex_;
     std::array<CameraConstants, kRingSize> ring_ {};
@@ -96,6 +102,9 @@ class CameraTracker
 
     AxisCalib yawAxis_ {};
     AxisCalib pitchAxis_ {};
+
+    Vec3 worldUpHint_ {};
+    bool hasWorldUpHint_ = false;
 
     uint32_t stillMouseStreak_ = 0;
     bool cameraStillDuringMouse_ = false;
