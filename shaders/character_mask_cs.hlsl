@@ -176,23 +176,20 @@ void main(uint3 dtid : SV_DispatchThreadID, uint3 gid : SV_GroupID, uint3 tid : 
     const float invH = 1.0f / max(float(OutH), 1.0f);
     const float2 minOffset = (float2(int2(gid.xy * 16u) - rad) + 0.5f - 0.5f * outSize) * invH;
     const float2 maxOffset = (float2(int2(gid.xy * 16u) + 15 + rad) + 0.5f - 0.5f * outSize) * invH;
-    if (maxOffset.x < -0.67f || minOffset.x > 0.67f || maxOffset.y < -0.42f)
-    {
-        if (dtid.x >= OutW || dtid.y >= OutH)
-            return;
-        OutMaskTex[dtid.xy] = loadExistingMask(dtid.xy);
-        return;
-    }
+    const bool groupOutsideRoi = (maxOffset.x < -0.67f) || (minOffset.x > 0.67f) || (maxOffset.y < -0.42f);
 
     const int2 maxO = int2(int(OutW) - 1, int(OutH) - 1);
     const uint tileDim = 16u + 2u * uint(rad);
     const uint tileCount = tileDim * tileDim;
-    for (uint i = gi; i < tileCount; i += 256u)
+    if (!groupOutsideRoi)
     {
-        const int2 k = int2(int(i % tileDim), int(i / tileDim));
-        const int2 rawP = int2(gid.xy * 16u) + k - rad;
-        const bool inBounds = all(rawP >= int2(0, 0)) && all(rawP <= maxO);
-        s_tile[k.y][k.x] = inBounds ? classify(rawP) : 0u;
+        for (uint i = gi; i < tileCount; i += 256u)
+        {
+            const int2 k = int2(int(i % tileDim), int(i / tileDim));
+            const int2 rawP = int2(gid.xy * 16u) + k - rad;
+            const bool inBounds = all(rawP >= int2(0, 0)) && all(rawP <= maxO);
+            s_tile[k.y][k.x] = inBounds ? classify(rawP) : 0u;
+        }
     }
     GroupMemoryBarrierWithGroupSync();
 
@@ -200,17 +197,14 @@ void main(uint3 dtid : SV_DispatchThreadID, uint3 gid : SV_GroupID, uint3 tid : 
         return;
 
     uint keep = 0u;
-    for (int oy = -rad; oy <= rad && keep == 0u; ++oy)
+    if (!groupOutsideRoi)
     {
-        for (int ox = -rad; ox <= rad; ++ox)
-            keep |= s_tile[int(tid.y) + rad + oy][int(tid.x) + rad + ox];
+        for (int oy = -rad; oy <= rad && keep == 0u; ++oy)
+        {
+            for (int ox = -rad; ox <= rad; ++ox)
+                keep |= s_tile[int(tid.y) + rad + oy][int(tid.x) + rad + ox];
+        }
     }
 
-    if (keep == 0u)
-    {
-        OutMaskTex[dtid.xy] = loadExistingMask(dtid.xy);
-        return;
-    }
-
-    OutMaskTex[dtid.xy] = 1.0f;
+    OutMaskTex[dtid.xy] = (keep != 0u) ? 1.0f : loadExistingMask(dtid.xy);
 }
