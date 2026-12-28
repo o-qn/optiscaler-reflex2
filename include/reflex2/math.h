@@ -29,6 +29,9 @@ void mat4TransformRowVec4(const float v[4], const Mat4& m, float out[4]);
 // Builds row-major row-vector WorldToView from camera position and basis vectors.
 Mat4 buildWorldToView(const Vec3& pos, const Vec3& right, const Vec3& up, const Vec3& fwd);
 
+// Computes the camera eye offset required to orbit around a pivot located orbitMeters ahead of sourceFwd.
+Vec3 computeOrbitEyeOffset(const Vec3& sourceFwd, const Vec3& targetFwd, float orbitMeters);
+
 // Infers a canonical world-up axis ({0, 1, 0} or {0, 0, 1}) for a non-rolled camera basis.
 // Returns false when the camera is rolled/inverted (outWorldUp falls back to normalized up).
 bool inferWorldUp(const Vec3& right, const Vec3& up, Vec3& outWorldUp, const Vec3* worldUpHint = nullptr);

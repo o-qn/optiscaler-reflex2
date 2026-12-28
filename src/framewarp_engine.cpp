@@ -1,5 +1,6 @@
 #include "reflex2/framewarp_engine.h"
 
+#include "reflex2/depth_extract_cs_bytecode.h"
 #include "reflex2/edge_blur_cs_bytecode.h"
 #include "reflex2/fg_apart_cs_bytecode.h"
 #include "reflex2/fg_unhud_cs_bytecode.h"
@@ -21,18 +22,20 @@ namespace
 
 constexpr uint32_t kResourceLifecycleValidUntilPresent = 1u;
 
-// Descriptor layout inside auxHeap_ (38 descriptors total):
-//   [0..11]  (4 x 3): COVER     for hudlessRing_[s] (colourCopy_, hudlessRing_[s], uiColorAlphaTex_)
-//   [12..23] (4 x 3): APART     for hudlessRing_[s] (colourCopy_, hudlessRing_[s], fgApartTex_)
-//   [24..26] (1 x 3): UNHUD                         (colourCopy_, fgApartTex_, fgSceneTex_)
-//   [27..34] (4 x 2): MASK      for depthRing_[s]   (depthRing_[s], noWarpMaskTex_)
-//   [35..37] (1 x 3): EDGE_BLUR                     (outputTex_, uiColorAlphaTex_, edgeBlurTex_)
+// Descriptor layout inside auxHeap_ (46 descriptors total):
+//   [0..11]  (4 x 3): COVER         for hudlessRing_[s] (colourCopy_, hudlessRing_[s], uiColorAlphaTex_)
+//   [12..23] (4 x 3): APART         for hudlessRing_[s] (colourCopy_, hudlessRing_[s], fgApartTex_)
+//   [24..26] (1 x 3): UNHUD                             (colourCopy_, fgApartTex_, fgSceneTex_)
+//   [27..34] (4 x 2): MASK          for depthRing_[s]   (depthRing_[s], noWarpMaskTex_)
+//   [35..37] (1 x 3): EDGE_BLUR                         (outputTex_, uiColorAlphaTex_, edgeBlurTex_)
+//   [38..45] (4 x 2): DEPTH_EXTRACT for depthRing_[s]   (rawTex plane0 SRV, tex R32F UAV)
 constexpr uint32_t kCoverBaseDesc = 0u;
 constexpr uint32_t kApartBaseDesc = 12u;
 constexpr uint32_t kUnhudBaseDesc = 24u;
 constexpr uint32_t kMaskBaseDesc = 27u;
 constexpr uint32_t kEdgeBlurBaseDesc = 35u;
-constexpr uint32_t kAuxHeapDescriptors = 38u;
+constexpr uint32_t kDepthExtractBaseDesc = 38u;
+constexpr uint32_t kAuxHeapDescriptors = 46u;
 
 template <typename T> void safeRelease(T*& ptr)
 {
@@ -43,8 +46,8 @@ template <typename T> void safeRelease(T*& ptr)
     }
 }
 
-void pushTransition(ID3D12GraphicsCommandList* cmdList, ID3D12Resource* res, D3D12_RESOURCE_STATES before,
-                    D3D12_RESOURCE_STATES after)
+void pushTransitionSubresource(ID3D12GraphicsCommandList* cmdList, ID3D12Resource* res, UINT subresource,
+                               D3D12_RESOURCE_STATES before, D3D12_RESOURCE_STATES after)
 {
     if (!cmdList || !res || before == after)
         return;
@@ -52,10 +55,16 @@ void pushTransition(ID3D12GraphicsCommandList* cmdList, ID3D12Resource* res, D3D
     b.Type = D3D12_RESOURCE_BARRIER_TYPE_TRANSITION;
     b.Flags = D3D12_RESOURCE_BARRIER_FLAG_NONE;
     b.Transition.pResource = res;
-    b.Transition.Subresource = D3D12_RESOURCE_BARRIER_ALL_SUBRESOURCES;
+    b.Transition.Subresource = subresource;
     b.Transition.StateBefore = before;
     b.Transition.StateAfter = after;
     cmdList->ResourceBarrier(1, &b);
+}
+
+void pushTransition(ID3D12GraphicsCommandList* cmdList, ID3D12Resource* res, D3D12_RESOURCE_STATES before,
+                    D3D12_RESOURCE_STATES after)
+{
+    pushTransitionSubresource(cmdList, res, D3D12_RESOURCE_BARRIER_ALL_SUBRESOURCES, before, after);
 }
 
 D3D12_HEAP_PROPERTIES makeHeapProps(D3D12_HEAP_TYPE type)
@@ -104,6 +113,29 @@ DXGI_FORMAT makeReadableColorFormat(DXGI_FORMAT fmt)
         return DXGI_FORMAT_R16G16B16A16_FLOAT;
     default:
         return fmt;
+    }
+}
+
+bool classifyPackedDepthStencil(DXGI_FORMAT fmt, DXGI_FORMAT& outRawFormat, DXGI_FORMAT& outRawSrvFormat)
+{
+    switch (fmt)
+    {
+    case DXGI_FORMAT_R32G8X24_TYPELESS:
+    case DXGI_FORMAT_D32_FLOAT_S8X24_UINT:
+    case DXGI_FORMAT_R32_FLOAT_X8X24_TYPELESS:
+    case DXGI_FORMAT_X32_TYPELESS_G8X24_UINT:
+        outRawFormat = DXGI_FORMAT_R32G8X24_TYPELESS;
+        outRawSrvFormat = DXGI_FORMAT_R32_FLOAT_X8X24_TYPELESS;
+        return true;
+    case DXGI_FORMAT_R24G8_TYPELESS:
+    case DXGI_FORMAT_D24_UNORM_S8_UINT:
+    case DXGI_FORMAT_R24_UNORM_X8_TYPELESS:
+    case DXGI_FORMAT_X24_TYPELESS_G8_UINT:
+        outRawFormat = DXGI_FORMAT_R24G8_TYPELESS;
+        outRawSrvFormat = DXGI_FORMAT_R24_UNORM_X8_TYPELESS;
+        return true;
+    default:
+        return false;
     }
 }
 
@@ -671,7 +703,7 @@ bool FrameWarpEngine::ensureCommandObjects()
 
 bool FrameWarpEngine::ensureAuxPipelines()
 {
-    if (auxHeap_ && hudCoverPso_ && gunMaskPso_ && fgApartPso_ && fgUnhudPso_ && edgeBlurPso_)
+    if (auxHeap_ && hudCoverPso_ && gunMaskPso_ && fgApartPso_ && fgUnhudPso_ && edgeBlurPso_ && depthExtractPso_)
         return true;
 
     HMODULE d3d12Mod = GetModuleHandleW(L"d3d12.dll");
@@ -705,6 +737,11 @@ bool FrameWarpEngine::ensureAuxPipelines()
     {
         createEdgeBlurPass(device_, serializeRootSig, kEdgeBlurCsBytecode, sizeof(kEdgeBlurCsBytecode),
                            edgeBlurRootSig_, edgeBlurPso_);
+    }
+    if (!depthExtractPso_)
+    {
+        createComputePass(device_, serializeRootSig, 1u, kDepthExtractCsBytecode, sizeof(kDepthExtractCsBytecode),
+                          depthExtractRootSig_, depthExtractPso_);
     }
 
     if (!auxHeap_)
@@ -856,6 +893,34 @@ void FrameWarpEngine::updateAuxMaskDescriptors(uint32_t slot)
     }
 }
 
+void FrameWarpEngine::updateAuxDepthExtractDescriptors(uint32_t slot)
+{
+    if (!device_ || !auxHeap_ || slot >= kSnapshotSlots)
+        return;
+
+    const DepthSnapshot& d = depthRing_[slot];
+    if (!d.needsExtract || !d.rawTex || !d.tex || d.rawSrvFormat == 0u)
+        return;
+
+    const UINT inc = device_->GetDescriptorHandleIncrementSize(D3D12_DESCRIPTOR_HEAP_TYPE_CBV_SRV_UAV);
+    D3D12_CPU_DESCRIPTOR_HANDLE cpu = auxHeap_->GetCPUDescriptorHandleForHeapStart();
+    cpu.ptr += static_cast<SIZE_T>(kDepthExtractBaseDesc + slot * 2u) * inc;
+
+    D3D12_SHADER_RESOURCE_VIEW_DESC srv {};
+    srv.Format = static_cast<DXGI_FORMAT>(d.rawSrvFormat);
+    srv.ViewDimension = D3D12_SRV_DIMENSION_TEXTURE2D;
+    srv.Shader4ComponentMapping = D3D12_DEFAULT_SHADER_4_COMPONENT_MAPPING;
+    srv.Texture2D.MipLevels = 1;
+    srv.Texture2D.PlaneSlice = 0;
+    device_->CreateShaderResourceView(d.rawTex, &srv, cpu);
+
+    cpu.ptr += inc;
+    D3D12_UNORDERED_ACCESS_VIEW_DESC uav {};
+    uav.Format = DXGI_FORMAT_R32_FLOAT;
+    uav.ViewDimension = D3D12_UAV_DIMENSION_TEXTURE2D;
+    device_->CreateUnorderedAccessView(d.tex, nullptr, &uav, cpu);
+}
+
 void FrameWarpEngine::updateAuxEdgeBlurDescriptors()
 {
     if (!device_ || !auxHeap_)
@@ -900,6 +965,7 @@ void FrameWarpEngine::rebuildAllAuxDescriptors()
     {
         updateAuxColorDescriptors(s);
         updateAuxMaskDescriptors(s);
+        updateAuxDepthExtractDescriptors(s);
     }
     updateAuxUnhudDescriptors();
     updateAuxEdgeBlurDescriptors();
@@ -1051,32 +1117,52 @@ bool FrameWarpEngine::ensureEdgeBlurTexture(uint32_t width, uint32_t height, uin
 }
 
 bool FrameWarpEngine::ensureDepthSnapshot(uint32_t slot, uint32_t width, uint32_t height, uint32_t readableFormat,
-                                          uint32_t flags)
+                                          uint32_t flags, bool needsExtract, uint32_t rawFormat, uint32_t rawSrvFormat)
 {
     if (slot >= kSnapshotSlots || width == 0 || height == 0)
         return false;
 
     DepthSnapshot& entry = depthRing_[slot];
-    if (entry.tex && entry.width == width && entry.height == height && entry.format == readableFormat)
+    if (entry.tex && entry.width == width && entry.height == height && entry.format == readableFormat &&
+        entry.needsExtract == needsExtract && (!needsExtract || (entry.rawTex && entry.rawFormat == rawFormat)))
         return true;
 
     retireResource(entry.tex);
+    retireResource(entry.rawTex);
     entry = DepthSnapshot {};
 
     const D3D12_HEAP_PROPERTIES defaultHeap = makeHeapProps(D3D12_HEAP_TYPE_DEFAULT);
-    const D3D12_RESOURCE_DESC desc = makeTex2DDesc(width, height, static_cast<DXGI_FORMAT>(readableFormat),
-                                                   static_cast<D3D12_RESOURCE_FLAGS>(flags));
+    if (needsExtract)
+    {
+        const D3D12_RESOURCE_DESC rawDesc =
+            makeTex2DDesc(width, height, static_cast<DXGI_FORMAT>(rawFormat), D3D12_RESOURCE_FLAG_ALLOW_DEPTH_STENCIL);
+        if (FAILED(device_->CreateCommittedResource(&defaultHeap, D3D12_HEAP_FLAG_NONE, &rawDesc,
+                                                    D3D12_RESOURCE_STATE_NON_PIXEL_SHADER_RESOURCE, nullptr,
+                                                    IID_PPV_ARGS(&entry.rawTex))))
+        {
+            return false;
+        }
+    }
+
+    const D3D12_RESOURCE_FLAGS texFlags =
+        needsExtract ? D3D12_RESOURCE_FLAG_ALLOW_UNORDERED_ACCESS : static_cast<D3D12_RESOURCE_FLAGS>(flags);
+    const D3D12_RESOURCE_DESC desc = makeTex2DDesc(width, height, static_cast<DXGI_FORMAT>(readableFormat), texFlags);
     if (FAILED(device_->CreateCommittedResource(&defaultHeap, D3D12_HEAP_FLAG_NONE, &desc,
                                                 D3D12_RESOURCE_STATE_NON_PIXEL_SHADER_RESOURCE, nullptr,
                                                 IID_PPV_ARGS(&entry.tex))))
     {
+        safeRelease(entry.rawTex);
         return false;
     }
 
     entry.width = width;
     entry.height = height;
     entry.format = readableFormat;
+    entry.rawFormat = rawFormat;
+    entry.rawSrvFormat = rawSrvFormat;
+    entry.needsExtract = needsExtract;
     updateAuxMaskDescriptors(slot);
+    updateAuxDepthExtractDescriptors(slot);
     return true;
 }
 
@@ -1119,13 +1205,18 @@ void FrameWarpEngine::snapshotDepthOnCmdList(ID3D12GraphicsCommandList* cmdList,
     if (desc.Dimension != D3D12_RESOURCE_DIMENSION_TEXTURE2D || desc.SampleDesc.Count != 1)
         return;
 
+    DXGI_FORMAT rawFmt = DXGI_FORMAT_UNKNOWN;
+    DXGI_FORMAT rawSrvFmt = DXGI_FORMAT_UNKNOWN;
+    const bool isPacked = classifyPackedDepthStencil(desc.Format, rawFmt, rawSrvFmt);
     D3D12_RESOURCE_FLAGS snapFlags = D3D12_RESOURCE_FLAG_NONE;
-    const DXGI_FORMAT readableFmt = toReadableDepthFormat(desc.Format, desc.Flags, snapFlags);
+    const DXGI_FORMAT readableFmt =
+        isPacked ? DXGI_FORMAT_R32_FLOAT : toReadableDepthFormat(desc.Format, desc.Flags, snapFlags);
     const uint32_t width = static_cast<uint32_t>(desc.Width);
     const uint32_t height = desc.Height;
     const uint32_t slot = frameId % kSnapshotSlots;
 
-    if (!ensureDepthSnapshot(slot, width, height, static_cast<uint32_t>(readableFmt), static_cast<uint32_t>(snapFlags)))
+    if (!ensureDepthSnapshot(slot, width, height, static_cast<uint32_t>(readableFmt), static_cast<uint32_t>(snapFlags),
+                             isPacked, static_cast<uint32_t>(rawFmt), static_cast<uint32_t>(rawSrvFmt)))
     {
         return;
     }
@@ -1134,25 +1225,54 @@ void FrameWarpEngine::snapshotDepthOnCmdList(ID3D12GraphicsCommandList* cmdList,
     const bool transitionSrc = shouldTransitionToCopySource(srcState);
     const D3D12_RESOURCE_STATES origState = static_cast<D3D12_RESOURCE_STATES>(srcState);
 
-    pushTransition(cmdList, entry.tex, D3D12_RESOURCE_STATE_NON_PIXEL_SHADER_RESOURCE, D3D12_RESOURCE_STATE_COPY_DEST);
-    if (transitionSrc)
-        pushTransition(cmdList, src, origState, D3D12_RESOURCE_STATE_COPY_SOURCE);
+    if (isPacked)
+    {
+        pushTransitionSubresource(cmdList, entry.rawTex, 0, D3D12_RESOURCE_STATE_NON_PIXEL_SHADER_RESOURCE,
+                                  D3D12_RESOURCE_STATE_COPY_DEST);
+        if (transitionSrc)
+            pushTransitionSubresource(cmdList, src, 0, origState, D3D12_RESOURCE_STATE_COPY_SOURCE);
 
-    D3D12_TEXTURE_COPY_LOCATION dstLoc {};
-    dstLoc.pResource = entry.tex;
-    dstLoc.Type = D3D12_TEXTURE_COPY_TYPE_SUBRESOURCE_INDEX;
-    dstLoc.SubresourceIndex = 0;
+        D3D12_TEXTURE_COPY_LOCATION dstLoc {};
+        dstLoc.pResource = entry.rawTex;
+        dstLoc.Type = D3D12_TEXTURE_COPY_TYPE_SUBRESOURCE_INDEX;
+        dstLoc.SubresourceIndex = 0;
 
-    D3D12_TEXTURE_COPY_LOCATION srcLoc {};
-    srcLoc.pResource = src;
-    srcLoc.Type = D3D12_TEXTURE_COPY_TYPE_SUBRESOURCE_INDEX;
-    srcLoc.SubresourceIndex = 0;
+        D3D12_TEXTURE_COPY_LOCATION srcLoc {};
+        srcLoc.pResource = src;
+        srcLoc.Type = D3D12_TEXTURE_COPY_TYPE_SUBRESOURCE_INDEX;
+        srcLoc.SubresourceIndex = 0;
 
-    cmdList->CopyTextureRegion(&dstLoc, 0, 0, 0, &srcLoc, nullptr);
+        cmdList->CopyTextureRegion(&dstLoc, 0, 0, 0, &srcLoc, nullptr);
 
-    if (transitionSrc)
-        pushTransition(cmdList, src, D3D12_RESOURCE_STATE_COPY_SOURCE, origState);
-    pushTransition(cmdList, entry.tex, D3D12_RESOURCE_STATE_COPY_DEST, D3D12_RESOURCE_STATE_NON_PIXEL_SHADER_RESOURCE);
+        if (transitionSrc)
+            pushTransitionSubresource(cmdList, src, 0, D3D12_RESOURCE_STATE_COPY_SOURCE, origState);
+        pushTransitionSubresource(cmdList, entry.rawTex, 0, D3D12_RESOURCE_STATE_COPY_DEST,
+                                  D3D12_RESOURCE_STATE_NON_PIXEL_SHADER_RESOURCE);
+    }
+    else
+    {
+        pushTransition(cmdList, entry.tex, D3D12_RESOURCE_STATE_NON_PIXEL_SHADER_RESOURCE,
+                       D3D12_RESOURCE_STATE_COPY_DEST);
+        if (transitionSrc)
+            pushTransition(cmdList, src, origState, D3D12_RESOURCE_STATE_COPY_SOURCE);
+
+        D3D12_TEXTURE_COPY_LOCATION dstLoc {};
+        dstLoc.pResource = entry.tex;
+        dstLoc.Type = D3D12_TEXTURE_COPY_TYPE_SUBRESOURCE_INDEX;
+        dstLoc.SubresourceIndex = 0;
+
+        D3D12_TEXTURE_COPY_LOCATION srcLoc {};
+        srcLoc.pResource = src;
+        srcLoc.Type = D3D12_TEXTURE_COPY_TYPE_SUBRESOURCE_INDEX;
+        srcLoc.SubresourceIndex = 0;
+
+        cmdList->CopyTextureRegion(&dstLoc, 0, 0, 0, &srcLoc, nullptr);
+
+        if (transitionSrc)
+            pushTransition(cmdList, src, D3D12_RESOURCE_STATE_COPY_SOURCE, origState);
+        pushTransition(cmdList, entry.tex, D3D12_RESOURCE_STATE_COPY_DEST,
+                       D3D12_RESOURCE_STATE_NON_PIXEL_SHADER_RESOURCE);
+    }
 
     entry.frameId = frameId;
     entry.depthW = (srcW != 0u) ? srcW : width;
@@ -1205,6 +1325,7 @@ void FrameWarpEngine::releaseD3D12Resources()
     for (uint32_t i = 0; i < kSnapshotSlots; ++i)
     {
         safeRelease(depthRing_[i].tex);
+        safeRelease(depthRing_[i].rawTex);
         depthRing_[i] = DepthSnapshot {};
         safeRelease(hudlessRing_[i].tex);
         hudlessRing_[i] = HudlessSnapshot {};
@@ -1238,6 +1359,8 @@ void FrameWarpEngine::releaseD3D12Resources()
     safeRelease(fgUnhudRootSig_);
     safeRelease(edgeBlurPso_);
     safeRelease(edgeBlurRootSig_);
+    safeRelease(depthExtractPso_);
+    safeRelease(depthExtractRootSig_);
     safeRelease(cmdList_);
     safeRelease(fence_);
     if (fenceEvent_)
@@ -1586,11 +1709,16 @@ bool FrameWarpEngine::onBeforePresent(ID3D12CommandQueue* queue, ID3D12Resource*
         return false;
     }
 
-    // Use camera-centered worldToView (pos = {0, 0, 0}) for both rendered and target
-    // to preserve FP32 precision in large worlds (e.g. Night City).
+    // Use camera-centered worldToView (pos = {0, 0, 0}) for the rendered camera to preserve FP32
+    // precision in large worlds (e.g. Night City), and orbit the target eye around the 3rd-person pivot.
     const Vec3 zeroPos { 0.0f, 0.0f, 0.0f };
+    const float orbitMeters =
+        (cameraTracker_.pivotSampleCount() >= 5u && cameraTracker_.estimatedPivotDistance() > 0.35f)
+            ? cameraTracker_.estimatedPivotDistance()
+            : 0.0f;
     const Mat4 centeredRenderedW2V = math::buildWorldToView(zeroPos, sourceCam.right, sourceCam.up, sourceCam.fwd);
-    Mat4 centeredTargetW2V = math::buildWorldToView(zeroPos, targetCam.right, targetCam.up, targetCam.fwd);
+    Vec3 targetEyeOffset = math::computeOrbitEyeOffset(sourceCam.fwd, targetCam.fwd, orbitMeters);
+    Mat4 centeredTargetW2V = math::buildWorldToView(targetEyeOffset, targetCam.right, targetCam.up, targetCam.fwd);
     Mat4 targetProj = math::applyProjectionZoom(targetCam.viewToClip, config_.overscanZoomIn, config_.debugZoomOut);
 
     float matrixPayload[32] {};
@@ -1681,6 +1809,26 @@ bool FrameWarpEngine::onBeforePresent(ID3D12CommandQueue* queue, ID3D12Resource*
     cmdList_->CopyResource(colourCopy_, backbuffer);
     pushTransition(cmdList_, colourCopy_, D3D12_RESOURCE_STATE_COPY_DEST,
                    D3D12_RESOURCE_STATE_NON_PIXEL_SHADER_RESOURCE);
+
+    // Extract plane 0 (depth) from packed depth-stencil snapshots into clean R32_FLOAT.
+    if (depthSlot >= 0 && depthRing_[depthSlot].needsExtract && depthExtractPso_ && depthExtractRootSig_ && auxHeap_)
+    {
+        const DepthSnapshot& d = depthRing_[depthSlot];
+        pushTransition(cmdList_, d.tex, D3D12_RESOURCE_STATE_NON_PIXEL_SHADER_RESOURCE,
+                       D3D12_RESOURCE_STATE_UNORDERED_ACCESS);
+        ID3D12DescriptorHeap* heaps[] = { auxHeap_ };
+        cmdList_->SetDescriptorHeaps(1, heaps);
+        cmdList_->SetComputeRootSignature(depthExtractRootSig_);
+        cmdList_->SetPipelineState(depthExtractPso_);
+        uint32_t extConsts[4] { d.width, d.height, 0u, 0u };
+        D3D12_GPU_DESCRIPTOR_HANDLE extGpu {};
+        extGpu.ptr = heapGpuStart.ptr + static_cast<UINT64>(kDepthExtractBaseDesc + depthSlot * 2) * descInc;
+        cmdList_->SetComputeRoot32BitConstants(0, 4, extConsts, 0);
+        cmdList_->SetComputeRootDescriptorTable(1, extGpu);
+        cmdList_->Dispatch((d.width + 7u) / 8u, (d.height + 7u) / 8u, 1u);
+        pushTransition(cmdList_, d.tex, D3D12_RESOURCE_STATE_UNORDERED_ACCESS,
+                       D3D12_RESOURCE_STATE_NON_PIXEL_SHADER_RESOURCE);
+    }
 
     bool depthInverted = sourceCam.depthInverted;
     if (config_.depthInvertedOverride == DepthInversionOverride::ForceNormal)
@@ -1865,7 +2013,8 @@ bool FrameWarpEngine::onBeforePresent(ID3D12CommandQueue* queue, ID3D12Resource*
     if (cameraTracker_.computeTargetCameraFromAnchor(sourceCam, anchorCam, anchorDx, anchorDy, config_, targetCam,
                                                      yawDeltaDeg, pitchDeltaDeg, pauseReason))
     {
-        centeredTargetW2V = math::buildWorldToView(zeroPos, targetCam.right, targetCam.up, targetCam.fwd);
+        targetEyeOffset = math::computeOrbitEyeOffset(sourceCam.fwd, targetCam.fwd, orbitMeters);
+        centeredTargetW2V = math::buildWorldToView(targetEyeOffset, targetCam.right, targetCam.up, targetCam.fwd);
         targetProj = math::applyProjectionZoom(targetCam.viewToClip, config_.overscanZoomIn, config_.debugZoomOut);
         math::buildLatewarpMatrixBuffer(matrixPayload, centeredTargetW2V, targetProj, centeredRenderedW2V,
                                         sourceCam.viewToClip);

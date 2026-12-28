@@ -29,6 +29,7 @@ void CameraTracker::reset()
     simStartCount_ = 0;
     yawAxis_ = AxisCalib {};
     pitchAxis_ = AxisCalib {};
+    resetPivotLocked();
     worldUpHint_ = Vec3 {};
     hasWorldUpHint_ = false;
     stillMouseStreak_ = 0;
@@ -210,51 +211,29 @@ bool CameraTracker::latestTwoCameras(CameraConstants& outPrev, CameraConstants& 
     return false;
 }
 
-void CameraTracker::updateAxis(AxisCalib& axis, int32_t counts, float angleDeg)
+namespace
 {
-    if (counts == 0)
-    {
-        // Camera turned without mouse input (cutscene, vehicle, gamepad): reduce trust.
-        if (std::fabs(angleDeg) > 0.6f)
-            axis.trust = std::max(0, axis.trust - kTrustCut);
-        return;
-    }
 
-    if (axis.known)
-    {
-        const float told = axis.perCount * static_cast<float>(counts);
-        const bool sameSign = (angleDeg * told) > 0.0f;
-        const float withinTight = 1.5f * std::fabs(axis.perCount) + 0.25f * std::fabs(told) + 0.10f;
-        const float withinLoose = 2.0f * std::fabs(axis.perCount) + 0.45f * std::fabs(told) + 0.20f;
-        const float err = std::fabs(angleDeg - told);
-        if (err <= withinTight)
-            axis.trust = std::min(kTrustMax, axis.trust + 1);
-        else if (sameSign && err <= withinLoose)
-        {
-            // Eased/accelerated cameras (e.g. 3rd-person): hold already-locked axes steady
-            // without promoting untrusted axes.
-            if (axis.trust > kTrustOn)
-                --axis.trust;
-        }
-        else
-            axis.trust = std::max(0, axis.trust - kTrustCut);
-    }
+void resetStretch(auto& axis)
+{
+    axis.stretchCounts = 0;
+    axis.stretchTravel = 0;
+    axis.stretchAngleDeg = 0.0f;
+    axis.stretchFrames = 0;
+}
 
-    const int32_t absCounts = std::abs(counts);
-    if (absCounts < 6 || absCounts > 4000 || std::fabs(angleDeg) < kMinCalibrationAngleDeg)
-        return;
-
-    const float sample = angleDeg / static_cast<float>(counts);
-    if (std::fabs(sample) < 0.0005f || std::fabs(sample) > 5.0f)
+void pushCalibrationSample(auto& axis, float sample)
+{
+    if (!std::isfinite(sample) || std::fabs(sample) < 0.0005f || std::fabs(sample) > 5.0f)
         return;
 
     axis.window[axis.next] = sample;
-    axis.next = (axis.next + 1) % kCalibWindowSize;
-    axis.count = std::min(kCalibWindowSize, axis.count + 1);
+    axis.next = (axis.next + 1) % CameraTracker::kCalibWindowSize;
+    axis.count = std::min(CameraTracker::kCalibWindowSize, axis.count + 1);
     if (axis.count < 6)
         return;
 
-    std::array<float, kCalibWindowSize> sorted {};
+    std::array<float, CameraTracker::kCalibWindowSize> sorted {};
     std::copy_n(axis.window.begin(), axis.count, sorted.begin());
     std::sort(sorted.begin(), sorted.begin() + static_cast<ptrdiff_t>(axis.count));
     const float mid = sorted[axis.count / 2];
@@ -272,6 +251,106 @@ void CameraTracker::updateAxis(AxisCalib& axis, int32_t counts, float angleDeg)
         else
             axis.perCount = mid;
         axis.known = true;
+    }
+}
+
+} // namespace
+
+void CameraTracker::updateAxis(AxisCalib& axis, int32_t counts, float angleDeg)
+{
+    if (counts == 0)
+    {
+        if (axis.stretchFrames > 0u && axis.stretchCounts != 0 &&
+            (axis.stretchAngleDeg == 0.0f || (angleDeg * axis.stretchAngleDeg) > 0.0f))
+        {
+            axis.stretchAngleDeg += angleDeg;
+            ++axis.stretchFrames;
+            if (axis.stretchFrames > 16u)
+                resetStretch(axis);
+        }
+        else
+        {
+            resetStretch(axis);
+        }
+
+        // Camera turned without mouse input (cutscene, vehicle, gamepad): allow bounded
+        // ease-out coasting explained by recent lag residual before slashing trust.
+        if (std::fabs(angleDeg) > 0.6f)
+        {
+            const bool explainedByCoast = axis.known && (angleDeg * axis.easingResidualDeg) > 0.0f &&
+                                          std::fabs(angleDeg) <= std::fabs(axis.easingResidualDeg) * 1.35f + 0.35f;
+            if (explainedByCoast)
+            {
+                axis.easingResidualDeg = std::clamp(axis.easingResidualDeg - angleDeg, -12.0f, 12.0f);
+                if (std::fabs(axis.easingResidualDeg) < 0.05f)
+                    axis.easingResidualDeg = 0.0f;
+            }
+            else
+            {
+                axis.easingResidualDeg = 0.0f;
+                axis.trust = std::max(0, axis.trust - kTrustCut);
+            }
+        }
+        else
+        {
+            axis.easingResidualDeg *= 0.5f;
+            if (std::fabs(axis.easingResidualDeg) < 0.05f)
+                axis.easingResidualDeg = 0.0f;
+        }
+        return;
+    }
+
+    if (axis.known)
+    {
+        const float told = axis.perCount * static_cast<float>(counts);
+        const float toldWithLag = told + axis.easingResidualDeg;
+        const bool sameSignDirect = (angleDeg * told) > 0.0f;
+        const bool sameSignLag = (angleDeg * toldWithLag) > 0.0f;
+        const bool sameSign = sameSignDirect || sameSignLag;
+        const float refMag = std::max(std::fabs(told), std::fabs(toldWithLag));
+        const float withinTight = 1.5f * std::fabs(axis.perCount) + 0.25f * refMag + 0.10f;
+        const float withinLoose = 2.0f * std::fabs(axis.perCount) + 0.45f * refMag + 0.20f;
+        const float err = std::min(std::fabs(angleDeg - told), std::fabs(angleDeg - toldWithLag));
+        const bool easeIn = sameSignDirect && std::fabs(angleDeg) <= std::fabs(told) + withinTight;
+        const bool laggedCoast = (angleDeg * axis.easingResidualDeg) > 0.0f &&
+                                 std::fabs(angleDeg) <= std::fabs(axis.easingResidualDeg) * 1.35f + 0.35f;
+
+        if (err <= withinTight)
+            axis.trust = std::min(kTrustMax, axis.trust + 1);
+        else if ((sameSign && err <= withinLoose) || easeIn || laggedCoast)
+        {
+            // Eased/accelerated cameras (e.g. 3rd-person): hold already-locked axes steady
+            // without promoting untrusted axes.
+            if (axis.trust > kTrustOn)
+                --axis.trust;
+        }
+        else if (sameSign && axis.trust >= kTrustOn)
+        {
+            // Gentle 1-step decay on locked same-sign eased outliers instead of instant drop-out.
+            --axis.trust;
+        }
+        else
+            axis.trust = std::max(0, axis.trust - kTrustCut);
+
+        axis.easingResidualDeg = std::clamp(axis.easingResidualDeg + (told - angleDeg), -12.0f, 12.0f);
+    }
+
+    const int32_t absCounts = std::abs(counts);
+    if (absCounts >= 6 && absCounts <= 4000 && std::fabs(angleDeg) >= kMinCalibrationAngleDeg)
+        pushCalibrationSample(axis, angleDeg / static_cast<float>(counts));
+
+    if (axis.stretchCounts != 0 && ((axis.stretchCounts > 0) != (counts > 0)))
+        resetStretch(axis);
+    axis.stretchCounts += counts;
+    axis.stretchTravel += absCounts;
+    axis.stretchAngleDeg += angleDeg;
+    ++axis.stretchFrames;
+
+    if (axis.stretchFrames >= 6u && std::abs(axis.stretchCounts) >= 30 &&
+        std::abs(axis.stretchCounts) * 10 >= axis.stretchTravel * 8 && std::fabs(axis.stretchAngleDeg) >= 0.25f)
+    {
+        pushCalibrationSample(axis, axis.stretchAngleDeg / static_cast<float>(axis.stretchCounts));
+        resetStretch(axis);
     }
 }
 
@@ -297,6 +376,74 @@ void CameraTracker::updateWorldUpHintLocked(const CameraConstants& cam)
     }
 }
 
+void CameraTracker::resetPivotLocked()
+{
+    pivotWindow_.fill(0.0f);
+    pivotNext_ = 0;
+    pivotCount_ = 0;
+    pivotMeters_ = 0.0f;
+}
+
+void CameraTracker::updatePivot(const CameraConstants& prevCam, const CameraConstants& curCam)
+{
+    if (!prevCam.valid || !curCam.valid)
+        return;
+
+    if (prevCam.fovYRad > 0.0f && curCam.fovYRad > 0.0f && std::fabs(curCam.fovYRad - prevCam.fovYRad) > 0.005f)
+    {
+        std::scoped_lock lock(mutex_);
+        resetPivotLocked();
+        return;
+    }
+
+    if (curCam.timestampUs > prevCam.timestampUs && (curCam.timestampUs - prevCam.timestampUs) > 100000ull)
+        return;
+
+    const Vec3 prevFwd = math::vec3Normalize(prevCam.fwd);
+    const Vec3 curFwd = math::vec3Normalize(curCam.fwd);
+    const float fwdDot = math::vec3Dot(prevFwd, curFwd);
+    if (fwdDot <= 0.25f)
+    {
+        std::scoped_lock lock(mutex_);
+        resetPivotLocked();
+        return;
+    }
+
+    const float turnDeg = math::radToDeg(std::acos(std::clamp(fwdDot, -1.0f, 1.0f)));
+    if (turnDeg < 0.3f || turnDeg > 30.0f)
+        return;
+
+    // For an orbiting camera rotating around pos + D * fwd:
+    //   prevPos - curPos ~= D * (curFwd - prevFwd)
+    const Vec3 dP = math::vec3Sub(prevCam.pos, curCam.pos);
+    const Vec3 dF = math::vec3Sub(curFwd, prevFwd);
+    const float dP2 = math::vec3Dot(dP, dP);
+    const float dF2 = math::vec3Dot(dF, dF);
+    if (dP2 < 1e-6f || dF2 < 1e-6f)
+        return;
+
+    const float dist = math::vec3Dot(dP, dF) / dF2;
+    if (!std::isfinite(dist) || dist < 0.4f || dist > 15.0f)
+        return;
+
+    const Vec3 res = math::vec3Sub(dP, math::vec3Scale(dF, dist));
+    if (math::vec3Dot(res, res) > 0.15f * dP2 + 0.01f)
+        return;
+
+    std::scoped_lock lock(mutex_);
+    pivotWindow_[pivotNext_] = dist;
+    pivotNext_ = (pivotNext_ + 1) % kPivotWindowSize;
+    pivotCount_ = std::min(kPivotWindowSize, pivotCount_ + 1);
+    if (pivotCount_ >= 5)
+    {
+        std::array<float, kPivotWindowSize> sorted {};
+        std::copy_n(pivotWindow_.begin(), pivotCount_, sorted.begin());
+        std::nth_element(sorted.begin(), sorted.begin() + static_cast<ptrdiff_t>(pivotCount_ / 2),
+                         sorted.begin() + static_cast<ptrdiff_t>(pivotCount_));
+        pivotMeters_ = sorted[pivotCount_ / 2];
+    }
+}
+
 void CameraTracker::updateCalibration(const CameraConstants& prevCam, const CameraConstants& curCam, int32_t mouseDx,
                                       int32_t mouseDy)
 {
@@ -305,7 +452,14 @@ void CameraTracker::updateCalibration(const CameraConstants& prevCam, const Came
 
     // Ignore zoom/ADS transitions where sensitivity scales with FOV.
     if (curCam.fovYRad > 0.0f && prevCam.fovYRad > 0.0f && std::fabs(curCam.fovYRad - prevCam.fovYRad) > 1e-3f)
+    {
+        if (std::fabs(curCam.fovYRad - prevCam.fovYRad) > 0.005f)
+        {
+            std::scoped_lock lock(mutex_);
+            resetPivotLocked();
+        }
         return;
+    }
 
     // Ignore long pauses/hitches (>100 ms) so stalled mouse sums cannot poison calibration.
     if (curCam.timestampUs > prevCam.timestampUs && (curCam.timestampUs - prevCam.timestampUs) > 100000ull)
@@ -316,7 +470,11 @@ void CameraTracker::updateCalibration(const CameraConstants& prevCam, const Came
 
     const float fwdProj = math::vec3Dot(curFwd, prevFwd);
     if (fwdProj <= 0.25f)
+    {
+        std::scoped_lock lock(mutex_);
+        resetPivotLocked();
         return; // Huge camera cut/teleported view: ignore for calibration.
+    }
 
     Vec3 hint {};
     bool hasHint = false;
@@ -340,25 +498,29 @@ void CameraTracker::updateCalibration(const CameraConstants& prevCam, const Came
     const float absYaw = std::fabs(yawDeg);
     const float absPitch = std::fabs(pitchDeg);
 
-    std::scoped_lock lock(mutex_);
-
-    if ((absDx >= kMinStillMouseCounts || absDy >= kMinStillMouseCounts) && absYaw < kMaxStillAngleDeg &&
-        absPitch < kMaxStillAngleDeg)
     {
-        ++stillMouseStreak_;
-        if (stillMouseStreak_ >= kStillStreakToPause)
-            cameraStillDuringMouse_ = true;
-        return;
+        std::scoped_lock lock(mutex_);
+
+        if ((absDx >= kMinStillMouseCounts || absDy >= kMinStillMouseCounts) && absYaw < kMaxStillAngleDeg &&
+            absPitch < kMaxStillAngleDeg)
+        {
+            ++stillMouseStreak_;
+            if (stillMouseStreak_ >= kStillStreakToPause)
+                cameraStillDuringMouse_ = true;
+            return;
+        }
+
+        if (absYaw >= kMinCalibrationAngleDeg || absPitch >= kMinCalibrationAngleDeg)
+        {
+            stillMouseStreak_ = 0;
+            cameraStillDuringMouse_ = false;
+        }
+
+        updateAxis(yawAxis_, mouseDx, yawDeg);
+        updateAxis(pitchAxis_, mouseDy, pitchDeg);
     }
 
-    if (absYaw >= kMinCalibrationAngleDeg || absPitch >= kMinCalibrationAngleDeg)
-    {
-        stillMouseStreak_ = 0;
-        cameraStillDuringMouse_ = false;
-    }
-
-    updateAxis(yawAxis_, mouseDx, yawDeg);
-    updateAxis(pitchAxis_, mouseDy, pitchDeg);
+    updatePivot(prevCam, curCam);
 }
 
 bool CameraTracker::computeTargetCamera(const CameraConstants& rendered, int32_t pendingDx, int32_t pendingDy,
@@ -566,6 +728,18 @@ bool CameraTracker::detectedInvertY() const
 {
     std::scoped_lock lock(mutex_);
     return pitchAxis_.known && pitchAxis_.perCount > 0.0f;
+}
+
+float CameraTracker::estimatedPivotDistance() const
+{
+    std::scoped_lock lock(mutex_);
+    return pivotMeters_;
+}
+
+uint32_t CameraTracker::pivotSampleCount() const
+{
+    std::scoped_lock lock(mutex_);
+    return static_cast<uint32_t>(pivotCount_);
 }
 
 } // namespace reflex2

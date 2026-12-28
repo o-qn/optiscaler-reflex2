@@ -465,6 +465,94 @@ bool testFgGateFreshnessAndSkipBuckets()
     return true;
 }
 
+bool testEasedThirdPersonStartStopReversal()
+{
+    CameraTracker tracker;
+    constexpr float kSens = 0.12f;
+    float desiredYaw = 0.0f;
+    float desiredPitch = 0.0f;
+    float camYaw = 0.0f;
+    float camPitch = 0.0f;
+    uint32_t frameId = 1;
+    CameraConstants prev = makeCam(frameId++, camYaw, camPitch);
+
+    const auto step = [&](int32_t dx, int32_t dy)
+    {
+        desiredYaw += static_cast<float>(dx) * kSens;
+        desiredPitch += static_cast<float>(-dy) * kSens;
+        camYaw += 0.55f * (desiredYaw - camYaw);
+        camPitch += 0.55f * (desiredPitch - camPitch);
+        CameraConstants cur = makeCam(frameId++, camYaw, camPitch);
+        tracker.updateCalibration(prev, cur, dx, dy);
+        prev = cur;
+    };
+
+    // Warm up / calibrate both axes with steady diagonal turns.
+    for (int i = 0; i < 20; ++i)
+        step(25, -20);
+
+    if (!tracker.isYawTrusted() || !tracker.isPitchTrusted())
+    {
+        std::fprintf(stderr, "eased 3rd-person test: expected both axes locked after warmup (yaw=%d pitch=%d)\n",
+                     tracker.isYawTrusted() ? 1 : 0, tracker.isPitchTrusted() ? 1 : 0);
+        return false;
+    }
+
+    // Exercise ease-in starts, fast sweeps, sudden stops (3 frames coast-down), and rapid reversals.
+    int drops = 0;
+    const auto check = [&]()
+    {
+        if (!tracker.isYawTrusted() || !tracker.isPitchTrusted())
+            ++drops;
+    };
+
+    for (int cycle = 0; cycle < 4; ++cycle)
+    {
+        for (int i = 0; i < 5; ++i)
+        {
+            step(30, -15);
+            check();
+        }
+        for (int i = 0; i < 3; ++i)
+        {
+            step(0, 0);
+            check();
+        }
+        for (int i = 0; i < 5; ++i)
+        {
+            step(-35, 18);
+            check();
+        }
+        for (int i = 0; i < 3; ++i)
+        {
+            step(0, 0);
+            check();
+        }
+    }
+
+    if (drops != 0)
+    {
+        std::fprintf(stderr, "eased 3rd-person test: expected 0 trust drops across start/stop/reversal, got %d\n",
+                     drops);
+        return false;
+    }
+
+    // Genuine uncommanded cutscene (+5 deg/frame with 0 mouse input for 6 frames) must still drop trust.
+    for (int i = 0; i < 6; ++i)
+    {
+        camYaw += 5.0f;
+        CameraConstants cur = makeCam(frameId++, camYaw, camPitch);
+        tracker.updateCalibration(prev, cur, 0, 0);
+        prev = cur;
+    }
+    if (tracker.isYawTrusted())
+    {
+        std::fprintf(stderr, "eased 3rd-person test: expected uncommanded cutscene turn to drop yaw trust\n");
+        return false;
+    }
+    return true;
+}
+
 } // namespace
 
 int main()
@@ -484,6 +572,8 @@ int main()
     if (!testGeneratedFrameCalibrationGuard())
         return 1;
     if (!testFgGateFreshnessAndSkipBuckets())
+        return 1;
+    if (!testEasedThirdPersonStartStopReversal())
         return 1;
     std::printf("test_camera_tracker: all tests passed\n");
     return 0;

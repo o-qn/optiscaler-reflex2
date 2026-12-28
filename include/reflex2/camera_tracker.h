@@ -15,6 +15,7 @@ class CameraTracker
     static constexpr size_t kRingSize = 32;
     static constexpr size_t kSimStartRingSize = 64;
     static constexpr size_t kCalibWindowSize = 15;
+    static constexpr size_t kPivotWindowSize = 25;
     static constexpr int kTrustOn = 3;
     static constexpr int kTrustMax = 12;
     static constexpr int kTrustCut = 3;
@@ -60,6 +61,8 @@ class CameraTracker
     float measuredYawDegPerCount() const;
     float measuredPitchDegPerCount() const;
     bool detectedInvertY() const;
+    float estimatedPivotDistance() const;
+    uint32_t pivotSampleCount() const;
 
   private:
     struct AxisCalib
@@ -70,6 +73,11 @@ class CameraTracker
         float perCount = 0.0f; // signed degrees per mouse count
         bool known = false;
         int trust = 0;
+        float easingResidualDeg = 0.0f;
+        int32_t stretchCounts = 0;
+        int32_t stretchTravel = 0;
+        float stretchAngleDeg = 0.0f;
+        uint32_t stretchFrames = 0;
     };
 
     struct SimStartEntry
@@ -85,6 +93,8 @@ class CameraTracker
 
     static void updateAxis(AxisCalib& axis, int32_t counts, float angleDeg);
     void updateWorldUpHintLocked(const CameraConstants& cam);
+    void resetPivotLocked();
+    void updatePivot(const CameraConstants& prevCam, const CameraConstants& curCam);
 
     mutable std::mutex mutex_;
     std::array<CameraConstants, kRingSize> ring_ {};
@@ -97,6 +107,11 @@ class CameraTracker
 
     AxisCalib yawAxis_ {};
     AxisCalib pitchAxis_ {};
+
+    std::array<float, kPivotWindowSize> pivotWindow_ {};
+    size_t pivotNext_ = 0;
+    size_t pivotCount_ = 0;
+    float pivotMeters_ = 0.0f;
 
     Vec3 worldUpHint_ {};
     bool hasWorldUpHint_ = false;

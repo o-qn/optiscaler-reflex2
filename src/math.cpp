@@ -160,6 +160,13 @@ Mat4 buildWorldToView(const Vec3& pos, const Vec3& right, const Vec3& up, const 
     return r;
 }
 
+Vec3 computeOrbitEyeOffset(const Vec3& sourceFwd, const Vec3& targetFwd, float orbitMeters)
+{
+    if (!std::isfinite(orbitMeters) || orbitMeters <= 0.0f)
+        return { 0.0f, 0.0f, 0.0f };
+    return vec3Scale(vec3Sub(vec3Normalize(sourceFwd), vec3Normalize(targetFwd)), orbitMeters);
+}
+
 namespace
 {
 
