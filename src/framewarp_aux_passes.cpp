@@ -48,12 +48,12 @@ void FrameWarpEngine::processCompletedMvProbes()
     }
 }
 
-bool FrameWarpEngine::dispatchDepthExtractPass(uint32_t presentSlotIdx, int depthSlot)
+bool FrameWarpEngine::dispatchDepthExtractPass(uint32_t presentSlotIdx, int depthSlot, bool depthFromUpscaler)
 {
     if (depthSlot < 0 || !depthExtractPso_ || !depthExtractRootSig_ || !auxHeap_)
         return false;
 
-    const DepthSnapshot& d = depthRing_[depthSlot];
+    const DepthSnapshot& d = depthSnapshotAt(depthSlot, depthFromUpscaler);
     if (!d.needsExtract || d.extracted || !d.rawTex || !d.tex || d.rawSrvFormat == 0u)
         return false;
 
@@ -182,9 +182,9 @@ bool FrameWarpEngine::dispatchHudCoverPass(uint32_t presentSlotIdx, uint32_t wid
 
 void FrameWarpEngine::dispatchNoWarpMaskPass(uint32_t presentSlotIdx, uint32_t width, uint32_t height,
                                              uint32_t bbFormat, uint32_t bbComparableFmt, uint32_t targetFrameId,
-                                             int depthSlot, uint32_t depthW, uint32_t depthH, bool depthInverted,
-                                             bool streamlineDepthFresh, bool useUniversalPath, bool hostFgActive,
-                                             bool useHudPairThisFrame, const FgPresentPhase& fgPhase,
+                                             int depthSlot, bool depthFromUpscaler, uint32_t depthW, uint32_t depthH,
+                                             bool depthInverted, bool streamlineDepthFresh, bool useUniversalPath,
+                                             bool hostFgActive, bool useHudPairThisFrame, const FgPresentPhase& fgPhase,
                                              const CameraConstants& sourceCam, ID3D12Resource*& outMask,
                                              uint32_t& outMaskW, uint32_t& outMaskH, bool& outUpdatePrevBackbuffer,
                                              uint32_t& outNextTemporalPing)
@@ -283,12 +283,14 @@ void FrameWarpEngine::dispatchNoWarpMaskPass(uint32_t presentSlotIdx, uint32_t w
         cmdList_->Dispatch((width + 7u) / 8u, (height + 7u) / 8u, 1u);
 
         // Pass 2: 3x3 filter static-HUD confidence and union optional first-person gun depth mask.
+        const DepthSnapshot* activeDepth = (depthSlot >= 0) ? &depthSnapshotAt(depthSlot, depthFromUpscaler) : nullptr;
         const bool depthMatchesFrame =
-            depthSlot >= 0 && (depthRing_[depthSlot].frameId == targetFrameId ||
-                               (!streamlineDepthFresh && depthSlot == lastUpscalerDepthSlot_));
+            activeDepth != nullptr &&
+            (activeDepth->frameId == targetFrameId ||
+             (!streamlineDepthFresh && depthFromUpscaler && depthSlot == lastUpscalerDepthSlot_));
         const bool readableDepth =
-            depthMatchesFrame && (depthRing_[depthSlot].format == static_cast<uint32_t>(DXGI_FORMAT_R32_FLOAT) ||
-                                  depthRing_[depthSlot].format == static_cast<uint32_t>(DXGI_FORMAT_R16_UNORM));
+            depthMatchesFrame && (activeDepth->format == static_cast<uint32_t>(DXGI_FORMAT_R32_FLOAT) ||
+                                  activeDepth->format == static_cast<uint32_t>(DXGI_FORMAT_R16_UNORM));
         const bool wantGunMask =
             readableDepth && config_.gunMaskDistanceMeters > 0.01f && depthInverted == sourceCam.depthInverted &&
             std::fabs(sourceCam.viewToClip.m[11] - 1.0f) < 1e-3f && std::fabs(sourceCam.viewToClip.m[14]) > 1e-6f;
@@ -302,7 +304,7 @@ void FrameWarpEngine::dispatchNoWarpMaskPass(uint32_t presentSlotIdx, uint32_t w
         uint32_t depthSubH = 0u;
         if (wantGunMask)
         {
-            const DepthSnapshot& d = depthRing_[depthSlot];
+            const DepthSnapshot& d = *activeDepth;
             depthSubW = (depthW > 0u && depthW <= d.width) ? depthW : d.width;
             depthSubH = (depthH > 0u && depthH <= d.height) ? depthH : d.height;
         }
@@ -315,8 +317,7 @@ void FrameWarpEngine::dispatchNoWarpMaskPass(uint32_t presentSlotIdx, uint32_t w
         maskCpu.ptr += descInc;
         if (wantGunMask)
         {
-            d3d12::writeTex2DSrv(device_, depthRing_[depthSlot].tex,
-                                 static_cast<DXGI_FORMAT>(depthRing_[depthSlot].format), maskCpu);
+            d3d12::writeTex2DSrv(device_, activeDepth->tex, static_cast<DXGI_FORMAT>(activeDepth->format), maskCpu);
         }
         else
         {
@@ -359,14 +360,15 @@ void FrameWarpEngine::dispatchNoWarpMaskPass(uint32_t presentSlotIdx, uint32_t w
         return;
     }
 
+    const DepthSnapshot* activeDepth = (depthSlot >= 0) ? &depthSnapshotAt(depthSlot, depthFromUpscaler) : nullptr;
     if (config_.gunMaskDistanceMeters > 0.01f && depthInverted == sourceCam.depthInverted && !hostFgActive &&
-        !fgPhase.isGenerated && fgPhase.multiplier == 1u && depthSlot >= 0 &&
-        (depthRing_[depthSlot].frameId == targetFrameId ||
-         (!streamlineDepthFresh && depthSlot == lastUpscalerDepthSlot_)) &&
+        !fgPhase.isGenerated && fgPhase.multiplier == 1u && activeDepth != nullptr &&
+        (activeDepth->frameId == targetFrameId ||
+         (!streamlineDepthFresh && depthFromUpscaler && depthSlot == lastUpscalerDepthSlot_)) &&
         gunMaskPso_ && gunMaskRootSig_ && auxHeap_ && std::fabs(sourceCam.viewToClip.m[11] - 1.0f) < 1e-3f &&
         std::fabs(sourceCam.viewToClip.m[14]) > 1e-6f)
     {
-        const DepthSnapshot& d = depthRing_[depthSlot];
+        const DepthSnapshot& d = *activeDepth;
         if ((d.format == static_cast<uint32_t>(DXGI_FORMAT_R32_FLOAT) ||
              d.format == static_cast<uint32_t>(DXGI_FORMAT_R16_UNORM)) &&
             ensureGunMaskTexture(d.width, d.height))
@@ -413,10 +415,10 @@ void FrameWarpEngine::dispatchNoWarpMaskPass(uint32_t presentSlotIdx, uint32_t w
 }
 
 void FrameWarpEngine::dispatchCharacterMaskPass(uint32_t presentSlotIdx, uint32_t targetFrameId, int depthSlot,
-                                                int mvSlot, ID3D12Resource* depthTex, uint32_t depthW, uint32_t depthH,
-                                                bool hostFgActive, const FgPresentPhase& fgPhase,
-                                                const CameraConstants& sourceCam, ID3D12Resource*& inOutMask,
-                                                uint32_t& inOutMaskW, uint32_t& inOutMaskH)
+                                                bool depthFromUpscaler, int mvSlot, ID3D12Resource* depthTex,
+                                                uint32_t depthW, uint32_t depthH, bool hostFgActive,
+                                                const FgPresentPhase& fgPhase, const CameraConstants& sourceCam,
+                                                ID3D12Resource*& inOutMask, uint32_t& inOutMaskW, uint32_t& inOutMaskH)
 {
     if (!config_.thirdPersonCharMask)
     {
@@ -425,10 +427,11 @@ void FrameWarpEngine::dispatchCharacterMaskPass(uint32_t presentSlotIdx, uint32_
     }
 
     FrameSlot& slot = slots_[presentSlotIdx];
-    if (hostFgActive || fgPhase.isGenerated || depthSlot < 0 || !charMaskPso_ || !charMaskRootSig_ || !auxHeap_ ||
-        !slot.charMaskCbBuf || !slot.charMaskCbMap ||
-        (depthRing_[depthSlot].format != static_cast<uint32_t>(DXGI_FORMAT_R32_FLOAT) &&
-         depthRing_[depthSlot].format != static_cast<uint32_t>(DXGI_FORMAT_R16_UNORM)) ||
+    const DepthSnapshot* activeDepth = (depthSlot >= 0) ? &depthSnapshotAt(depthSlot, depthFromUpscaler) : nullptr;
+    if (hostFgActive || fgPhase.isGenerated || activeDepth == nullptr || !charMaskPso_ || !charMaskRootSig_ ||
+        !auxHeap_ || !slot.charMaskCbBuf || !slot.charMaskCbMap ||
+        (activeDepth->format != static_cast<uint32_t>(DXGI_FORMAT_R32_FLOAT) &&
+         activeDepth->format != static_cast<uint32_t>(DXGI_FORMAT_R16_UNORM)) ||
         std::fabs(sourceCam.viewToClip.m[11] - 1.0f) >= 1e-3f || std::fabs(sourceCam.viewToClip.m[14]) <= 1e-6f)
     {
         return;
@@ -436,7 +439,7 @@ void FrameWarpEngine::dispatchCharacterMaskPass(uint32_t presentSlotIdx, uint32_
 
     const float pivotDist =
         (config_.thirdPersonPivotMeters >= 0.4f) ? config_.thirdPersonPivotMeters : status_.detectedPivotMeters;
-    const DepthSnapshot& d = depthRing_[depthSlot];
+    const DepthSnapshot& d = *activeDepth;
     const uint32_t dSubW = (depthW > 0u && depthW <= d.width) ? depthW : d.width;
     const uint32_t dSubH = (depthH > 0u && depthH <= d.height) ? depthH : d.height;
     const bool useHalfRes = (!inOutMask && dSubW >= 640u && dSubH >= 360u);
@@ -541,7 +544,8 @@ void FrameWarpEngine::dispatchCharacterMaskPass(uint32_t presentSlotIdx, uint32_
     status_.charMaskActive = true;
 }
 
-bool FrameWarpEngine::dispatchMvProbePass(uint32_t presentSlotIdx, int depthSlot, int mvSlot, bool useUniversalPath)
+bool FrameWarpEngine::dispatchMvProbePass(uint32_t presentSlotIdx, int depthSlot, bool depthFromUpscaler, int mvSlot,
+                                          bool useUniversalPath)
 {
     FrameSlot& slot = slots_[presentSlotIdx];
     if (!useUniversalPath || mvSlot < 0 || mvRing_[mvSlot].probed || !mvProbePso_ || !mvProbeRootSig_ || !auxHeap_ ||
@@ -551,10 +555,11 @@ bool FrameWarpEngine::dispatchMvProbePass(uint32_t presentSlotIdx, int depthSlot
     }
 
     const MvSnapshot& mvSnap = mvRing_[mvSlot];
-    const bool probeHasDepth = (depthSlot == mvSlot) && depthRing_[mvSlot].valid && depthRing_[mvSlot].tex != nullptr &&
-                               depthRing_[mvSlot].frameId == mvSnap.frameId &&
-                               (depthRing_[mvSlot].format == static_cast<uint32_t>(DXGI_FORMAT_R32_FLOAT) ||
-                                depthRing_[mvSlot].format == static_cast<uint32_t>(DXGI_FORMAT_R16_UNORM));
+    const DepthSnapshot& probeDepth = upscalerDepthRing_[mvSlot];
+    const bool probeHasDepth = depthFromUpscaler && (depthSlot == mvSlot) && probeDepth.valid &&
+                               probeDepth.tex != nullptr && probeDepth.frameId == mvSnap.frameId &&
+                               (probeDepth.format == static_cast<uint32_t>(DXGI_FORMAT_R32_FLOAT) ||
+                                probeDepth.format == static_cast<uint32_t>(DXGI_FORMAT_R16_UNORM));
     const float hasDepthFlag = probeHasDepth ? 1.0f : 0.0f;
 
     D3D12_CPU_DESCRIPTOR_HANDLE cpu {};
@@ -565,7 +570,7 @@ bool FrameWarpEngine::dispatchMvProbePass(uint32_t presentSlotIdx, int depthSlot
     d3d12::writeTex2DSrv(device_, mvSnap.tex, mvFmt, cpu);
     cpu.ptr += descInc;
     if (probeHasDepth)
-        d3d12::writeTex2DSrv(device_, depthRing_[mvSlot].tex, static_cast<DXGI_FORMAT>(depthRing_[mvSlot].format), cpu);
+        d3d12::writeTex2DSrv(device_, probeDepth.tex, static_cast<DXGI_FORMAT>(probeDepth.format), cpu);
     else
         d3d12::writeTex2DSrv(device_, mvSnap.tex, mvFmt, cpu);
     cpu.ptr += descInc;
@@ -581,8 +586,8 @@ bool FrameWarpEngine::dispatchMvProbePass(uint32_t presentSlotIdx, int depthSlot
     uint32_t probeConsts[8] {};
     probeConsts[0] = mvSnap.mvW;
     probeConsts[1] = mvSnap.mvH;
-    probeConsts[2] = probeHasDepth ? depthRing_[mvSlot].depthW : 0u;
-    probeConsts[3] = probeHasDepth ? depthRing_[mvSlot].depthH : 0u;
+    probeConsts[2] = probeHasDepth ? probeDepth.depthW : 0u;
+    probeConsts[3] = probeHasDepth ? probeDepth.depthH : 0u;
     std::memcpy(&probeConsts[4], &mvSnap.mvScaleX, sizeof(float));
     std::memcpy(&probeConsts[5], &mvSnap.mvScaleY, sizeof(float));
     std::memcpy(&probeConsts[6], &hasDepthFlag, sizeof(float));
@@ -626,8 +631,9 @@ bool FrameWarpEngine::dispatchMvProbePass(uint32_t presentSlotIdx, int depthSlot
 void FrameWarpEngine::dispatchMirrorPadPasses(uint32_t presentSlotIdx, uint32_t width, uint32_t height,
                                               uint32_t bbComparableFmt, float scaleX, float scaleY,
                                               ID3D12Resource* colourForWarp, bool useHudPairThisFrame, int depthSlot,
-                                              ID3D12Resource* depthTex, uint32_t depthSubW, uint32_t depthSubH,
-                                              ID3D12Resource* noWarpMaskForEval, uint32_t maskW, uint32_t maskH)
+                                              bool depthFromUpscaler, ID3D12Resource* depthTex, uint32_t depthSubW,
+                                              uint32_t depthSubH, ID3D12Resource* noWarpMaskForEval, uint32_t maskW,
+                                              uint32_t maskH)
 {
     const DXGI_FORMAT bbFmt = static_cast<DXGI_FORMAT>(bbComparableFmt);
     ID3D12DescriptorHeap* heaps[] = { auxHeap_ };
@@ -668,10 +674,11 @@ void FrameWarpEngine::dispatchMirrorPadPasses(uint32_t presentSlotIdx, uint32_t 
                                paddedH_,
                                1.0f };
     }
+    const DepthSnapshot& d = depthSnapshotAt(depthSlot, depthFromUpscaler);
     pairs[pairCount++] = { 3u,
                            false,
                            depthTex,
-                           static_cast<DXGI_FORMAT>(depthRing_[depthSlot].format),
+                           static_cast<DXGI_FORMAT>(d.format),
                            paddedDepthTex_,
                            DXGI_FORMAT_R32_FLOAT,
                            depthSubW,

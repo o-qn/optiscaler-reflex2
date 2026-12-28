@@ -873,12 +873,13 @@ bool FrameWarpEngine::ensureMirrorPadTextures(uint32_t width, uint32_t height, u
 }
 
 bool FrameWarpEngine::ensureDepthSnapshot(uint32_t slot, uint32_t width, uint32_t height, uint32_t readableFormat,
-                                          uint32_t flags, bool needsExtract, uint32_t rawFormat, uint32_t rawSrvFormat)
+                                          uint32_t flags, bool needsExtract, uint32_t rawFormat, uint32_t rawSrvFormat,
+                                          bool isUpscaler)
 {
     if (slot >= kSnapshotSlots || width == 0 || height == 0)
         return false;
 
-    DepthSnapshot& entry = depthRing_[slot];
+    DepthSnapshot& entry = depthSnapshotAt(static_cast<int>(slot), isUpscaler);
     if (entry.tex && entry.width == width && entry.height == height && entry.format == readableFormat &&
         entry.needsExtract == needsExtract && (!needsExtract || (entry.rawTex && entry.rawFormat == rawFormat)))
         return true;
@@ -1107,12 +1108,12 @@ bool FrameWarpEngine::snapshotDepthOnCmdList(ID3D12GraphicsCommandList* cmdList,
     const uint32_t slot = frameId % kSnapshotSlots;
 
     if (!ensureDepthSnapshot(slot, width, height, static_cast<uint32_t>(readableFmt), static_cast<uint32_t>(snapFlags),
-                             isPacked, static_cast<uint32_t>(rawFmt), static_cast<uint32_t>(rawSrvFmt)))
+                             isPacked, static_cast<uint32_t>(rawFmt), static_cast<uint32_t>(rawSrvFmt), isUpscaler))
     {
         return false;
     }
 
-    DepthSnapshot& entry = depthRing_[slot];
+    DepthSnapshot& entry = depthSnapshotAt(static_cast<int>(slot), isUpscaler);
     const bool transitionSrc = d3d12::shouldTransitionToCopySource(srcState);
     const D3D12_RESOURCE_STATES origState = static_cast<D3D12_RESOURCE_STATES>(srcState);
 
@@ -1168,7 +1169,6 @@ bool FrameWarpEngine::snapshotDepthOnCmdList(ID3D12GraphicsCommandList* cmdList,
     entry.frameId = frameId;
     entry.depthW = (srcW != 0u) ? srcW : width;
     entry.depthH = (srcH != 0u) ? srcH : height;
-    entry.fromUpscaler = isUpscaler;
     entry.extracted = !isPacked;
     entry.valid = true;
     if (!isUpscaler)
@@ -1241,6 +1241,9 @@ void FrameWarpEngine::releaseD3D12Resources()
         d3d12::safeRelease(depthRing_[i].tex);
         d3d12::safeRelease(depthRing_[i].rawTex);
         depthRing_[i] = DepthSnapshot {};
+        d3d12::safeRelease(upscalerDepthRing_[i].tex);
+        d3d12::safeRelease(upscalerDepthRing_[i].rawTex);
+        upscalerDepthRing_[i] = DepthSnapshot {};
         d3d12::safeRelease(hudlessRing_[i].tex);
         hudlessRing_[i] = HudlessSnapshot {};
         d3d12::safeRelease(mvRing_[i].tex);

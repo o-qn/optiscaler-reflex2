@@ -336,6 +336,13 @@ void FrameWarpEngine::resetDrawAheadLead()
     drawAheadHand_ = DrawAheadHand {};
 }
 
+void FrameWarpEngine::pauseDrawAhead()
+{
+    std::scoped_lock lock(drawAheadMutex_);
+    drawAheadState_.paused = true;
+    drawAheadState_.share = 0.0f;
+}
+
 uint64_t FrameWarpEngine::currentRawMouseSeq() const { return rawInput_.ring().currentSeq(); }
 
 void FrameWarpEngine::onStreamlineConstants(const CameraConstants& cam)
@@ -481,8 +488,8 @@ void FrameWarpEngine::onUpscalerInputs(const UpscalerFrameInputs& in, ID3D12Grap
     {
         if (snapshotDepthOnCmdList(cmdList, in.frameId, static_cast<ID3D12Resource*>(in.depth), in.depthW, in.depthH,
                                    in.depthState, /*isUpscaler=*/true) &&
-            depthRing_[slot].valid && depthRing_[slot].fromUpscaler && depthRing_[slot].frameId == in.frameId &&
-            depthRing_[slot].tex)
+            upscalerDepthRing_[slot].valid && upscalerDepthRing_[slot].frameId == in.frameId &&
+            upscalerDepthRing_[slot].tex)
         {
             lastUpscalerDepthSlot_ = static_cast<int>(slot);
             lastUpscalerDepthUs_ = nowUs;
@@ -682,7 +689,7 @@ void FrameWarpEngine::onStreamlineEvaluate(uint32_t frameId, ID3D12GraphicsComma
 
     const uint32_t slot = frameId % kSnapshotSlots;
     if (taggedDepth_ && hasTaggedDepthFrameId_ && taggedDepthFrameId_ == frameId &&
-        !(depthRing_[slot].valid && !depthRing_[slot].fromUpscaler && depthRing_[slot].frameId == frameId))
+        !(depthRing_[slot].valid && depthRing_[slot].frameId == frameId))
     {
         if (snapshotDepthOnCmdList(cmdList, frameId, taggedDepth_, taggedDepthW_, taggedDepthH_, taggedDepthState_,
                                    /*isUpscaler=*/false))
@@ -767,7 +774,7 @@ void FrameWarpEngine::completePendingLatencySample(bool waitedOnPreviousFence)
     pendingLatSample_.valid = false;
 }
 
-void FrameWarpEngine::submitMvProbeOnly(ID3D12CommandQueue* queue, int depthSlot, int mvSlot)
+void FrameWarpEngine::submitMvProbeOnly(ID3D12CommandQueue* queue, int depthSlot, bool depthFromUpscaler, int mvSlot)
 {
     if (!initialized_.load(std::memory_order_relaxed) || deviceLost_ || !queue || !fence_ || mvSlot < 0 ||
         mvRing_[mvSlot].probed || !cmdList_ || !mvProbePso_ || !mvProbeRootSig_ || !auxHeap_)
@@ -801,8 +808,8 @@ void FrameWarpEngine::submitMvProbeOnly(ID3D12CommandQueue* queue, int depthSlot
     if (FAILED(slot.alloc->Reset()) || FAILED(cmdList_->Reset(slot.alloc, nullptr)))
         return;
 
-    const bool didDepthExtract = dispatchDepthExtractPass(presentSlotIdx, depthSlot);
-    const bool submitted = dispatchMvProbePass(presentSlotIdx, depthSlot, mvSlot, true);
+    const bool didDepthExtract = dispatchDepthExtractPass(presentSlotIdx, depthSlot, depthFromUpscaler);
+    const bool submitted = dispatchMvProbePass(presentSlotIdx, depthSlot, depthFromUpscaler, mvSlot, true);
     if (FAILED(cmdList_->Close()) || !submitted)
         return;
 
@@ -818,7 +825,7 @@ void FrameWarpEngine::submitMvProbeOnly(ID3D12CommandQueue* queue, int depthSlot
     fenceValue_ = nextFence;
     slot.fenceValue = nextFence;
     if (didDepthExtract && depthSlot >= 0)
-        depthRing_[depthSlot].extracted = true;
+        depthSnapshotAt(depthSlot, depthFromUpscaler).extracted = true;
     slot.mvProbeFenceValue = nextFence;
     slot.mvProbePending = true;
     mvRing_[mvSlot].probed = true;
@@ -1005,15 +1012,16 @@ bool FrameWarpEngine::onBeforePresent(ID3D12CommandQueue* queue, ID3D12Resource*
     // Pick a frame-matched depth snapshot. Never read live game depth while FG is active.
     ID3D12Resource* depthTex = nullptr;
     int depthSlot = -1;
+    bool depthFromUpscaler = false;
     uint32_t depthW = 0;
     uint32_t depthH = 0;
     bool usingLiveDepth = false;
 
-    const auto isDepthSlotUsable = [this](int slotIdx) -> bool
+    const auto isDepthSlotUsable = [this](int slotIdx, bool fromUpscaler) -> bool
     {
-        if (slotIdx < 0)
+        if (slotIdx < 0 || slotIdx >= static_cast<int>(kSnapshotSlots))
             return false;
-        const DepthSnapshot& d = depthRing_[slotIdx];
+        const DepthSnapshot& d = depthSnapshotAt(slotIdx, fromUpscaler);
         return d.valid && d.tex && (!d.needsExtract || (depthExtractPso_ && depthExtractRootSig_ && auxHeap_));
     };
 
@@ -1022,23 +1030,37 @@ bool FrameWarpEngine::onBeforePresent(ID3D12CommandQueue* queue, ID3D12Resource*
     {
         if (upscalerDepthFresh)
         {
-            if (isDepthSlotUsable(static_cast<int>(snapSlot)) && depthRing_[snapSlot].fromUpscaler &&
-                depthRing_[snapSlot].frameId == targetFrameId)
+            if (isDepthSlotUsable(static_cast<int>(snapSlot), true) &&
+                upscalerDepthRing_[snapSlot].frameId == targetFrameId)
+            {
                 depthSlot = static_cast<int>(snapSlot);
-            else if (isDepthSlotUsable(lastUpscalerDepthSlot_) && depthRing_[lastUpscalerDepthSlot_].fromUpscaler)
+                depthFromUpscaler = true;
+            }
+            else if (isDepthSlotUsable(lastUpscalerDepthSlot_, true))
+            {
                 depthSlot = lastUpscalerDepthSlot_;
+                depthFromUpscaler = true;
+            }
         }
     }
     else
     {
-        if (!streamlineDepthFresh && upscalerDepthFresh && isDepthSlotUsable(lastUpscalerDepthSlot_) &&
-            depthRing_[lastUpscalerDepthSlot_].fromUpscaler)
+        if (!streamlineDepthFresh && upscalerDepthFresh && isDepthSlotUsable(lastUpscalerDepthSlot_, true))
+        {
             depthSlot = lastUpscalerDepthSlot_;
-        else if (streamlineDepthFresh && isDepthSlotUsable(static_cast<int>(snapSlot)) &&
-                 !depthRing_[snapSlot].fromUpscaler && depthRing_[snapSlot].frameId == targetFrameId)
+            depthFromUpscaler = true;
+        }
+        else if (streamlineDepthFresh && isDepthSlotUsable(static_cast<int>(snapSlot), false) &&
+                 depthRing_[snapSlot].frameId == targetFrameId)
+        {
             depthSlot = static_cast<int>(snapSlot);
-        else if (streamlineDepthFresh && isDepthSlotUsable(lastDepthSlot_) && !depthRing_[lastDepthSlot_].fromUpscaler)
+            depthFromUpscaler = false;
+        }
+        else if (streamlineDepthFresh && isDepthSlotUsable(lastDepthSlot_, false))
+        {
             depthSlot = lastDepthSlot_;
+            depthFromUpscaler = false;
+        }
     }
 
     int mvSlot = -1;
@@ -1057,7 +1079,7 @@ bool FrameWarpEngine::onBeforePresent(ID3D12CommandQueue* queue, ID3D12Resource*
 
     if (depthSlot >= 0)
     {
-        const DepthSnapshot& d = depthRing_[depthSlot];
+        const DepthSnapshot& d = depthSnapshotAt(depthSlot, depthFromUpscaler);
         depthTex = d.tex;
         depthW = d.depthW;
         depthH = d.depthH;
@@ -1291,7 +1313,7 @@ bool FrameWarpEngine::onBeforePresent(ID3D12CommandQueue* queue, ID3D12Resource*
         {
             temporalHud_.reset();
             if (useUniversalPath && mvSlot >= 0)
-                submitMvProbeOnly(queue, depthSlot, mvSlot);
+                submitMvProbeOnly(queue, depthSlot, depthFromUpscaler, mvSlot);
         }
         {
             std::scoped_lock daLock(drawAheadMutex_);
@@ -1416,7 +1438,7 @@ bool FrameWarpEngine::onBeforePresent(ID3D12CommandQueue* queue, ID3D12Resource*
                           D3D12_RESOURCE_STATE_NON_PIXEL_SHADER_RESOURCE);
 
     // Extract plane 0 (depth) from packed depth-stencil snapshots into clean R32_FLOAT.
-    const bool didDepthExtract = dispatchDepthExtractPass(presentSlotIdx, depthSlot);
+    const bool didDepthExtract = dispatchDepthExtractPass(presentSlotIdx, depthSlot, depthFromUpscaler);
 
     bool depthInverted = sourceCam.depthInverted;
     if (config_.depthInvertedOverride == DepthInversionOverride::ForceNormal)
@@ -1437,33 +1459,32 @@ bool FrameWarpEngine::onBeforePresent(ID3D12CommandQueue* queue, ID3D12Resource*
     bool updatePrevBackbuffer = false;
     uint32_t nextTemporalPing = temporalHudPing_;
     dispatchNoWarpMaskPass(presentSlotIdx, width, height, static_cast<uint32_t>(bbDesc.Format),
-                           static_cast<uint32_t>(bbComparableFmt), targetFrameId, depthSlot, depthW, depthH,
-                           depthInverted, streamlineDepthFresh, useUniversalPath, hostFgActive, useHudPairThisFrame,
-                           fgPhase, sourceCam, noWarpMaskForEval, maskW, maskH, updatePrevBackbuffer, nextTemporalPing);
+                           static_cast<uint32_t>(bbComparableFmt), targetFrameId, depthSlot, depthFromUpscaler, depthW,
+                           depthH, depthInverted, streamlineDepthFresh, useUniversalPath, hostFgActive,
+                           useHudPairThisFrame, fgPhase, sourceCam, noWarpMaskForEval, maskW, maskH,
+                           updatePrevBackbuffer, nextTemporalPing);
 
     // Third-person character protection mask (depth silhouette + optional MV residual).
-    dispatchCharacterMaskPass(presentSlotIdx, targetFrameId, depthSlot, mvSlot, depthTex, depthW, depthH, hostFgActive,
-                              fgPhase, sourceCam, noWarpMaskForEval, maskW, maskH);
+    dispatchCharacterMaskPass(presentSlotIdx, targetFrameId, depthSlot, depthFromUpscaler, mvSlot, depthTex, depthW,
+                              depthH, hostFgActive, fgPhase, sourceCam, noWarpMaskForEval, maskW, maskH);
 
     // Lightweight 8x8 motion-vector camera probe in Universal mode.
-    const bool submitMvProbe = dispatchMvProbePass(presentSlotIdx, depthSlot, mvSlot, useUniversalPath);
+    const bool submitMvProbe =
+        dispatchMvProbePass(presentSlotIdx, depthSlot, depthFromUpscaler, mvSlot, useUniversalPath);
 
     const uint32_t padPx = std::min<uint32_t>((config_.mirrorEdgePadPx + 7u) & ~7u, 128u);
     if (padPx == 0u)
         retireMirrorPadTextures();
 
+    const DepthSnapshot* activeDepthSnap = (depthSlot >= 0) ? &depthSnapshotAt(depthSlot, depthFromUpscaler) : nullptr;
     const bool canMirrorPad = padPx > 0u && mirrorPadRgbaPso_ && mirrorPadRgbaRootSig_ && mirrorPadRPso_ &&
-                              mirrorPadRRootSig_ && auxHeap_ && depthSlot >= 0 &&
-                              (depthRing_[depthSlot].format == static_cast<uint32_t>(DXGI_FORMAT_R32_FLOAT) ||
-                               depthRing_[depthSlot].format == static_cast<uint32_t>(DXGI_FORMAT_R16_UNORM));
+                              mirrorPadRRootSig_ && auxHeap_ && activeDepthSnap != nullptr &&
+                              (activeDepthSnap->format == static_cast<uint32_t>(DXGI_FORMAT_R32_FLOAT) ||
+                               activeDepthSnap->format == static_cast<uint32_t>(DXGI_FORMAT_R16_UNORM));
     const uint32_t depthSubW =
-        (depthSlot >= 0)
-            ? ((depthW > 0u && depthW <= depthRing_[depthSlot].width) ? depthW : depthRing_[depthSlot].width)
-            : 0u;
+        activeDepthSnap ? ((depthW > 0u && depthW <= activeDepthSnap->width) ? depthW : activeDepthSnap->width) : 0u;
     const uint32_t depthSubH =
-        (depthSlot >= 0)
-            ? ((depthH > 0u && depthH <= depthRing_[depthSlot].height) ? depthH : depthRing_[depthSlot].height)
-            : 0u;
+        activeDepthSnap ? ((depthH > 0u && depthH <= activeDepthSnap->height) ? depthH : activeDepthSnap->height) : 0u;
     const bool useMirrorPad =
         canMirrorPad && ensureMirrorPadTextures(width, height, padPx, static_cast<uint32_t>(bbDesc.Format), depthSubW,
                                                 depthSubH, useHudPairThisFrame, noWarpMaskForEval != nullptr);
@@ -1540,7 +1561,7 @@ bool FrameWarpEngine::onBeforePresent(ID3D12CommandQueue* queue, ID3D12Resource*
                 fenceValue_ = nextFence;
                 slot.fenceValue = nextFence;
                 if (didDepthExtract && depthSlot >= 0)
-                    depthRing_[depthSlot].extracted = true;
+                    depthSnapshotAt(depthSlot, depthFromUpscaler).extracted = true;
             }
         }
         recordWarpSkip(status_, WarpPauseReason::InvalidMatrix, WarpSkipBucket::Other);
@@ -1551,8 +1572,8 @@ bool FrameWarpEngine::onBeforePresent(ID3D12CommandQueue* queue, ID3D12Resource*
     if (useMirrorPad)
     {
         dispatchMirrorPadPasses(presentSlotIdx, width, height, static_cast<uint32_t>(bbComparableFmt), padLayout.scaleX,
-                                padLayout.scaleY, colourForWarp, useHudPairThisFrame, depthSlot, depthTex, depthSubW,
-                                depthSubH, noWarpMaskForEval, maskW, maskH);
+                                padLayout.scaleY, colourForWarp, useHudPairThisFrame, depthSlot, depthFromUpscaler,
+                                depthTex, depthSubW, depthSubH, noWarpMaskForEval, maskW, maskH);
     }
 
     const bool transitionDepth = !useMirrorPad && usingLiveDepth && taggedDepthState_ != UINT32_MAX &&
@@ -1718,7 +1739,7 @@ bool FrameWarpEngine::onBeforePresent(ID3D12CommandQueue* queue, ID3D12Resource*
     fenceValue_ = nextFence;
     slot.fenceValue = nextFence;
     if (didDepthExtract && depthSlot >= 0)
-        depthRing_[depthSlot].extracted = true;
+        depthSnapshotAt(depthSlot, depthFromUpscaler).extracted = true;
     if (submitMvProbe)
     {
         slot.mvProbeFenceValue = nextFence;

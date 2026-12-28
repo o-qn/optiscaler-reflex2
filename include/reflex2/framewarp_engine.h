@@ -63,6 +63,8 @@ class FrameWarpEngine
     bool pollDrawAheadSettle(int32_t& outSettleDx, int32_t& outSettleDy, int64_t& outLeadTotalX,
                              int64_t& outLeadTotalY);
     void resetDrawAheadLead();
+    // Pauses Draw Ahead lead injection without changing warp pause status, skip counters, or tracked lead totals.
+    void pauseDrawAhead();
 
     void setConfig(const WarpConfig& cfg);
     WarpConfig config() const;
@@ -148,7 +150,6 @@ class FrameWarpEngine
         uint32_t depthH = 0;
         bool needsExtract = false;
         bool extracted = false;
-        bool fromUpscaler = false;
         bool valid = false;
     };
 
@@ -204,7 +205,16 @@ class FrameWarpEngine
                                  uint32_t depthSubW, uint32_t depthSubH, bool needHudPair, bool needMask);
     void retireMirrorPadTextures();
     bool ensureDepthSnapshot(uint32_t slot, uint32_t width, uint32_t height, uint32_t readableFormat, uint32_t flags,
-                             bool needsExtract = false, uint32_t rawFormat = 0, uint32_t rawSrvFormat = 0);
+                             bool needsExtract = false, uint32_t rawFormat = 0, uint32_t rawSrvFormat = 0,
+                             bool isUpscaler = false);
+    DepthSnapshot& depthSnapshotAt(int slot, bool fromUpscaler)
+    {
+        return fromUpscaler ? upscalerDepthRing_[slot] : depthRing_[slot];
+    }
+    const DepthSnapshot& depthSnapshotAt(int slot, bool fromUpscaler) const
+    {
+        return fromUpscaler ? upscalerDepthRing_[slot] : depthRing_[slot];
+    }
     bool ensureHudlessSnapshot(uint32_t slot, uint32_t width, uint32_t height, uint32_t rawFormat);
     bool ensureMvSnapshot(uint32_t slot, uint32_t width, uint32_t height, uint32_t readableFormat);
     bool ensureMvProbeTexture();
@@ -218,27 +228,30 @@ class FrameWarpEngine
     bool waitForGpuFence(uint64_t targetFence, uint32_t timeoutMs);
     void markDeviceLost(const char* message);
     void completePendingLatencySample(bool waitedOnPreviousFence);
-    bool dispatchDepthExtractPass(uint32_t presentSlotIdx, int depthSlot);
+    bool dispatchDepthExtractPass(uint32_t presentSlotIdx, int depthSlot, bool depthFromUpscaler);
     bool dispatchHudCoverPass(uint32_t presentSlotIdx, uint32_t width, uint32_t height, uint32_t bbComparableFmt,
                               uint32_t targetFrameId, uint32_t snapSlot, bool hostFgActive,
                               const FgPresentPhase& fgPhase, ID3D12Resource*& outColourForWarp,
                               bool& inOutUiMaskInSrvState);
     void dispatchNoWarpMaskPass(uint32_t presentSlotIdx, uint32_t width, uint32_t height, uint32_t bbFormat,
-                                uint32_t bbComparableFmt, uint32_t targetFrameId, int depthSlot, uint32_t depthW,
-                                uint32_t depthH, bool depthInverted, bool streamlineDepthFresh, bool useUniversalPath,
-                                bool hostFgActive, bool useHudPairThisFrame, const FgPresentPhase& fgPhase,
-                                const CameraConstants& sourceCam, ID3D12Resource*& outMask, uint32_t& outMaskW,
-                                uint32_t& outMaskH, bool& outUpdatePrevBackbuffer, uint32_t& outNextTemporalPing);
-    void dispatchCharacterMaskPass(uint32_t presentSlotIdx, uint32_t targetFrameId, int depthSlot, int mvSlot,
-                                   ID3D12Resource* depthTex, uint32_t depthW, uint32_t depthH, bool hostFgActive,
-                                   const FgPresentPhase& fgPhase, const CameraConstants& sourceCam,
-                                   ID3D12Resource*& inOutMask, uint32_t& inOutMaskW, uint32_t& inOutMaskH);
-    bool dispatchMvProbePass(uint32_t presentSlotIdx, int depthSlot, int mvSlot, bool useUniversalPath);
-    void submitMvProbeOnly(ID3D12CommandQueue* queue, int depthSlot, int mvSlot);
+                                uint32_t bbComparableFmt, uint32_t targetFrameId, int depthSlot, bool depthFromUpscaler,
+                                uint32_t depthW, uint32_t depthH, bool depthInverted, bool streamlineDepthFresh,
+                                bool useUniversalPath, bool hostFgActive, bool useHudPairThisFrame,
+                                const FgPresentPhase& fgPhase, const CameraConstants& sourceCam,
+                                ID3D12Resource*& outMask, uint32_t& outMaskW, uint32_t& outMaskH,
+                                bool& outUpdatePrevBackbuffer, uint32_t& outNextTemporalPing);
+    void dispatchCharacterMaskPass(uint32_t presentSlotIdx, uint32_t targetFrameId, int depthSlot,
+                                   bool depthFromUpscaler, int mvSlot, ID3D12Resource* depthTex, uint32_t depthW,
+                                   uint32_t depthH, bool hostFgActive, const FgPresentPhase& fgPhase,
+                                   const CameraConstants& sourceCam, ID3D12Resource*& inOutMask, uint32_t& inOutMaskW,
+                                   uint32_t& inOutMaskH);
+    bool dispatchMvProbePass(uint32_t presentSlotIdx, int depthSlot, bool depthFromUpscaler, int mvSlot,
+                             bool useUniversalPath);
+    void submitMvProbeOnly(ID3D12CommandQueue* queue, int depthSlot, bool depthFromUpscaler, int mvSlot);
     void dispatchMirrorPadPasses(uint32_t presentSlotIdx, uint32_t width, uint32_t height, uint32_t bbComparableFmt,
                                  float scaleX, float scaleY, ID3D12Resource* colourForWarp, bool useHudPairThisFrame,
-                                 int depthSlot, ID3D12Resource* depthTex, uint32_t depthSubW, uint32_t depthSubH,
-                                 ID3D12Resource* noWarpMaskForEval, uint32_t maskW, uint32_t maskH);
+                                 int depthSlot, bool depthFromUpscaler, ID3D12Resource* depthTex, uint32_t depthSubW,
+                                 uint32_t depthSubH, ID3D12Resource* noWarpMaskForEval, uint32_t maskW, uint32_t maskH);
     bool dispatchEdgeBlurPass(uint32_t presentSlotIdx, ID3D12Resource* backbuffer, uint32_t width, uint32_t height,
                               uint32_t bbFormat, uint32_t bbComparableFmt, bool depthInverted, bool useHudPairThisFrame,
                               bool& inOutUiMaskInSrvState, ID3D12Resource* noWarpMaskForEval, uint32_t maskW,
@@ -345,6 +358,8 @@ class FrameWarpEngine
     bool hasTaggedHudlessFrameId_ = false;
 
     DepthSnapshot depthRing_[kSnapshotSlots] {};
+    // Lazily allocated only when onUpscalerInputs() captures depth (zero extra VRAM for pure Streamline games).
+    DepthSnapshot upscalerDepthRing_[kSnapshotSlots] {};
     HudlessSnapshot hudlessRing_[kSnapshotSlots] {};
     MvSnapshot mvRing_[kSnapshotSlots] {};
     int lastDepthSlot_ = -1;
