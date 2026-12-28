@@ -3,6 +3,7 @@
 
 #include <cmath>
 #include <cstdio>
+#include <limits>
 
 using namespace reflex2;
 
@@ -1000,6 +1001,196 @@ bool testMismatchResetsEasingResidual()
     return true;
 }
 
+bool testStretchResetOnUncommandedTurnAndTrustCut()
+{
+    // 1. Uncommanded counts==0 turn during active stretch must reset stretch rather than poison sensitivity.
+    {
+        CameraTracker tracker;
+        uint32_t frame = 1;
+        float yaw = 0.0f;
+        CameraConstants prev = makeCam(frame++, yaw, 0.0f);
+
+        for (int cycle = 0; cycle < 6; ++cycle)
+        {
+            for (int i = 0; i < 3; ++i)
+            {
+                yaw += 0.1f;
+                CameraConstants cur = makeCam(frame++, yaw, 0.0f);
+                tracker.updateCalibration(prev, cur, 5, 0);
+                prev = cur;
+            }
+            yaw += 12.0f;
+            CameraConstants snap = makeCam(frame++, yaw, 0.0f);
+            tracker.updateCalibration(prev, snap, 0, 0);
+            prev = snap;
+            for (int i = 0; i < 3; ++i)
+            {
+                yaw += 0.1f;
+                CameraConstants cur = makeCam(frame++, yaw, 0.0f);
+                tracker.updateCalibration(prev, cur, 5, 0);
+                prev = cur;
+            }
+        }
+        if (tracker.measuredYawDegPerCount() > 0.05f || tracker.isYawTrusted())
+        {
+            std::fprintf(stderr, "stretch uncommanded turn test: poisoned sensitivity=%.5f trusted=%d\n",
+                         tracker.measuredYawDegPerCount(), tracker.isYawTrusted() ? 1 : 0);
+            return false;
+        }
+    }
+
+    // 2. Wrong-sign mismatch (trustCut) during active stretch must reset stretch and not poison window.
+    {
+        CameraTracker tracker;
+        uint32_t frame = 1;
+        float yaw = 0.0f;
+        CameraConstants prev = makeCam(frame++, yaw, 0.0f);
+
+        for (int i = 0; i < 6; ++i)
+        {
+            yaw += 3.0f;
+            CameraConstants cur = makeCam(frame++, yaw, 0.0f);
+            tracker.updateCalibration(prev, cur, 25, 0);
+            prev = cur;
+        }
+        if (std::fabs(tracker.measuredYawDegPerCount() - 0.12f) > 0.005f)
+        {
+            std::fprintf(stderr, "stretch trustCut test: warmup failed (got %.5f)\n", tracker.measuredYawDegPerCount());
+            return false;
+        }
+
+        for (int cycle = 0; cycle < 9; ++cycle)
+        {
+            for (int i = 0; i < 3; ++i)
+            {
+                yaw += 0.6f;
+                CameraConstants cur = makeCam(frame++, yaw, 0.0f);
+                tracker.updateCalibration(prev, cur, 5, 0);
+                prev = cur;
+            }
+            yaw -= 5.0f;
+            CameraConstants bad = makeCam(frame++, yaw, 0.0f);
+            tracker.updateCalibration(prev, bad, 5, 0);
+            prev = bad;
+            for (int i = 0; i < 2; ++i)
+            {
+                yaw += 0.6f;
+                CameraConstants cur = makeCam(frame++, yaw, 0.0f);
+                tracker.updateCalibration(prev, cur, 5, 0);
+                prev = cur;
+            }
+        }
+        if (std::fabs(tracker.measuredYawDegPerCount() - 0.12f) > 0.01f)
+        {
+            std::fprintf(stderr, "stretch trustCut test: sensitivity poisoned to %.5f (expected ~0.12)\n",
+                         tracker.measuredYawDegPerCount());
+            return false;
+        }
+    }
+    return true;
+}
+
+bool testCoastOvershootAndPoleClampResidual()
+{
+    // 1. Coast overshoot must clamp easingResidualDeg to 0 instead of flipping sign.
+    {
+        CameraTracker tracker;
+        uint32_t frame = 1;
+        float yaw = 0.0f;
+        CameraConstants prev = makeCam(frame++, yaw, 0.0f);
+
+        // 6 frames lock known=true (trust=0), 4 more push trust to 4.
+        for (int i = 0; i < 10; ++i)
+        {
+            yaw += 3.0f;
+            CameraConstants cur = makeCam(frame++, yaw, 0.0f);
+            tracker.updateCalibration(prev, cur, 25, 0);
+            prev = cur;
+        }
+        // Build +4.0 deg lag residual while keeping trust at kTrustOn (3).
+        for (int i = 0; i < 2; ++i)
+        {
+            yaw += 1.0f;
+            CameraConstants cur = makeCam(frame++, yaw, 0.0f);
+            tracker.updateCalibration(prev, cur, 25, 0);
+            prev = cur;
+        }
+        if (!tracker.isYawTrusted())
+        {
+            std::fprintf(stderr, "coast overshoot test: expected yaw trusted before coast\n");
+            return false;
+        }
+        // Coast overshoots +4.0 residual by +1.5 (still <= 4.0*1.35+0.35 = 5.75).
+        yaw += 5.5f;
+        CameraConstants coast = makeCam(frame++, yaw, 0.0f);
+        tracker.updateCalibration(prev, coast, 0, 0);
+        prev = coast;
+        // Opposite-direction snap (-2.0 deg) must NOT be absorbed by a flipped negative residual.
+        yaw -= 2.0f;
+        CameraConstants opposite = makeCam(frame++, yaw, 0.0f);
+        tracker.updateCalibration(prev, opposite, 0, 0);
+        if (tracker.isYawTrusted())
+        {
+            std::fprintf(stderr, "coast overshoot test: opposite snap absorbed by flipped residual\n");
+            return false;
+        }
+    }
+
+    // 2. Pole-clamped stalled pitch axis (angleDeg ~ 0) must not wind up easingResidualDeg to +-12 deg.
+    {
+        CameraTracker tracker;
+        uint32_t frame = 1;
+        float yaw = 0.0f;
+        float pitch = -40.0f;
+        CameraConstants prev = makeCam(frame++, yaw, pitch);
+
+        for (int i = 0; i < 10; ++i)
+        {
+            pitch += 2.4f;
+            CameraConstants cur = makeCam(frame++, yaw, pitch);
+            tracker.updateCalibration(prev, cur, 0, -20);
+            prev = cur;
+        }
+        if (!tracker.isPitchTrusted())
+        {
+            std::fprintf(stderr, "pole clamp test: expected pitch trusted after warmup\n");
+            return false;
+        }
+        // Yaw moves normally (bypassing still guard) while pitch stays clamped with small mouse deltas.
+        for (int i = 0; i < 60; ++i)
+        {
+            yaw += 3.0f;
+            CameraConstants cur = makeCam(frame++, yaw, pitch);
+            tracker.updateCalibration(prev, cur, 25, -2);
+            prev = cur;
+        }
+        if (!tracker.isPitchTrusted())
+        {
+            std::fprintf(stderr, "pole clamp test: expected pitch still trusted at clamp\n");
+            return false;
+        }
+        // One +15 deg snap (would pass 12*1.35+0.35 = 16.55 if wound up) + three +1.0 deg turns
+        // must drop trust from kTrustMax (12) -> 9 -> 6 -> 3 -> 0.
+        pitch += 15.0f;
+        CameraConstants snap = makeCam(frame++, yaw, pitch);
+        tracker.updateCalibration(prev, snap, 0, 0);
+        prev = snap;
+        for (int i = 0; i < 3; ++i)
+        {
+            pitch += 1.0f;
+            CameraConstants cur = makeCam(frame++, yaw, pitch);
+            tracker.updateCalibration(prev, cur, 0, 0);
+            prev = cur;
+        }
+        if (tracker.isPitchTrusted())
+        {
+            std::fprintf(stderr, "pole clamp test: +15 deg snap was absorbed by wound-up residual\n");
+            return false;
+        }
+    }
+    return true;
+}
+
 } // namespace
 
 int main()
@@ -1033,6 +1224,10 @@ int main()
     if (!testEasedThirdPersonStartStopReversal())
         return 1;
     if (!testMismatchResetsEasingResidual())
+        return 1;
+    if (!testStretchResetOnUncommandedTurnAndTrustCut())
+        return 1;
+    if (!testCoastOvershootAndPoleClampResidual())
         return 1;
     std::printf("test_camera_tracker: all tests passed\n");
     return 0;

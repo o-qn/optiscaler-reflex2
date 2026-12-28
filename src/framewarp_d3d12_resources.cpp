@@ -17,6 +17,7 @@
 
 #include <algorithm>
 #include <cmath>
+#include <cstdint>
 #include <cstring>
 
 namespace reflex2
@@ -221,8 +222,14 @@ void FrameWarpEngine::flushRetiredResources(bool forceAll)
 
 bool FrameWarpEngine::waitForGpuFence(uint64_t targetFence, uint32_t timeoutMs)
 {
-    if (!fence_ || !fenceEvent_ || targetFence == 0ull || fence_->GetCompletedValue() >= targetFence)
+    if (!fence_ || !fenceEvent_ || targetFence == 0ull)
         return true;
+    const UINT64 completed = fence_->GetCompletedValue();
+    if (completed == UINT64_MAX)
+        return false;
+    if (completed >= targetFence)
+        return true;
+    ResetEvent(static_cast<HANDLE>(fenceEvent_));
     if (FAILED(fence_->SetEventOnCompletion(targetFence, static_cast<HANDLE>(fenceEvent_))))
         return false;
     return WaitForSingleObject(static_cast<HANDLE>(fenceEvent_), timeoutMs) == WAIT_OBJECT_0;
@@ -1009,11 +1016,11 @@ void FrameWarpEngine::snapshotMvOnCmdList(ID3D12GraphicsCommandList* cmdList, co
     entry.probed = false;
 }
 
-void FrameWarpEngine::snapshotDepthOnCmdList(ID3D12GraphicsCommandList* cmdList, uint32_t frameId, ID3D12Resource* src,
-                                             uint32_t srcW, uint32_t srcH, uint32_t srcState)
+bool FrameWarpEngine::snapshotDepthOnCmdList(ID3D12GraphicsCommandList* cmdList, uint32_t frameId, ID3D12Resource* src,
+                                             uint32_t srcW, uint32_t srcH, uint32_t srcState, bool isUpscaler)
 {
     if (!initialized_.load(std::memory_order_acquire) || !device_ || !cmdList || !src)
-        return;
+        return false;
 
     const D3D12_RESOURCE_DESC desc = src->GetDesc();
     if (desc.Dimension != D3D12_RESOURCE_DIMENSION_TEXTURE2D || desc.SampleDesc.Count != 1)
@@ -1023,12 +1030,14 @@ void FrameWarpEngine::snapshotDepthOnCmdList(ID3D12GraphicsCommandList* cmdList,
             loggedMsaaDepth_ = true;
             logMessage(LogLevel::Warn, "skipping MSAA depth snapshot");
         }
-        return;
+        return false;
     }
 
     DXGI_FORMAT rawFmt = DXGI_FORMAT_UNKNOWN;
     DXGI_FORMAT rawSrvFmt = DXGI_FORMAT_UNKNOWN;
     const bool isPacked = d3d12::classifyPackedDepthStencil(desc.Format, rawFmt, rawSrvFmt);
+    if (isPacked && (!depthExtractPso_ || !depthExtractRootSig_ || !auxHeap_))
+        return false;
     D3D12_RESOURCE_FLAGS snapFlags = D3D12_RESOURCE_FLAG_NONE;
     const DXGI_FORMAT readableFmt =
         isPacked ? DXGI_FORMAT_R32_FLOAT : d3d12::toReadableDepthFormat(desc.Format, desc.Flags, snapFlags);
@@ -1039,7 +1048,7 @@ void FrameWarpEngine::snapshotDepthOnCmdList(ID3D12GraphicsCommandList* cmdList,
     if (!ensureDepthSnapshot(slot, width, height, static_cast<uint32_t>(readableFmt), static_cast<uint32_t>(snapFlags),
                              isPacked, static_cast<uint32_t>(rawFmt), static_cast<uint32_t>(rawSrvFmt)))
     {
-        return;
+        return false;
     }
 
     DepthSnapshot& entry = depthRing_[slot];
@@ -1098,8 +1107,11 @@ void FrameWarpEngine::snapshotDepthOnCmdList(ID3D12GraphicsCommandList* cmdList,
     entry.frameId = frameId;
     entry.depthW = (srcW != 0u) ? srcW : width;
     entry.depthH = (srcH != 0u) ? srcH : height;
+    entry.fromUpscaler = isUpscaler;
     entry.valid = true;
-    lastDepthSlot_ = static_cast<int>(slot);
+    if (!isUpscaler)
+        lastDepthSlot_ = static_cast<int>(slot);
+    return true;
 }
 
 void FrameWarpEngine::snapshotHudlessOnCmdList(ID3D12GraphicsCommandList* cmdList, uint32_t frameId,

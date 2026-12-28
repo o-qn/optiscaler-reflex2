@@ -143,6 +143,7 @@ class FrameWarpEngine
         uint32_t depthW = 0;
         uint32_t depthH = 0;
         bool needsExtract = false;
+        bool fromUpscaler = false;
         bool valid = false;
     };
 
@@ -202,8 +203,8 @@ class FrameWarpEngine
     bool ensureHudlessSnapshot(uint32_t slot, uint32_t width, uint32_t height, uint32_t rawFormat);
     bool ensureMvSnapshot(uint32_t slot, uint32_t width, uint32_t height, uint32_t readableFormat);
     bool ensureMvProbeTexture();
-    void snapshotDepthOnCmdList(ID3D12GraphicsCommandList* cmdList, uint32_t frameId, ID3D12Resource* src,
-                                uint32_t srcW, uint32_t srcH, uint32_t srcState);
+    bool snapshotDepthOnCmdList(ID3D12GraphicsCommandList* cmdList, uint32_t frameId, ID3D12Resource* src,
+                                uint32_t srcW, uint32_t srcH, uint32_t srcState, bool isUpscaler = false);
     void snapshotHudlessOnCmdList(ID3D12GraphicsCommandList* cmdList, uint32_t frameId, ID3D12Resource* src,
                                   uint32_t srcState);
     void snapshotMvOnCmdList(ID3D12GraphicsCommandList* cmdList, const UpscalerFrameInputs& in, uint32_t slot,

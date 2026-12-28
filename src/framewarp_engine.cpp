@@ -475,9 +475,10 @@ void FrameWarpEngine::onUpscalerInputs(const UpscalerFrameInputs& in, ID3D12Grap
     const uint32_t slot = in.frameId % kSnapshotSlots;
     if (needDepth && in.depth)
     {
-        snapshotDepthOnCmdList(cmdList, in.frameId, static_cast<ID3D12Resource*>(in.depth), in.depthW, in.depthH,
-                               in.depthState);
-        if (depthRing_[slot].valid && depthRing_[slot].tex)
+        if (snapshotDepthOnCmdList(cmdList, in.frameId, static_cast<ID3D12Resource*>(in.depth), in.depthW, in.depthH,
+                                   in.depthState, /*isUpscaler=*/true) &&
+            depthRing_[slot].valid && depthRing_[slot].fromUpscaler && depthRing_[slot].frameId == in.frameId &&
+            depthRing_[slot].tex)
         {
             lastUpscalerDepthSlot_ = static_cast<int>(slot);
             lastUpscalerDepthUs_ = nowUs;
@@ -489,7 +490,7 @@ void FrameWarpEngine::onUpscalerInputs(const UpscalerFrameInputs& in, ID3D12Grap
         if (needMvOnly && in.mv)
         {
             snapshotMvOnCmdList(cmdList, in, slot, 0, 0, 0, 0, 0);
-            if (mvRing_[slot].valid && mvRing_[slot].tex)
+            if (mvRing_[slot].valid && mvRing_[slot].frameId == in.frameId && mvRing_[slot].tex)
                 lastUpscalerMvSlot_ = static_cast<int>(slot);
         }
         return;
@@ -593,7 +594,7 @@ void FrameWarpEngine::onUpscalerInputs(const UpscalerFrameInputs& in, ID3D12Grap
     if (in.mv)
     {
         snapshotMvOnCmdList(cmdList, in, slot, dConsumedX, dConsumedY, dArrivedX, dArrivedY, dtUs);
-        if (mvRing_[slot].valid && mvRing_[slot].tex)
+        if (mvRing_[slot].valid && mvRing_[slot].frameId == in.frameId && mvRing_[slot].tex)
             lastUpscalerMvSlot_ = static_cast<int>(slot);
     }
 }
@@ -643,7 +644,7 @@ void FrameWarpEngine::onStreamlineResources(ID3D12Resource* depth, uint32_t dept
         return;
 
     if (depth)
-        snapshotDepthOnCmdList(cmdList, snapFrameId, depth, depthW, depthH, depthState);
+        snapshotDepthOnCmdList(cmdList, snapFrameId, depth, depthW, depthH, depthState, /*isUpscaler=*/false);
     if (hudless && config_.useHudless && hudlessLifecycle != d3d12::kResourceLifecycleValidUntilPresent)
         snapshotHudlessOnCmdList(cmdList, snapFrameId, hudless, hudlessState);
 }
@@ -656,9 +657,10 @@ void FrameWarpEngine::onStreamlineEvaluate(uint32_t frameId, ID3D12GraphicsComma
 
     const uint32_t slot = frameId % kSnapshotSlots;
     if (taggedDepth_ && hasTaggedDepthFrameId_ && taggedDepthFrameId_ == frameId &&
-        !(depthRing_[slot].valid && depthRing_[slot].frameId == frameId))
+        !(depthRing_[slot].valid && !depthRing_[slot].fromUpscaler && depthRing_[slot].frameId == frameId))
     {
-        snapshotDepthOnCmdList(cmdList, frameId, taggedDepth_, taggedDepthW_, taggedDepthH_, taggedDepthState_);
+        snapshotDepthOnCmdList(cmdList, frameId, taggedDepth_, taggedDepthW_, taggedDepthH_, taggedDepthState_,
+                               /*isUpscaler=*/false);
     }
 
     if (config_.useHudless && taggedHudless_ && hasTaggedHudlessFrameId_ && taggedHudlessFrameId_ == frameId &&
@@ -869,7 +871,8 @@ bool FrameWarpEngine::onBeforePresent(ID3D12CommandQueue* queue, ID3D12Resource*
     {
         if (!streamlineMarkersFresh)
         {
-            status_.hasDepth = streamlineDepthFresh && (lastDepthSlot_ >= 0 || taggedDepth_ != nullptr);
+            status_.hasDepth =
+                (streamlineDepthFresh && (lastDepthSlot_ >= 0 || taggedDepth_ != nullptr)) || upscalerDepthFresh;
             recordWarpSkip(status_, WarpPauseReason::NoPresentMarkers, WarpSkipBucket::NoMarker);
             return false;
         }
@@ -936,28 +939,35 @@ bool FrameWarpEngine::onBeforePresent(ID3D12CommandQueue* queue, ID3D12Resource*
     uint32_t depthH = 0;
     bool usingLiveDepth = false;
 
+    const auto isDepthSlotUsable = [this](int slotIdx) -> bool
+    {
+        if (slotIdx < 0)
+            return false;
+        const DepthSnapshot& d = depthRing_[slotIdx];
+        return d.valid && d.tex && (!d.needsExtract || (depthExtractPso_ && depthExtractRootSig_ && auxHeap_));
+    };
+
     const uint32_t snapSlot = targetFrameId % kSnapshotSlots;
     if (useUniversalPath)
     {
         if (upscalerDepthFresh)
         {
-            if (depthRing_[snapSlot].valid && depthRing_[snapSlot].frameId == targetFrameId && depthRing_[snapSlot].tex)
+            if (isDepthSlotUsable(static_cast<int>(snapSlot)) && depthRing_[snapSlot].fromUpscaler &&
+                depthRing_[snapSlot].frameId == targetFrameId)
                 depthSlot = static_cast<int>(snapSlot);
-            else if (lastUpscalerDepthSlot_ >= 0 && depthRing_[lastUpscalerDepthSlot_].valid &&
-                     depthRing_[lastUpscalerDepthSlot_].tex)
+            else if (isDepthSlotUsable(lastUpscalerDepthSlot_) && depthRing_[lastUpscalerDepthSlot_].fromUpscaler)
                 depthSlot = lastUpscalerDepthSlot_;
         }
     }
     else
     {
-        if (!streamlineDepthFresh && upscalerDepthFresh && lastUpscalerDepthSlot_ >= 0 &&
-            depthRing_[lastUpscalerDepthSlot_].valid && depthRing_[lastUpscalerDepthSlot_].tex)
+        if (!streamlineDepthFresh && upscalerDepthFresh && isDepthSlotUsable(lastUpscalerDepthSlot_) &&
+            depthRing_[lastUpscalerDepthSlot_].fromUpscaler)
             depthSlot = lastUpscalerDepthSlot_;
-        else if (streamlineDepthFresh && depthRing_[snapSlot].valid && depthRing_[snapSlot].frameId == targetFrameId &&
-                 depthRing_[snapSlot].tex)
+        else if (streamlineDepthFresh && isDepthSlotUsable(static_cast<int>(snapSlot)) &&
+                 !depthRing_[snapSlot].fromUpscaler && depthRing_[snapSlot].frameId == targetFrameId)
             depthSlot = static_cast<int>(snapSlot);
-        else if (streamlineDepthFresh && lastDepthSlot_ >= 0 && depthRing_[lastDepthSlot_].valid &&
-                 depthRing_[lastDepthSlot_].tex)
+        else if (streamlineDepthFresh && isDepthSlotUsable(lastDepthSlot_) && !depthRing_[lastDepthSlot_].fromUpscaler)
             depthSlot = lastDepthSlot_;
     }
 
@@ -1255,7 +1265,7 @@ bool FrameWarpEngine::onBeforePresent(ID3D12CommandQueue* queue, ID3D12Resource*
     const DXGI_FORMAT bbComparableFmt = d3d12::makeReadableColorFormat(bbDesc.Format);
     if (width == 0 || height == 0)
     {
-        recordWarpSkip(status_, status_.pausedReason, WarpSkipBucket::Other);
+        recordWarpSkip(status_, WarpPauseReason::None, WarpSkipBucket::Other);
         return false;
     }
 
@@ -1267,7 +1277,7 @@ bool FrameWarpEngine::onBeforePresent(ID3D12CommandQueue* queue, ID3D12Resource*
     if (needWait && !waitForGpuFence(fenceValue_, 100u))
     {
         logMessage(LogLevel::Warn, "GPU fence wait timed out; skipping frame to avoid overwriting in-flight work");
-        recordWarpSkip(status_, status_.pausedReason, WarpSkipBucket::Fence);
+        recordWarpSkip(status_, WarpPauseReason::None, WarpSkipBucket::Fence);
         return false;
     }
     completePendingLatencySample(needWait);
@@ -1276,13 +1286,13 @@ bool FrameWarpEngine::onBeforePresent(ID3D12CommandQueue* queue, ID3D12Resource*
 
     if (!ensureTextures(width, height, static_cast<uint32_t>(bbDesc.Format)))
     {
-        recordWarpSkip(status_, status_.pausedReason, WarpSkipBucket::Other);
+        recordWarpSkip(status_, WarpPauseReason::None, WarpSkipBucket::Other);
         return false;
     }
 
     if (FAILED(slot.alloc->Reset()) || FAILED(cmdList_->Reset(slot.alloc, nullptr)))
     {
-        recordWarpSkip(status_, status_.pausedReason, WarpSkipBucket::Other);
+        recordWarpSkip(status_, WarpPauseReason::None, WarpSkipBucket::Other);
         return false;
     }
 
@@ -1516,7 +1526,7 @@ bool FrameWarpEngine::onBeforePresent(ID3D12CommandQueue* queue, ID3D12Resource*
     if (FAILED(cmdList_->Close()))
     {
         logMessage(LogLevel::Error, "failed to close Frame Warp command list");
-        recordWarpSkip(status_, status_.pausedReason, WarpSkipBucket::Other);
+        recordWarpSkip(status_, WarpPauseReason::None, WarpSkipBucket::Other);
         return false;
     }
 
