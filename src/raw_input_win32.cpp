@@ -7,6 +7,8 @@
 #endif
 #include <windows.h>
 
+#include <vector>
+
 namespace reflex2
 {
 
@@ -14,6 +16,8 @@ namespace
 {
 
 constexpr wchar_t kRawInputWindowClass[] = L"OptiScalerReflex2RawInputWnd";
+constexpr USHORT kUsagePageGeneric = 0x01;
+constexpr USHORT kUsageGenericMouse = 0x02;
 
 uint64_t queryQpcUs()
 {
@@ -28,10 +32,63 @@ uint64_t queryQpcUs()
     return RawMouseInput::ticksToUs(now.QuadPart, freq.QuadPart);
 }
 
+bool findRegisteredMouseDevice(RAWINPUTDEVICE& outRid)
+{
+    outRid = {};
+    UINT count = 0;
+    for (int attempt = 0; attempt < 3; ++attempt)
+    {
+        if (GetRegisteredRawInputDevices(nullptr, &count, sizeof(RAWINPUTDEVICE)) == static_cast<UINT>(-1))
+            return false;
+        if (count == 0)
+            return false;
+
+        std::vector<RAWINPUTDEVICE> devices(count);
+        const UINT got = GetRegisteredRawInputDevices(devices.data(), &count, sizeof(RAWINPUTDEVICE));
+        if (got == static_cast<UINT>(-1))
+        {
+            if (GetLastError() == ERROR_INSUFFICIENT_BUFFER)
+                continue;
+            return false;
+        }
+        for (UINT i = 0; i < got; ++i)
+        {
+            if (devices[i].usUsagePage == kUsagePageGeneric && devices[i].usUsage == kUsageGenericMouse)
+            {
+                outRid = devices[i];
+                return true;
+            }
+        }
+        return false;
+    }
+    return false;
+}
+
+void restoreOrRemoveMouseDevice(HWND hwnd, bool hadPrevRid, const RAWINPUTDEVICE& prevRid)
+{
+    RAWINPUTDEVICE currentRid {};
+    if (!findRegisteredMouseDevice(currentRid) || currentRid.hwndTarget != hwnd)
+        return;
+
+    if (hadPrevRid && (prevRid.dwFlags & RIDEV_REMOVE) == 0 &&
+        (prevRid.hwndTarget == nullptr || IsWindow(prevRid.hwndTarget)))
+    {
+        if (RegisterRawInputDevices(&prevRid, 1, sizeof(prevRid)) == TRUE)
+            return;
+    }
+
+    RAWINPUTDEVICE removeRid {};
+    removeRid.usUsagePage = kUsagePageGeneric;
+    removeRid.usUsage = kUsageGenericMouse;
+    removeRid.dwFlags = RIDEV_REMOVE;
+    removeRid.hwndTarget = nullptr;
+    RegisterRawInputDevices(&removeRid, 1, sizeof(removeRid));
+}
+
 struct ThreadContext
 {
-    MouseDeltaRing* ring = nullptr;
-    std::atomic<bool>* stopRequested = nullptr;
+    std::shared_ptr<MouseDeltaRing> ring;
+    std::atomic<bool> stopRequested { false };
     HANDLE readyEvent = nullptr;
     std::atomic<bool> registered { false };
     std::atomic<uint32_t> refs { 2 };
@@ -49,8 +106,8 @@ void releaseThreadContext(ThreadContext* ctx)
 
 LRESULT CALLBACK rawInputWndProc(HWND hwnd, UINT msg, WPARAM wParam, LPARAM lParam)
 {
-    auto* ring = reinterpret_cast<MouseDeltaRing*>(GetWindowLongPtrW(hwnd, GWLP_USERDATA));
-    if (msg == WM_INPUT && ring)
+    auto* ctx = reinterpret_cast<ThreadContext*>(GetWindowLongPtrW(hwnd, GWLP_USERDATA));
+    if (msg == WM_INPUT && ctx && ctx->ring && !ctx->stopRequested.load(std::memory_order_acquire))
     {
         RAWINPUT raw {};
         UINT size = sizeof(raw);
@@ -62,7 +119,7 @@ LRESULT CALLBACK rawInputWndProc(HWND hwnd, UINT msg, WPARAM wParam, LPARAM lPar
             if ((raw.data.mouse.usFlags & MOUSE_MOVE_ABSOLUTE) == 0 &&
                 (raw.data.mouse.lLastX != 0 || raw.data.mouse.lLastY != 0))
             {
-                ring->push(raw.data.mouse.lLastX, raw.data.mouse.lLastY, queryQpcUs());
+                ctx->ring->push(raw.data.mouse.lLastX, raw.data.mouse.lLastY, queryQpcUs());
             }
         }
         return 0;
@@ -78,8 +135,6 @@ LRESULT CALLBACK rawInputWndProc(HWND hwnd, UINT msg, WPARAM wParam, LPARAM lPar
 DWORD WINAPI rawInputThreadProc(LPVOID param)
 {
     auto* ctx = static_cast<ThreadContext*>(param);
-    MouseDeltaRing* ring = ctx->ring;
-    std::atomic<bool>* stopRequested = ctx->stopRequested;
     const HINSTANCE hInst = GetModuleHandleW(nullptr);
 
     WNDCLASSEXW wc {};
@@ -90,13 +145,19 @@ DWORD WINAPI rawInputThreadProc(LPVOID param)
     RegisterClassExW(&wc);
 
     bool regOk = false;
+    bool hadPrevRid = false;
+    RAWINPUTDEVICE prevRid {};
     HWND hwnd = CreateWindowExW(0, kRawInputWindowClass, L"", 0, 0, 0, 0, 0, HWND_MESSAGE, nullptr, hInst, nullptr);
-    if (hwnd)
+    if (hwnd && !ctx->stopRequested.load(std::memory_order_acquire))
     {
-        SetWindowLongPtrW(hwnd, GWLP_USERDATA, reinterpret_cast<LONG_PTR>(ring));
+        SetWindowLongPtrW(hwnd, GWLP_USERDATA, reinterpret_cast<LONG_PTR>(ctx));
+        hadPrevRid = findRegisteredMouseDevice(prevRid);
+        if (hadPrevRid && prevRid.hwndTarget == hwnd)
+            hadPrevRid = false;
+
         RAWINPUTDEVICE rid {};
-        rid.usUsagePage = 0x01; // HID_USAGE_PAGE_GENERIC
-        rid.usUsage = 0x02;     // HID_USAGE_GENERIC_MOUSE
+        rid.usUsagePage = kUsagePageGeneric;
+        rid.usUsage = kUsageGenericMouse;
         rid.dwFlags = RIDEV_INPUTSINK;
         rid.hwndTarget = hwnd;
         regOk = RegisterRawInputDevices(&rid, 1, sizeof(rid)) == TRUE;
@@ -109,20 +170,18 @@ DWORD WINAPI rawInputThreadProc(LPVOID param)
     if (hwnd && regOk)
     {
         MSG msg {};
-        while (!stopRequested->load(std::memory_order_acquire) && GetMessageW(&msg, nullptr, 0, 0) > 0)
+        while (!ctx->stopRequested.load(std::memory_order_acquire) && GetMessageW(&msg, nullptr, 0, 0) > 0)
         {
             TranslateMessage(&msg);
             DispatchMessageW(&msg);
         }
-        RAWINPUTDEVICE removeRid {};
-        removeRid.usUsagePage = 0x01;
-        removeRid.usUsage = 0x02;
-        removeRid.dwFlags = RIDEV_REMOVE;
-        RegisterRawInputDevices(&removeRid, 1, sizeof(removeRid));
+        restoreOrRemoveMouseDevice(hwnd, hadPrevRid, prevRid);
+        SetWindowLongPtrW(hwnd, GWLP_USERDATA, 0);
         DestroyWindow(hwnd);
     }
     else if (hwnd)
     {
+        SetWindowLongPtrW(hwnd, GWLP_USERDATA, 0);
         DestroyWindow(hwnd);
     }
 
@@ -141,12 +200,10 @@ bool RawMouseInput::start()
     if (running_.load(std::memory_order_acquire))
         return true;
 
-    stopRequested_.store(false, std::memory_order_release);
-    ring_.clear();
+    ring_->clear();
 
     auto* ctx = new ThreadContext {};
-    ctx->ring = &ring_;
-    ctx->stopRequested = &stopRequested_;
+    ctx->ring = ring_;
     ctx->readyEvent = CreateEventW(nullptr, TRUE, FALSE, nullptr);
     if (!ctx->readyEvent)
     {
@@ -163,13 +220,12 @@ bool RawMouseInput::start()
         return false;
     }
 
-    const DWORD waitRes = WaitForSingleObject(ctx->readyEvent, 2000);
-    const bool ok = (waitRes == WAIT_OBJECT_0) && ctx->registered.load(std::memory_order_acquire);
-    releaseThreadContext(ctx);
-
     threadHandle_ = hThread;
     threadId_ = tid;
+    threadCtx_ = ctx;
 
+    const DWORD waitRes = WaitForSingleObject(ctx->readyEvent, 2000);
+    const bool ok = (waitRes == WAIT_OBJECT_0) && ctx->registered.load(std::memory_order_acquire);
     if (!ok)
     {
         stop();
@@ -182,7 +238,10 @@ bool RawMouseInput::start()
 
 void RawMouseInput::stop()
 {
-    stopRequested_.store(true, std::memory_order_release);
+    auto* ctx = static_cast<ThreadContext*>(threadCtx_);
+    threadCtx_ = nullptr;
+    if (ctx)
+        ctx->stopRequested.store(true, std::memory_order_release);
     if (threadId_ != 0)
         PostThreadMessageW(threadId_, WM_QUIT, 0, 0);
     if (threadHandle_)
@@ -191,6 +250,8 @@ void RawMouseInput::stop()
         CloseHandle(static_cast<HANDLE>(threadHandle_));
         threadHandle_ = nullptr;
     }
+    if (ctx)
+        releaseThreadContext(ctx);
     threadId_ = 0;
     running_.store(false, std::memory_order_release);
 }

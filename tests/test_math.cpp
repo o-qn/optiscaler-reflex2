@@ -572,6 +572,53 @@ bool testEdgeBudgetAngleDeg()
     return true;
 }
 
+bool testSteepPitchInferWorldUpAmbiguity()
+{
+    // Y-up pitched -60 deg down facing +Z: r=(1,0,0), u=(0,0.5,0.866) must NOT be misclassified as Z-up.
+    const float pNeg60 = math::degToRad(-60.0f);
+    const Vec3 rY { 1.0f, 0.0f, 0.0f };
+    const Vec3 uY { 0.0f, std::cos(pNeg60), -std::sin(pNeg60) };
+    Vec3 wu {};
+    if (math::inferWorldUp(rY, uY, wu, nullptr))
+    {
+        std::fprintf(stderr, "Y-up -60 deg without hint should fall back to local frame, got (%.2f,%.2f,%.2f)\n", wu.x,
+                     wu.y, wu.z);
+        return false;
+    }
+    const Vec3 yHint { 0.0f, 1.0f, 0.0f };
+    if (!math::inferWorldUp(rY, uY, wu, &yHint) || !approx(wu.y, 1.0f, 1e-4f))
+    {
+        std::fprintf(stderr, "Y-up -60 deg with Y-up hint should return (0,1,0)\n");
+        return false;
+    }
+
+    // Z-up pitched -60 deg down facing +Y: r=(1,0,0), u=(0,0.866,0.5) must NOT be misclassified as Y-up.
+    const Vec3 rZ { 1.0f, 0.0f, 0.0f };
+    const Vec3 uZ { 0.0f, -std::sin(pNeg60), std::cos(pNeg60) };
+    if (math::inferWorldUp(rZ, uZ, wu, nullptr))
+    {
+        std::fprintf(stderr, "Z-up -60 deg without hint should fall back to local frame, got (%.2f,%.2f,%.2f)\n", wu.x,
+                     wu.y, wu.z);
+        return false;
+    }
+    const Vec3 zHint { 0.0f, 0.0f, 1.0f };
+    if (!math::inferWorldUp(rZ, uZ, wu, &zHint) || !approx(wu.z, 1.0f, 1e-4f))
+    {
+        std::fprintf(stderr, "Z-up -60 deg with Z-up hint should return (0,0,1)\n");
+        return false;
+    }
+
+    // Moderate -10 deg look-down in Y-up still resolves unambiguously to Y-up without a hint.
+    const float pNeg10 = math::degToRad(-10.0f);
+    const Vec3 uMod { 0.0f, std::cos(pNeg10), -std::sin(pNeg10) };
+    if (!math::inferWorldUp(rY, uMod, wu, nullptr) || !approx(wu.y, 1.0f, 1e-4f))
+    {
+        std::fprintf(stderr, "Y-up -10 deg without hint should still infer (0,1,0)\n");
+        return false;
+    }
+    return true;
+}
+
 } // namespace
 
 int main()
@@ -595,6 +642,8 @@ int main()
     if (!testOrbitEyeOffsetKeepsPivotFixed())
         return 1;
     if (!testEdgeBudgetAngleDeg())
+        return 1;
+    if (!testSteepPitchInferWorldUpAmbiguity())
         return 1;
     std::printf("test_math: all tests passed\n");
     return 0;

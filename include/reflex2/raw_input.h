@@ -5,6 +5,9 @@
 #include <array>
 #include <atomic>
 #include <cstdint>
+#include <memory>
+#include <mutex>
+#include <thread>
 
 namespace reflex2
 {
@@ -22,14 +25,7 @@ class MouseDeltaRing
         totalY_.store(0, std::memory_order_release);
         travelX_.store(0, std::memory_order_release);
         travelY_.store(0, std::memory_order_release);
-        consumedSeq_.store(0, std::memory_order_release);
-        consumedFallbackSeq_.store(0, std::memory_order_release);
-        consumedTotalX_.store(0, std::memory_order_release);
-        consumedTotalY_.store(0, std::memory_order_release);
-        consumedTravelX_.store(0, std::memory_order_release);
-        consumedTravelY_.store(0, std::memory_order_release);
-        consumedLeadX_.store(0, std::memory_order_release);
-        consumedLeadY_.store(0, std::memory_order_release);
+        consumedSeqClear();
         for (auto& slot : slots_)
         {
             slot.seq.store(0, std::memory_order_relaxed);
@@ -81,58 +77,61 @@ class MouseDeltaRing
 
     void markConsumed(uint64_t seq, int64_t leadTotalX = 0, int64_t leadTotalY = 0)
     {
+        std::scoped_lock lock(consumedWriteMutex_);
         if (seq == 0)
         {
-            consumedLeadX_.store(leadTotalX, std::memory_order_release);
-            consumedLeadY_.store(leadTotalY, std::memory_order_release);
+            beginConsumedWrite();
+            consumed_.leadX.store(leadTotalX, std::memory_order_relaxed);
+            consumed_.leadY.store(leadTotalY, std::memory_order_relaxed);
+            endConsumedWrite();
             return;
         }
 
-        uint64_t prev = consumedSeq_.load(std::memory_order_acquire);
-        while (seq > prev && !consumedSeq_.compare_exchange_weak(prev, seq, std::memory_order_acq_rel))
-        {
-        }
+        const uint64_t prev = consumed_.seq.load(std::memory_order_relaxed);
         if (seq < prev)
             return;
 
-        consumedLeadX_.store(leadTotalX, std::memory_order_release);
-        consumedLeadY_.store(leadTotalY, std::memory_order_release);
         if (seq == prev)
+        {
+            beginConsumedWrite();
+            consumed_.leadX.store(leadTotalX, std::memory_order_relaxed);
+            consumed_.leadY.store(leadTotalY, std::memory_order_relaxed);
+            endConsumedWrite();
             return;
+        }
 
-        int64_t x = 0;
-        int64_t y = 0;
-        uint64_t tx = 0;
-        uint64_t ty = 0;
         MouseSample sample {};
-        if (tryReadSlot(seq, sample))
-        {
-            x = sample.totalX;
-            y = sample.totalY;
-            tx = sample.travelX;
-            ty = sample.travelY;
-        }
-        else
-        {
-            currentTotalsAndTravel(x, y, tx, ty);
-        }
+        const bool haveSample = tryReadSlot(seq, sample);
 
-        if (consumedSeq_.load(std::memory_order_acquire) == seq)
-            writeConsumedFallback(seq, x, y, tx, ty);
+        beginConsumedWrite();
+        consumed_.seq.store(seq, std::memory_order_relaxed);
+        consumed_.leadX.store(leadTotalX, std::memory_order_relaxed);
+        consumed_.leadY.store(leadTotalY, std::memory_order_relaxed);
+        if (haveSample)
+        {
+            consumed_.fallbackSeq.store(seq, std::memory_order_relaxed);
+            consumed_.totalX.store(sample.totalX, std::memory_order_relaxed);
+            consumed_.totalY.store(sample.totalY, std::memory_order_relaxed);
+            consumed_.travelX.store(sample.travelX, std::memory_order_relaxed);
+            consumed_.travelY.store(sample.travelY, std::memory_order_relaxed);
+        }
+        endConsumedWrite();
     }
 
     void consumedLead(int64_t& outLeadX, int64_t& outLeadY) const
     {
-        outLeadX = consumedLeadX_.load(std::memory_order_acquire);
-        outLeadY = consumedLeadY_.load(std::memory_order_acquire);
+        const ConsumedSnapshot cs = readConsumedState();
+        outLeadX = cs.leadX;
+        outLeadY = cs.leadY;
     }
 
     void consumedTravelSnapshot(uint64_t& outSeq, int64_t& outX, int64_t& outY, uint64_t& outTravelX,
                                 uint64_t& outTravelY) const
     {
-        outSeq = consumedSeq_.load(std::memory_order_acquire);
-        if (outSeq == 0)
+        const ConsumedSnapshot cs = readConsumedState();
+        if (cs.seq == 0)
         {
+            outSeq = 0;
             outX = 0;
             outY = 0;
             outTravelX = 0;
@@ -141,8 +140,9 @@ class MouseDeltaRing
         }
 
         MouseSample sample {};
-        if (tryReadSlot(outSeq, sample))
+        if (tryReadSlot(cs.seq, sample))
         {
+            outSeq = cs.seq;
             outX = sample.totalX;
             outY = sample.totalY;
             outTravelX = sample.travelX;
@@ -150,7 +150,11 @@ class MouseDeltaRing
             return;
         }
 
-        readConsumedFallback(outX, outY, outTravelX, outTravelY);
+        outSeq = cs.fallbackSeq;
+        outX = cs.totalX;
+        outY = cs.totalY;
+        outTravelX = cs.travelX;
+        outTravelY = cs.travelY;
     }
 
     void currentTotalsAndTravel(int64_t& outX, int64_t& outY, uint64_t& outTravelX, uint64_t& outTravelY) const
@@ -390,44 +394,96 @@ class MouseDeltaRing
         return true;
     }
 
-    void writeConsumedFallback(uint64_t seq, int64_t x, int64_t y, uint64_t tx, uint64_t ty)
+    struct ConsumedSnapshot
     {
-        consumedFallbackSeq_.store(0, std::memory_order_relaxed);
+        uint64_t seq = 0;
+        uint64_t fallbackSeq = 0;
+        int64_t totalX = 0;
+        int64_t totalY = 0;
+        uint64_t travelX = 0;
+        uint64_t travelY = 0;
+        int64_t leadX = 0;
+        int64_t leadY = 0;
+    };
+
+    struct ConsumedState
+    {
+        std::atomic<uint64_t> gen { 0 }; // even = stable, odd = write in progress
+        std::atomic<uint64_t> seq { 0 };
+        std::atomic<uint64_t> fallbackSeq { 0 };
+        std::atomic<int64_t> totalX { 0 };
+        std::atomic<int64_t> totalY { 0 };
+        std::atomic<uint64_t> travelX { 0 };
+        std::atomic<uint64_t> travelY { 0 };
+        std::atomic<int64_t> leadX { 0 };
+        std::atomic<int64_t> leadY { 0 };
+    };
+
+    void beginConsumedWrite()
+    {
+        const uint64_t g = consumed_.gen.load(std::memory_order_relaxed);
+        consumed_.gen.store(g + 1u, std::memory_order_relaxed);
         std::atomic_thread_fence(std::memory_order_release);
-        consumedTotalX_.store(x, std::memory_order_relaxed);
-        consumedTotalY_.store(y, std::memory_order_relaxed);
-        consumedTravelX_.store(tx, std::memory_order_relaxed);
-        consumedTravelY_.store(ty, std::memory_order_relaxed);
-        consumedFallbackSeq_.store(seq, std::memory_order_release);
+    }
+
+    void endConsumedWrite()
+    {
+        const uint64_t g = consumed_.gen.load(std::memory_order_relaxed);
+        consumed_.gen.store(g + 1u, std::memory_order_release);
+    }
+
+    void consumedSeqClear()
+    {
+        std::scoped_lock lock(consumedWriteMutex_);
+        beginConsumedWrite();
+        consumed_.seq.store(0, std::memory_order_relaxed);
+        consumed_.fallbackSeq.store(0, std::memory_order_relaxed);
+        consumed_.totalX.store(0, std::memory_order_relaxed);
+        consumed_.totalY.store(0, std::memory_order_relaxed);
+        consumed_.travelX.store(0, std::memory_order_relaxed);
+        consumed_.travelY.store(0, std::memory_order_relaxed);
+        consumed_.leadX.store(0, std::memory_order_relaxed);
+        consumed_.leadY.store(0, std::memory_order_relaxed);
+        endConsumedWrite();
+    }
+
+    ConsumedSnapshot readConsumedState() const
+    {
+        ConsumedSnapshot out {};
+        for (int attempt = 0;; ++attempt)
+        {
+            const uint64_t g1 = consumed_.gen.load(std::memory_order_acquire);
+            if ((g1 & 1u) != 0u)
+            {
+                if (attempt >= 32)
+                    std::this_thread::yield();
+                continue;
+            }
+
+            out.seq = consumed_.seq.load(std::memory_order_relaxed);
+            out.fallbackSeq = consumed_.fallbackSeq.load(std::memory_order_relaxed);
+            out.totalX = consumed_.totalX.load(std::memory_order_relaxed);
+            out.totalY = consumed_.totalY.load(std::memory_order_relaxed);
+            out.travelX = consumed_.travelX.load(std::memory_order_relaxed);
+            out.travelY = consumed_.travelY.load(std::memory_order_relaxed);
+            out.leadX = consumed_.leadX.load(std::memory_order_relaxed);
+            out.leadY = consumed_.leadY.load(std::memory_order_relaxed);
+            std::atomic_thread_fence(std::memory_order_acquire);
+            if (consumed_.gen.load(std::memory_order_relaxed) == g1)
+                return out;
+
+            if (attempt >= 32)
+                std::this_thread::yield();
+        }
     }
 
     void readConsumedFallback(int64_t& outX, int64_t& outY, uint64_t& outTravelX, uint64_t& outTravelY) const
     {
-        for (int attempt = 0; attempt < 64; ++attempt)
-        {
-            const uint64_t s1 = consumedFallbackSeq_.load(std::memory_order_acquire);
-            if (s1 == 0)
-                continue;
-
-            const int64_t x = consumedTotalX_.load(std::memory_order_relaxed);
-            const int64_t y = consumedTotalY_.load(std::memory_order_relaxed);
-            const uint64_t tx = consumedTravelX_.load(std::memory_order_relaxed);
-            const uint64_t ty = consumedTravelY_.load(std::memory_order_relaxed);
-            std::atomic_thread_fence(std::memory_order_acquire);
-            if (consumedFallbackSeq_.load(std::memory_order_relaxed) == s1)
-            {
-                outX = x;
-                outY = y;
-                outTravelX = tx;
-                outTravelY = ty;
-                return;
-            }
-        }
-
-        outX = consumedTotalX_.load(std::memory_order_acquire);
-        outY = consumedTotalY_.load(std::memory_order_acquire);
-        outTravelX = consumedTravelX_.load(std::memory_order_acquire);
-        outTravelY = consumedTravelY_.load(std::memory_order_acquire);
+        const ConsumedSnapshot cs = readConsumedState();
+        outX = cs.totalX;
+        outY = cs.totalY;
+        outTravelX = cs.travelX;
+        outTravelY = cs.travelY;
     }
 
     std::atomic<uint64_t> writeSeq_ { 0 };
@@ -435,14 +491,8 @@ class MouseDeltaRing
     std::atomic<int64_t> totalY_ { 0 };
     std::atomic<uint64_t> travelX_ { 0 };
     std::atomic<uint64_t> travelY_ { 0 };
-    std::atomic<uint64_t> consumedSeq_ { 0 };
-    std::atomic<uint64_t> consumedFallbackSeq_ { 0 };
-    std::atomic<int64_t> consumedTotalX_ { 0 };
-    std::atomic<int64_t> consumedTotalY_ { 0 };
-    std::atomic<uint64_t> consumedTravelX_ { 0 };
-    std::atomic<uint64_t> consumedTravelY_ { 0 };
-    std::atomic<int64_t> consumedLeadX_ { 0 };
-    std::atomic<int64_t> consumedLeadY_ { 0 };
+    mutable std::mutex consumedWriteMutex_;
+    ConsumedState consumed_ {};
     std::array<Slot, kCapacity> slots_ {};
 };
 
@@ -473,13 +523,13 @@ class RawMouseInput
     }
 
     static uint64_t nowUs();
-    MouseDeltaRing& ring() { return ring_; }
-    const MouseDeltaRing& ring() const { return ring_; }
+    MouseDeltaRing& ring() { return *ring_; }
+    const MouseDeltaRing& ring() const { return *ring_; }
 
   private:
-    MouseDeltaRing ring_;
+    std::shared_ptr<MouseDeltaRing> ring_ = std::make_shared<MouseDeltaRing>();
     std::atomic<bool> running_ { false };
-    std::atomic<bool> stopRequested_ { false };
+    void* threadCtx_ = nullptr;
     void* threadHandle_ = nullptr;
     unsigned long threadId_ = 0;
 };
