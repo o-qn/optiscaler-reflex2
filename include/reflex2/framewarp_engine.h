@@ -24,6 +24,7 @@ struct ID3D12DescriptorHeap;
 struct ID3D12Fence;
 struct ID3D12GraphicsCommandList;
 struct ID3D12PipelineState;
+struct ID3D12QueryHeap;
 struct ID3D12RootSignature;
 #endif
 
@@ -127,6 +128,9 @@ class FrameWarpEngine
         int32_t mvProbeDeltaArrivedY = 0;
         uint64_t mvProbeDtUs = 0;
         bool mvProbePending = false;
+        uint32_t timestampBaseIndex = 0;
+        uint64_t timestampFreqHz = 0;
+        bool timestampPending = false;
         uint64_t fenceValue = 0;
     };
 
@@ -355,6 +359,9 @@ class FrameWarpEngine
     ID3D12Fence* fence_ = nullptr;
     void* fenceEvent_ = nullptr;
     uint64_t fenceValue_ = 0;
+    ID3D12QueryHeap* timestampQueryHeap_ = nullptr;
+    ID3D12Resource* timestampReadback_ = nullptr;
+    uint64_t* timestampMap_ = nullptr;
 
     ID3D12Resource* colourCopy_ = nullptr;
     ID3D12Resource* uiColorAlphaTex_ = nullptr;
@@ -430,6 +437,9 @@ class FrameWarpEngine
         uint64_t submitUs = 0;
         uint64_t anchorMouseUs = 0;
         uint64_t effectiveUsedUs = 0;
+        uint32_t timestampSlot = 0;
+        uint64_t timestampFreqHz = 0;
+        bool hasTimestamps = false;
         bool hasMotion = false;
         bool valid = false;
     };

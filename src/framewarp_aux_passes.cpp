@@ -281,8 +281,6 @@ void FrameWarpEngine::dispatchNoWarpMaskPass(uint32_t presentSlotIdx, uint32_t w
         cmdList_->SetComputeRoot32BitConstants(1, 8, updConsts, 0);
         cmdList_->SetComputeRootDescriptorTable(2, updGpu);
         cmdList_->Dispatch((width + 7u) / 8u, (height + 7u) / 8u, 1u);
-        d3d12::pushTransition(cmdList_, temporalHudConf_[writeIdx], D3D12_RESOURCE_STATE_UNORDERED_ACCESS,
-                              D3D12_RESOURCE_STATE_NON_PIXEL_SHADER_RESOURCE);
 
         // Pass 2: 3x3 filter static-HUD confidence and union optional first-person gun depth mask.
         const bool depthMatchesFrame =
@@ -327,8 +325,12 @@ void FrameWarpEngine::dispatchNoWarpMaskPass(uint32_t presentSlotIdx, uint32_t w
         maskCpu.ptr += descInc;
         d3d12::writeTex2DUav(device_, noWarpMaskTex_, DXGI_FORMAT_R8_UNORM, maskCpu);
 
-        d3d12::pushTransition(cmdList_, noWarpMaskTex_, D3D12_RESOURCE_STATE_NON_PIXEL_SHADER_RESOURCE,
-                              D3D12_RESOURCE_STATE_UNORDERED_ACCESS);
+        d3d12::BarrierBatch<4> betweenBarriers;
+        betweenBarriers.transition(cmdList_, temporalHudConf_[writeIdx], D3D12_RESOURCE_STATE_UNORDERED_ACCESS,
+                                   D3D12_RESOURCE_STATE_NON_PIXEL_SHADER_RESOURCE);
+        betweenBarriers.transition(cmdList_, noWarpMaskTex_, D3D12_RESOURCE_STATE_NON_PIXEL_SHADER_RESOURCE,
+                                   D3D12_RESOURCE_STATE_UNORDERED_ACCESS);
+        betweenBarriers.flush(cmdList_);
         cmdList_->SetComputeRootSignature(temporalHudMaskRootSig_);
         cmdList_->SetPipelineState(temporalHudMaskPso_);
 
@@ -630,53 +632,109 @@ void FrameWarpEngine::dispatchMirrorPadPasses(uint32_t presentSlotIdx, uint32_t 
     ID3D12DescriptorHeap* heaps[] = { auxHeap_ };
     cmdList_->SetDescriptorHeaps(1, heaps);
 
-    const auto dispatchPair = [&](uint32_t pairIndex, bool isRgba, ID3D12Resource* srcRes, DXGI_FORMAT srcFmt,
-                                  ID3D12Resource* dstRes, DXGI_FORMAT dstFmt, uint32_t srcW, uint32_t srcH,
-                                  uint32_t dstW, uint32_t dstH, float zeroOutside)
+    struct MirrorPadPair
     {
+        uint32_t pairIndex;
+        bool isRgba;
+        ID3D12Resource* srcRes;
+        DXGI_FORMAT srcFmt;
+        ID3D12Resource* dstRes;
+        DXGI_FORMAT dstFmt;
+        uint32_t srcW;
+        uint32_t srcH;
+        uint32_t dstW;
+        uint32_t dstH;
+        float zeroOutside;
+    };
+
+    MirrorPadPair pairs[5] {};
+    uint32_t pairCount = 0u;
+    pairs[pairCount++] = { 0u,     true,     colourForWarp, bbFmt, paddedColourTex_, bbFmt, width,
+                           height, paddedW_, paddedH_,      0.0f };
+    if (useHudPairThisFrame)
+    {
+        pairs[pairCount++] = { 1u,     true,     colourCopy_, bbFmt, paddedBackbufferTex_, bbFmt, width,
+                               height, paddedW_, paddedH_,    0.0f };
+        pairs[pairCount++] = { 2u,
+                               true,
+                               uiColorAlphaTex_,
+                               DXGI_FORMAT_R8G8B8A8_UNORM,
+                               paddedUiTex_,
+                               DXGI_FORMAT_R8G8B8A8_UNORM,
+                               width,
+                               height,
+                               paddedW_,
+                               paddedH_,
+                               1.0f };
+    }
+    pairs[pairCount++] = { 3u,
+                           false,
+                           depthTex,
+                           static_cast<DXGI_FORMAT>(depthRing_[depthSlot].format),
+                           paddedDepthTex_,
+                           DXGI_FORMAT_R32_FLOAT,
+                           depthSubW,
+                           depthSubH,
+                           paddedDepthW_,
+                           paddedDepthH_,
+                           0.0f };
+    if (noWarpMaskForEval)
+    {
+        pairs[pairCount++] = { 4u,
+                               false,
+                               noWarpMaskForEval,
+                               DXGI_FORMAT_R8_UNORM,
+                               paddedNoWarpMaskTex_,
+                               DXGI_FORMAT_R8_UNORM,
+                               maskW,
+                               maskH,
+                               paddedW_,
+                               paddedH_,
+                               1.0f };
+    }
+
+    // Batch all independent SRV->UAV transitions before dispatching and UAV->SRV after.
+    d3d12::BarrierBatch<8> padBarriers;
+    for (uint32_t i = 0u; i < pairCount; ++i)
+    {
+        padBarriers.transition(cmdList_, pairs[i].dstRes, D3D12_RESOURCE_STATE_NON_PIXEL_SHADER_RESOURCE,
+                               D3D12_RESOURCE_STATE_UNORDERED_ACCESS);
+    }
+    padBarriers.flush(cmdList_);
+
+    for (uint32_t i = 0u; i < pairCount; ++i)
+    {
+        const MirrorPadPair& p = pairs[i];
         D3D12_CPU_DESCRIPTOR_HANDLE cpu {};
         D3D12_GPU_DESCRIPTOR_HANDLE gpu {};
         UINT descInc = 0;
-        d3d12::auxDescriptorHandles(device_, auxHeap_, presentSlotIdx, d3d12::kSlotMirrorPadOff + pairIndex * 2u, cpu,
+        d3d12::auxDescriptorHandles(device_, auxHeap_, presentSlotIdx, d3d12::kSlotMirrorPadOff + p.pairIndex * 2u, cpu,
                                     gpu, descInc);
-        d3d12::writeTex2DSrv(device_, srcRes, srcFmt, cpu);
+        d3d12::writeTex2DSrv(device_, p.srcRes, p.srcFmt, cpu);
         cpu.ptr += descInc;
-        d3d12::writeTex2DUav(device_, dstRes, dstFmt, cpu);
+        d3d12::writeTex2DUav(device_, p.dstRes, p.dstFmt, cpu);
 
-        d3d12::pushTransition(cmdList_, dstRes, D3D12_RESOURCE_STATE_NON_PIXEL_SHADER_RESOURCE,
-                              D3D12_RESOURCE_STATE_UNORDERED_ACCESS);
-        cmdList_->SetComputeRootSignature(isRgba ? mirrorPadRgbaRootSig_ : mirrorPadRRootSig_);
-        cmdList_->SetPipelineState(isRgba ? mirrorPadRgbaPso_ : mirrorPadRPso_);
+        cmdList_->SetComputeRootSignature(p.isRgba ? mirrorPadRgbaRootSig_ : mirrorPadRRootSig_);
+        cmdList_->SetPipelineState(p.isRgba ? mirrorPadRgbaPso_ : mirrorPadRPso_);
         uint32_t consts[8] {};
-        consts[0] = srcW;
-        consts[1] = srcH;
-        consts[2] = dstW;
-        consts[3] = dstH;
+        consts[0] = p.srcW;
+        consts[1] = p.srcH;
+        consts[2] = p.dstW;
+        consts[3] = p.dstH;
         std::memcpy(&consts[4], &scaleX, sizeof(float));
         std::memcpy(&consts[5], &scaleY, sizeof(float));
-        std::memcpy(&consts[6], &zeroOutside, sizeof(float));
+        std::memcpy(&consts[6], &p.zeroOutside, sizeof(float));
         cmdList_->SetComputeRoot32BitConstants(0, 8, consts, 0);
         cmdList_->SetComputeRootDescriptorTable(1, gpu);
-        cmdList_->Dispatch((dstW + 7u) / 8u, (dstH + 7u) / 8u, 1u);
-        d3d12::pushTransition(cmdList_, dstRes, D3D12_RESOURCE_STATE_UNORDERED_ACCESS,
-                              D3D12_RESOURCE_STATE_NON_PIXEL_SHADER_RESOURCE);
-    };
+        cmdList_->Dispatch((p.dstW + 7u) / 8u, (p.dstH + 7u) / 8u, 1u);
+    }
 
-    dispatchPair(0u, true, colourForWarp, bbFmt, paddedColourTex_, bbFmt, width, height, paddedW_, paddedH_, 0.0f);
-    if (useHudPairThisFrame)
+    for (uint32_t i = 0u; i < pairCount; ++i)
     {
-        dispatchPair(1u, true, colourCopy_, bbFmt, paddedBackbufferTex_, bbFmt, width, height, paddedW_, paddedH_,
-                     0.0f);
-        dispatchPair(2u, true, uiColorAlphaTex_, DXGI_FORMAT_R8G8B8A8_UNORM, paddedUiTex_, DXGI_FORMAT_R8G8B8A8_UNORM,
-                     width, height, paddedW_, paddedH_, 1.0f);
+        padBarriers.transition(cmdList_, pairs[i].dstRes, D3D12_RESOURCE_STATE_UNORDERED_ACCESS,
+                               D3D12_RESOURCE_STATE_NON_PIXEL_SHADER_RESOURCE);
     }
-    dispatchPair(3u, false, depthTex, static_cast<DXGI_FORMAT>(depthRing_[depthSlot].format), paddedDepthTex_,
-                 DXGI_FORMAT_R32_FLOAT, depthSubW, depthSubH, paddedDepthW_, paddedDepthH_, 0.0f);
-    if (noWarpMaskForEval)
-    {
-        dispatchPair(4u, false, noWarpMaskForEval, DXGI_FORMAT_R8_UNORM, paddedNoWarpMaskTex_, DXGI_FORMAT_R8_UNORM,
-                     maskW, maskH, paddedW_, paddedH_, 1.0f);
-    }
+    padBarriers.flush(cmdList_);
 }
 
 bool FrameWarpEngine::dispatchEdgeBlurPass(uint32_t presentSlotIdx, ID3D12Resource* backbuffer, uint32_t width,
@@ -690,17 +748,19 @@ bool FrameWarpEngine::dispatchEdgeBlurPass(uint32_t presentSlotIdx, ID3D12Resour
         return false;
     }
 
+    d3d12::BarrierBatch<4> preDispatchBarriers;
     const bool bindCover = useHudPairThisFrame && uiColorAlphaTex_ != nullptr;
     if (bindCover && !inOutUiMaskInSrvState)
     {
-        d3d12::pushTransition(cmdList_, uiColorAlphaTex_, D3D12_RESOURCE_STATE_UNORDERED_ACCESS,
-                              D3D12_RESOURCE_STATE_NON_PIXEL_SHADER_RESOURCE);
+        preDispatchBarriers.transition(cmdList_, uiColorAlphaTex_, D3D12_RESOURCE_STATE_UNORDERED_ACCESS,
+                                       D3D12_RESOURCE_STATE_NON_PIXEL_SHADER_RESOURCE);
         inOutUiMaskInSrvState = true;
     }
-    d3d12::pushTransition(cmdList_, outputTex_, D3D12_RESOURCE_STATE_UNORDERED_ACCESS,
-                          D3D12_RESOURCE_STATE_NON_PIXEL_SHADER_RESOURCE);
-    d3d12::pushTransition(cmdList_, edgeBlurTex_, D3D12_RESOURCE_STATE_COPY_SOURCE,
-                          D3D12_RESOURCE_STATE_UNORDERED_ACCESS);
+    preDispatchBarriers.transition(cmdList_, outputTex_, D3D12_RESOURCE_STATE_UNORDERED_ACCESS,
+                                   D3D12_RESOURCE_STATE_NON_PIXEL_SHADER_RESOURCE);
+    preDispatchBarriers.transition(cmdList_, edgeBlurTex_, D3D12_RESOURCE_STATE_COPY_SOURCE,
+                                   D3D12_RESOURCE_STATE_UNORDERED_ACCESS);
+    preDispatchBarriers.flush(cmdList_);
 
     FrameSlot& slot = slots_[presentSlotIdx];
     ID3D12DescriptorHeap* heaps[] = { auxHeap_ };
@@ -749,11 +809,13 @@ bool FrameWarpEngine::dispatchEdgeBlurPass(uint32_t presentSlotIdx, ID3D12Resour
     cmdList_->SetComputeRootDescriptorTable(2, blurGpu);
     cmdList_->Dispatch((width + 7u) / 8u, (height + 7u) / 8u, 1u);
 
-    d3d12::pushTransition(cmdList_, edgeBlurTex_, D3D12_RESOURCE_STATE_UNORDERED_ACCESS,
-                          D3D12_RESOURCE_STATE_COPY_SOURCE);
-    d3d12::pushTransition(cmdList_, outputTex_, D3D12_RESOURCE_STATE_NON_PIXEL_SHADER_RESOURCE,
-                          D3D12_RESOURCE_STATE_UNORDERED_ACCESS);
-    d3d12::pushTransition(cmdList_, backbuffer, D3D12_RESOURCE_STATE_COPY_SOURCE, D3D12_RESOURCE_STATE_COPY_DEST);
+    d3d12::BarrierBatch<4> preCopyBarriers;
+    preCopyBarriers.transition(cmdList_, edgeBlurTex_, D3D12_RESOURCE_STATE_UNORDERED_ACCESS,
+                               D3D12_RESOURCE_STATE_COPY_SOURCE);
+    preCopyBarriers.transition(cmdList_, outputTex_, D3D12_RESOURCE_STATE_NON_PIXEL_SHADER_RESOURCE,
+                               D3D12_RESOURCE_STATE_UNORDERED_ACCESS);
+    preCopyBarriers.transition(cmdList_, backbuffer, D3D12_RESOURCE_STATE_COPY_SOURCE, D3D12_RESOURCE_STATE_COPY_DEST);
+    preCopyBarriers.flush(cmdList_);
     cmdList_->CopyResource(backbuffer, edgeBlurTex_);
     d3d12::pushTransition(cmdList_, backbuffer, D3D12_RESOURCE_STATE_COPY_DEST, D3D12_RESOURCE_STATE_PRESENT);
     return true;
