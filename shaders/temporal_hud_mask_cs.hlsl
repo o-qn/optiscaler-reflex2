@@ -52,9 +52,11 @@ void main(uint3 dtid : SV_DispatchThreadID)
     bool held = false;
     if (UseGunMask > 0.5f && DepthWidth > 0u && DepthHeight > 0u)
     {
-        const uint dx = min((dtid.x * DepthWidth) / max(Width, 1u), DepthWidth - 1u);
-        const uint dy = min((dtid.y * DepthHeight) / max(Height, 1u), DepthHeight - 1u);
-        const float d = DepthTex.Load(int3(int2(int(dx), int(dy)), 0));
+        const float2 uv = (float2(dtid.xy) + 0.5f) / max(float2(float(Width), float(Height)), float2(1.0f, 1.0f));
+        const int2 depthSize = int2(int(DepthWidth), int(DepthHeight));
+        const int2 dp =
+            clamp(int2(uv * float2(float(DepthWidth), float(DepthHeight))), int2(0, 0), depthSize - int2(1, 1));
+        const float d = DepthTex.Load(int3(dp, 0));
         held = (DepthInverted > 0.5f) ? (d > NearestDepth) : (d < NearestDepth);
     }
 

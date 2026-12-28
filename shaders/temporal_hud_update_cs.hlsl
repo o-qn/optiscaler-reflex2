@@ -26,14 +26,26 @@ cbuffer TemporalParams : register(b1)
     float BgMoveMin;
 };
 
+float3 linearScrgbToPq(float3 c)
+{
+    // ST.2084 (PQ) perceptual encoding: scRGB 1.0 = 80 nits, normalized to 10000 nits.
+    // Encode magnitude and restore sign so out-of-gamut negative scRGB never triggers pow NaN
+    // and preserves signed perceptual deltas.
+    const float m1 = 2610.0f / 16384.0f;
+    const float m2 = 2523.0f / 32.0f;
+    const float c1 = 3424.0f / 4096.0f;
+    const float c2 = 2413.0f / 128.0f;
+    const float c3 = 2392.0f / 128.0f;
+    const float3 y = saturate(abs(c) * (80.0f / 10000.0f));
+    const float3 ym1 = pow(max(y, 1e-12f), m1);
+    const float3 pq = saturate(pow(max((c1 + c2 * ym1) / (1.0f + c3 * ym1), 1e-12f), m2));
+    return sign(c) * pq * step(1e-12f, y);
+}
+
 float3 normalizeColor(float3 c, float mode)
 {
     if (mode > 1.5f)
-    {
-        // FP16 linear scRGB: monotonic Reinhard compression so highlights > 1.0 never clip.
-        const float3 pos = max(c, 0.0f);
-        return pos / (1.0f + pos);
-    }
+        return linearScrgbToPq(c);
     return saturate(c);
 }
 
