@@ -303,6 +303,168 @@ bool testDuplicateSimulationStartIgnored()
     return true;
 }
 
+bool testEasedThirdPersonCalibrationAndPitchedYaw()
+{
+    constexpr float kTrueSens = 0.08f;
+    CameraTracker tracker;
+    float yaw = 0.0f;
+    uint32_t frameId = 1;
+    CameraConstants prev = makeCam(frameId++, yaw, -35.0f);
+    // Feed eased 3rd-person horizontal turns while pitched -35 deg down.
+    for (int i = 0; i < 16; ++i)
+    {
+        const int32_t dx = 25;
+        const float ease = (i % 3 == 0) ? 0.85f : ((i % 3 == 1) ? 1.0f : 1.15f);
+        yaw += static_cast<float>(dx) * kTrueSens * ease;
+        CameraConstants cur = makeCam(frameId++, yaw, -35.0f);
+        tracker.updateCalibration(prev, cur, dx, 0);
+        prev = cur;
+    }
+    if (!tracker.isYawTrusted() || std::fabs(tracker.measuredYawDegPerCount() - kTrueSens) > kTrueSens * 0.15f)
+    {
+        std::fprintf(stderr, "eased pitched yaw calibration failed: trusted=%d meas=%.5f expected=%.5f\n",
+                     tracker.isYawTrusted() ? 1 : 0, tracker.measuredYawDegPerCount(), kTrueSens);
+        return false;
+    }
+
+    // Oscillate pitch with mild easing so both axes lock.
+    for (int i = 0; i < 16; ++i)
+    {
+        const int32_t dy = (i % 2 == 0) ? -20 : 20;
+        const float ease = (i % 3 == 0) ? 0.88f : 1.0f;
+        const float pitch = -35.0f + ((i % 2 == 0) ? (20.0f * kTrueSens * ease) : 0.0f);
+        CameraConstants cur = makeCam(frameId++, yaw, pitch);
+        tracker.updateCalibration(prev, cur, 0, dy);
+        prev = cur;
+    }
+    if (!tracker.isPitchTrusted())
+    {
+        std::fprintf(stderr, "eased pitch calibration failed: pitchTrusted=0\n");
+        return false;
+    }
+    return true;
+}
+
+bool testGeneratedFrameCalibrationGuard()
+{
+    constexpr float kSens = 0.05f;
+    CameraTracker tracker;
+    WarpConfig cfg {};
+    cfg.autoSensitivity = true;
+    cfg.latencyReduction = 1.0f;
+
+    const CameraConstants sourceCam = makeCam(10, 0.0f, 0.0f);
+    const CameraConstants anchorCam = makeCam(11, 2.0f, 0.0f);
+    CameraConstants target {};
+    float yawDeg = 0.0f;
+    float pitchDeg = 0.0f;
+    WarpPauseReason pause = WarpPauseReason::None;
+
+    if (tracker.computeTargetCameraFromAnchor(sourceCam, anchorCam, 10, 0, cfg, target, yawDeg, pitchDeg, pause) ||
+        pause != WarpPauseReason::CalibratingSensitivity)
+    {
+        std::fprintf(stderr, "Expected CalibratingSensitivity with both axes untrusted (pause=%d)\n",
+                     static_cast<int>(pause));
+        return false;
+    }
+
+    float yaw = 0.0f;
+    uint32_t frameId = 20;
+    CameraConstants prev = makeCam(frameId++, yaw, 0.0f);
+    for (int i = 0; i < 12; ++i)
+    {
+        const int32_t dx = 20;
+        yaw += static_cast<float>(dx) * kSens;
+        CameraConstants cur = makeCam(frameId++, yaw, 0.0f);
+        tracker.updateCalibration(prev, cur, dx, 0);
+        prev = cur;
+    }
+    if (!tracker.isYawTrusted() || tracker.isPitchTrusted())
+    {
+        std::fprintf(stderr, "Expected yaw trusted and pitch untrusted\n");
+        return false;
+    }
+    if (tracker.computeTargetCameraFromAnchor(sourceCam, anchorCam, 10, 0, cfg, target, yawDeg, pitchDeg, pause) ||
+        pause != WarpPauseReason::CalibratingSensitivity)
+    {
+        std::fprintf(stderr, "Expected CalibratingSensitivity with pitch untrusted (pause=%d)\n",
+                     static_cast<int>(pause));
+        return false;
+    }
+
+    if (!tracker.computeTargetCameraFromAnchor(anchorCam, anchorCam, 10, 0, cfg, target, yawDeg, pitchDeg, pause) ||
+        pause != WarpPauseReason::None)
+    {
+        std::fprintf(stderr, "Expected base frame allowed when yaw trusted\n");
+        return false;
+    }
+
+    float pitch = 0.0f;
+    prev = makeCam(frameId++, yaw, pitch);
+    for (int i = 0; i < 12; ++i)
+    {
+        const int32_t dy = -20;
+        pitch += static_cast<float>(-dy) * kSens;
+        CameraConstants cur = makeCam(frameId++, yaw, pitch);
+        tracker.updateCalibration(prev, cur, 0, dy);
+        prev = cur;
+    }
+    if (!tracker.isPitchTrusted())
+    {
+        std::fprintf(stderr, "Expected pitch trusted\n");
+        return false;
+    }
+    if (!tracker.computeTargetCameraFromAnchor(sourceCam, anchorCam, 10, 0, cfg, target, yawDeg, pitchDeg, pause) ||
+        pause != WarpPauseReason::None)
+    {
+        std::fprintf(stderr, "Expected generated frame allowed once both axes trusted\n");
+        return false;
+    }
+    return true;
+}
+
+bool testFgGateFreshnessAndSkipBuckets()
+{
+    if (evaluateFgWarpGate(false, true, false, false, false) != WarpPauseReason::None ||
+        evaluateFgWarpGate(true, true, true, true, false) != WarpPauseReason::NoLiveMouse ||
+        evaluateFgWarpGate(true, true, true, false, true) != WarpPauseReason::CalibratingSensitivity ||
+        evaluateFgWarpGate(true, true, false, true, true) != WarpPauseReason::CalibratingSensitivity ||
+        evaluateFgWarpGate(true, false, false, false, true) != WarpPauseReason::None ||
+        evaluateFgWarpGate(true, true, true, true, true) != WarpPauseReason::None)
+    {
+        std::fprintf(stderr, "evaluateFgWarpGate truth table failed\n");
+        return false;
+    }
+
+    if (isTimestampFreshUs(false, 1000000ull, 1000000ull) || !isTimestampFreshUs(true, 1000000ull, 1500000ull) ||
+        isTimestampFreshUs(true, 1000000ull, 1500001ull) || isTimestampFreshUs(true, 2000000ull, 1000000ull))
+    {
+        std::fprintf(stderr, "isTimestampFreshUs failed\n");
+        return false;
+    }
+
+    WarpStatus st {};
+    recordWarpSkip(st, WarpPauseReason::Disabled, WarpSkipBucket::Disabled);
+    recordWarpSkip(st, WarpPauseReason::NoPresentMarkers, WarpSkipBucket::NoMarker);
+    recordWarpSkip(st, WarpPauseReason::NoDepthBuffer, WarpSkipBucket::NoDepth);
+    recordWarpSkip(st, WarpPauseReason::CalibratingSensitivity, WarpSkipBucket::Calibrating);
+    recordWarpSkip(st, WarpPauseReason::NoLiveMouse, WarpSkipBucket::NoLiveMouse);
+    recordWarpSkip(st, WarpPauseReason::CameraStillDuringMouse, WarpSkipBucket::Still);
+    recordWarpSkip(st, WarpPauseReason::NoCameraConstants, WarpSkipBucket::Overflow);
+    recordWarpSkip(st, WarpPauseReason::NoCameraConstants, WarpSkipBucket::Camera);
+    recordWarpSkip(st, WarpPauseReason::None, WarpSkipBucket::Fence);
+    recordWarpSkip(st, WarpPauseReason::InvalidMatrix, WarpSkipBucket::Other);
+
+    if (st.skippedFrames != 10ull || totalBucketedSkips(st) != st.skippedFrames)
+    {
+        std::fprintf(stderr, "skip bucket invariant failed: skipped=%llu sum=%llu\n",
+                     static_cast<unsigned long long>(st.skippedFrames),
+                     static_cast<unsigned long long>(totalBucketedSkips(st)));
+        return false;
+    }
+    return true;
+}
+
 } // namespace
 
 int main()
@@ -316,6 +478,12 @@ int main()
     if (!testPauseGatingAndAngleClamp())
         return 1;
     if (!testDuplicateSimulationStartIgnored())
+        return 1;
+    if (!testEasedThirdPersonCalibrationAndPitchedYaw())
+        return 1;
+    if (!testGeneratedFrameCalibrationGuard())
+        return 1;
+    if (!testFgGateFreshnessAndSkipBuckets())
         return 1;
     std::printf("test_camera_tracker: all tests passed\n");
     return 0;

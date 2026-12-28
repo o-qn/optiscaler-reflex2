@@ -87,9 +87,27 @@ enum class WarpPauseReason : uint8_t
     None = 0,
     Disabled,
     NgxUnavailable,
+    NoPresentMarkers,
     NoCameraConstants,
+    NoDepthBuffer,
+    CalibratingSensitivity,
+    NoLiveMouse,
     CameraStillDuringMouse,
     InvalidMatrix,
+};
+
+enum class WarpSkipBucket : uint8_t
+{
+    Disabled = 0,
+    NoMarker,
+    NoDepth,
+    Calibrating,
+    NoLiveMouse,
+    Still,
+    Overflow,
+    Camera,
+    Fence,
+    Other,
 };
 
 struct WarpStatus
@@ -107,6 +125,9 @@ struct WarpStatus
     float fgSpanMs = 0.0f;
     float lastEarlierMs = 0.0f;
     float lastAnchorAgeMs = 0.0f;
+    bool hasCamera = false;
+    bool hasDepth = false;
+    bool hasPresentMarkers = false;
     bool hudlessActive = false;
     bool gunMaskActive = false;
     bool edgeBlurActive = false;
@@ -124,10 +145,111 @@ struct WarpStatus
 
     uint64_t warpedFrames = 0;
     uint64_t skippedFrames = 0;
+    uint64_t disabledSkips = 0;
+    uint64_t noMarkerSkips = 0;
+    uint64_t noDepthSkips = 0;
+    uint64_t calibratingSkips = 0;
+    uint64_t noLiveMouseSkips = 0;
+    uint64_t stillSkips = 0;
     uint64_t overflowSkips = 0;
     uint64_t cameraSkips = 0;
+    uint64_t fenceSkips = 0;
+    uint64_t otherSkips = 0;
     std::string statusText = "not initialised";
 };
+
+inline constexpr uint64_t kStreamlineFreshWindowUs = 500000ull;
+
+inline void recordWarpSkip(WarpStatus& status, WarpPauseReason reason, WarpSkipBucket bucket)
+{
+    status.pausedReason = reason;
+    ++status.skippedFrames;
+    switch (bucket)
+    {
+    case WarpSkipBucket::Disabled:
+        ++status.disabledSkips;
+        break;
+    case WarpSkipBucket::NoMarker:
+        ++status.noMarkerSkips;
+        break;
+    case WarpSkipBucket::NoDepth:
+        ++status.noDepthSkips;
+        break;
+    case WarpSkipBucket::Calibrating:
+        ++status.calibratingSkips;
+        break;
+    case WarpSkipBucket::NoLiveMouse:
+        ++status.noLiveMouseSkips;
+        break;
+    case WarpSkipBucket::Still:
+        ++status.stillSkips;
+        break;
+    case WarpSkipBucket::Overflow:
+        ++status.overflowSkips;
+        break;
+    case WarpSkipBucket::Camera:
+        ++status.cameraSkips;
+        break;
+    case WarpSkipBucket::Fence:
+        ++status.fenceSkips;
+        break;
+    case WarpSkipBucket::Other:
+        ++status.otherSkips;
+        break;
+    }
+}
+
+inline uint64_t totalBucketedSkips(const WarpStatus& s)
+{
+    return s.disabledSkips + s.noMarkerSkips + s.noDepthSkips + s.calibratingSkips + s.noLiveMouseSkips + s.stillSkips +
+           s.overflowSkips + s.cameraSkips + s.fenceSkips + s.otherSkips;
+}
+
+inline const char* warpPauseReasonName(WarpPauseReason r)
+{
+    switch (r)
+    {
+    case WarpPauseReason::None:
+        return "None";
+    case WarpPauseReason::Disabled:
+        return "Disabled";
+    case WarpPauseReason::NgxUnavailable:
+        return "NgxUnavailable";
+    case WarpPauseReason::NoPresentMarkers:
+        return "NoPresentMarkers";
+    case WarpPauseReason::NoCameraConstants:
+        return "NoCameraConstants";
+    case WarpPauseReason::NoDepthBuffer:
+        return "NoDepthBuffer";
+    case WarpPauseReason::CalibratingSensitivity:
+        return "CalibratingSensitivity";
+    case WarpPauseReason::NoLiveMouse:
+        return "NoLiveMouse";
+    case WarpPauseReason::CameraStillDuringMouse:
+        return "CameraStillDuringMouse";
+    case WarpPauseReason::InvalidMatrix:
+        return "InvalidMatrix";
+    }
+    return "Unknown";
+}
+
+inline bool isTimestampFreshUs(bool hasSeen, uint64_t lastUs, uint64_t nowUs,
+                               uint64_t maxAgeUs = kStreamlineFreshWindowUs)
+{
+    return hasSeen && lastUs > 0ull && nowUs >= lastUs && (nowUs - lastUs) <= maxAgeUs;
+}
+
+inline WarpPauseReason evaluateFgWarpGate(bool fgActive, bool autoSensitivity, bool yawTrusted, bool pitchTrusted,
+                                          bool liveMouse)
+{
+    if (!fgActive)
+        return WarpPauseReason::None;
+    if (!liveMouse)
+        return WarpPauseReason::NoLiveMouse;
+    if (autoSensitivity && (!yawTrusted || !pitchTrusted))
+        return WarpPauseReason::CalibratingSensitivity;
+    return WarpPauseReason::None;
+}
 
 struct MouseSample
 {

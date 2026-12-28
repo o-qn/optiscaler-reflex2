@@ -29,6 +29,8 @@ void CameraTracker::reset()
     simStartCount_ = 0;
     yawAxis_ = AxisCalib {};
     pitchAxis_ = AxisCalib {};
+    worldUpHint_ = Vec3 {};
+    hasWorldUpHint_ = false;
     stillMouseStreak_ = 0;
     cameraStillDuringMouse_ = false;
 }
@@ -39,6 +41,7 @@ void CameraTracker::recordCamera(const CameraConstants& cam)
         return;
 
     std::scoped_lock lock(mutex_);
+    updateWorldUpHintLocked(cam);
     ring_[writeIndex_] = cam;
     writeIndex_ = (writeIndex_ + 1) % kRingSize;
     if (count_ < kRingSize)
@@ -220,9 +223,19 @@ void CameraTracker::updateAxis(AxisCalib& axis, int32_t counts, float angleDeg)
     if (axis.known)
     {
         const float told = axis.perCount * static_cast<float>(counts);
-        const float within = 1.5f * std::fabs(axis.perCount) + 0.15f * std::fabs(told) + 0.08f;
-        if (std::fabs(angleDeg - told) <= within)
+        const bool sameSign = (angleDeg * told) > 0.0f;
+        const float withinTight = 1.5f * std::fabs(axis.perCount) + 0.25f * std::fabs(told) + 0.10f;
+        const float withinLoose = 2.0f * std::fabs(axis.perCount) + 0.45f * std::fabs(told) + 0.20f;
+        const float err = std::fabs(angleDeg - told);
+        if (err <= withinTight)
             axis.trust = std::min(kTrustMax, axis.trust + 1);
+        else if (sameSign && err <= withinLoose)
+        {
+            // Eased/accelerated cameras (e.g. 3rd-person): hold already-locked axes steady
+            // without promoting untrusted axes.
+            if (axis.trust > kTrustOn)
+                --axis.trust;
+        }
         else
             axis.trust = std::max(0, axis.trust - kTrustCut);
     }
@@ -248,14 +261,39 @@ void CameraTracker::updateAxis(AxisCalib& axis, int32_t counts, float angleDeg)
     int agree = 0;
     for (size_t i = 0; i < axis.count; ++i)
     {
-        if (std::fabs(sorted[i] - mid) <= 0.18f * std::fabs(mid))
+        if (std::fabs(sorted[i] - mid) <= 0.25f * std::fabs(mid))
             ++agree;
     }
 
     if (std::fabs(mid) > 0.001f && agree * 10 >= static_cast<int>(axis.count) * 6)
     {
-        axis.perCount = mid;
+        if (axis.known && (axis.perCount * mid) > 0.0f)
+            axis.perCount = axis.perCount * 0.75f + mid * 0.25f;
+        else
+            axis.perCount = mid;
         axis.known = true;
+    }
+}
+
+void CameraTracker::updateWorldUpHintLocked(const CameraConstants& cam)
+{
+    if (!cam.valid)
+        return;
+
+    const Vec3 r = math::vec3Normalize(cam.right);
+    const Vec3 u = math::vec3Normalize(cam.up);
+    if (hasWorldUpHint_ && math::vec3Dot(u, worldUpHint_) > 0.02f && std::fabs(math::vec3Dot(r, worldUpHint_)) < 0.15f)
+        return;
+
+    if (u.z > 0.80f && std::fabs(r.z) < 0.15f)
+    {
+        worldUpHint_ = { 0.0f, 0.0f, 1.0f };
+        hasWorldUpHint_ = true;
+    }
+    else if (u.y > 0.80f && std::fabs(r.y) < 0.15f)
+    {
+        worldUpHint_ = { 0.0f, 1.0f, 0.0f };
+        hasWorldUpHint_ = true;
     }
 }
 
@@ -274,16 +312,28 @@ void CameraTracker::updateCalibration(const CameraConstants& prevCam, const Came
         return;
 
     const Vec3 prevFwd = math::vec3Normalize(prevCam.fwd);
-    const Vec3 prevRight = math::vec3Normalize(prevCam.right);
-    const Vec3 prevUp = math::vec3Normalize(prevCam.up);
     const Vec3 curFwd = math::vec3Normalize(curCam.fwd);
 
     const float fwdProj = math::vec3Dot(curFwd, prevFwd);
     if (fwdProj <= 0.25f)
         return; // Huge camera cut/teleported view: ignore for calibration.
 
-    const float yawDeg = math::radToDeg(std::atan2(math::vec3Dot(curFwd, prevRight), fwdProj));
-    const float pitchDeg = math::radToDeg(std::atan2(math::vec3Dot(curFwd, prevUp), fwdProj));
+    Vec3 hint {};
+    bool hasHint = false;
+    {
+        std::scoped_lock lock(mutex_);
+        updateWorldUpHintLocked(prevCam);
+        updateWorldUpHintLocked(curCam);
+        hint = worldUpHint_;
+        hasHint = hasWorldUpHint_;
+    }
+
+    float yawRad = 0.0f;
+    float pitchRad = 0.0f;
+    math::extractCameraDeltaAngles(prevCam.right, prevCam.up, prevCam.fwd, curCam.right, curCam.up, curCam.fwd, yawRad,
+                                   pitchRad, hasHint ? &hint : nullptr);
+    const float yawDeg = math::radToDeg(yawRad);
+    const float pitchDeg = math::radToDeg(pitchRad);
 
     const float absDx = static_cast<float>(std::abs(mouseDx));
     const float absDy = static_cast<float>(std::abs(mouseDy));
@@ -334,6 +384,8 @@ bool CameraTracker::computeTargetCamera(const CameraConstants& rendered, int32_t
     float signedYawPerCount = cfg.sensitivityYawDegPerCount;
     float signedPitchPerCount = cfg.invertY ? cfg.sensitivityPitchDegPerCount : -cfg.sensitivityPitchDegPerCount;
     bool stillPause = false;
+    Vec3 hint {};
+    bool hasHint = false;
 
     {
         std::scoped_lock lock(mutex_);
@@ -343,6 +395,8 @@ bool CameraTracker::computeTargetCamera(const CameraConstants& rendered, int32_t
             signedPitchPerCount = (pitchAxis_.known && pitchAxis_.trust >= kTrustOn) ? pitchAxis_.perCount : 0.0f;
         }
         stillPause = cfg.skipWhenCameraStill && cameraStillDuringMouse_;
+        hint = worldUpHint_;
+        hasHint = hasWorldUpHint_;
     }
 
     if (stillPause)
@@ -370,7 +424,7 @@ bool CameraTracker::computeTargetCamera(const CameraConstants& rendered, int32_t
     outTarget = rendered;
     Vec3 newRight {}, newUp {}, newFwd {};
     math::rotateCameraBasis(rendered.right, rendered.up, rendered.fwd, math::degToRad(rawYawDeg),
-                            math::degToRad(rawPitchDeg), newRight, newUp, newFwd);
+                            math::degToRad(rawPitchDeg), newRight, newUp, newFwd, hasHint ? &hint : nullptr);
     outTarget.right = newRight;
     outTarget.up = newUp;
     outTarget.fwd = newFwd;
@@ -399,7 +453,6 @@ bool CameraTracker::computeTargetCameraFromAnchor(const CameraConstants& rendere
     }
 
     const Vec3 rFrom = math::vec3Normalize(renderedFrom.right);
-    const Vec3 uFrom = math::vec3Normalize(renderedFrom.up);
     const Vec3 fFrom = math::vec3Normalize(renderedFrom.fwd);
     const Vec3 rAnc = math::vec3Normalize(anchorCam.right);
     const Vec3 fAnc = math::vec3Normalize(anchorCam.fwd);
@@ -407,6 +460,19 @@ bool CameraTracker::computeTargetCameraFromAnchor(const CameraConstants& rendere
     if (math::vec3Dot(fFrom, fAnc) > 0.99999f && math::vec3Dot(rFrom, rAnc) > 0.99999f)
         return computeTargetCamera(renderedFrom, anchorDx, anchorDy, cfg, outTarget, outYawDeg, outPitchDeg,
                                    outPauseReason);
+
+    // Never warp an interpolated/generated frame while auto-sensitivity is still calibrating on either axis.
+    if (cfg.autoSensitivity)
+    {
+        std::scoped_lock lock(mutex_);
+        const bool yawOk = yawAxis_.known && yawAxis_.trust >= kTrustOn;
+        const bool pitchOk = pitchAxis_.known && pitchAxis_.trust >= kTrustOn;
+        if (!yawOk || !pitchOk)
+        {
+            outPauseReason = WarpPauseReason::CalibratingSensitivity;
+            return false;
+        }
+    }
 
     const float scale = std::clamp(cfg.latencyReduction, 0.0f, 1.0f);
     if (scale <= 1e-6f)
@@ -428,10 +494,20 @@ bool CameraTracker::computeTargetCameraFromAnchor(const CameraConstants& rendere
         return false;
     }
 
-    const Vec3 fFull = math::vec3Normalize(fullTarget.fwd);
-    const float fwdProj = std::max(0.01f, math::vec3Dot(fFull, fFrom));
-    float relYawDeg = math::radToDeg(std::atan2(math::vec3Dot(fFull, rFrom), fwdProj)) * scale;
-    float relPitchDeg = math::radToDeg(std::atan2(math::vec3Dot(fFull, uFrom), fwdProj)) * scale;
+    Vec3 hint {};
+    bool hasHint = false;
+    {
+        std::scoped_lock lock(mutex_);
+        hint = worldUpHint_;
+        hasHint = hasWorldUpHint_;
+    }
+
+    float relYawRad = 0.0f;
+    float relPitchRad = 0.0f;
+    math::extractCameraDeltaAngles(renderedFrom.right, renderedFrom.up, renderedFrom.fwd, fullTarget.right,
+                                   fullTarget.up, fullTarget.fwd, relYawRad, relPitchRad, hasHint ? &hint : nullptr);
+    float relYawDeg = math::radToDeg(relYawRad) * scale;
+    float relPitchDeg = math::radToDeg(relPitchRad) * scale;
 
     const float maxAngle = std::clamp(cfg.maxAngleDeg, 0.5f, 45.0f);
     const float totalDeg = std::sqrt(relYawDeg * relYawDeg + relPitchDeg * relPitchDeg);
@@ -448,7 +524,7 @@ bool CameraTracker::computeTargetCameraFromAnchor(const CameraConstants& rendere
     outTarget = renderedFrom;
     Vec3 newRight {}, newUp {}, newFwd {};
     math::rotateCameraBasis(renderedFrom.right, renderedFrom.up, renderedFrom.fwd, math::degToRad(relYawDeg),
-                            math::degToRad(relPitchDeg), newRight, newUp, newFwd);
+                            math::degToRad(relPitchDeg), newRight, newUp, newFwd, hasHint ? &hint : nullptr);
     outTarget.right = newRight;
     outTarget.up = newUp;
     outTarget.fwd = newFwd;

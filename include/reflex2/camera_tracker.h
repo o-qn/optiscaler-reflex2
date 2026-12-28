@@ -84,6 +84,7 @@ class CameraTracker
     };
 
     static void updateAxis(AxisCalib& axis, int32_t counts, float angleDeg);
+    void updateWorldUpHintLocked(const CameraConstants& cam);
 
     mutable std::mutex mutex_;
     std::array<CameraConstants, kRingSize> ring_ {};
@@ -96,6 +97,9 @@ class CameraTracker
 
     AxisCalib yawAxis_ {};
     AxisCalib pitchAxis_ {};
+
+    Vec3 worldUpHint_ {};
+    bool hasWorldUpHint_ = false;
 
     uint32_t stillMouseStreak_ = 0;
     bool cameraStillDuringMouse_ = false;

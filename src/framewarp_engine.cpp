@@ -270,17 +270,13 @@ bool createEdgeBlurPass(ID3D12Device* device, PfnSerializeRootSig serializeRootS
 
 FrameWarpEngine::~FrameWarpEngine() { shutdown(); }
 
-bool FrameWarpEngine::isInitialized() const
-{
-    std::scoped_lock lock(stateMutex_);
-    return initialized_;
-}
+bool FrameWarpEngine::isInitialized() const { return initialized_.load(std::memory_order_acquire); }
 
 bool FrameWarpEngine::initialize(ID3D12Device* device, const NgxD3D12Callbacks& ngx, const std::wstring& latewarpDir,
                                  const std::wstring& logDir, bool startOwnRawInput)
 {
     std::scoped_lock lock(stateMutex_);
-    if (initialized_)
+    if (initialized_.load(std::memory_order_relaxed))
         return status_.ngxReady;
 
     device_ = device;
@@ -315,7 +311,7 @@ bool FrameWarpEngine::initialize(ID3D12Device* device, const NgxD3D12Callbacks& 
 
     if (startOwnRawInput)
         rawInput_.start();
-    initialized_ = true;
+    initialized_.store(true, std::memory_order_release);
     status_.pausedReason = WarpPauseReason::None;
     return true;
 }
@@ -325,11 +321,7 @@ void FrameWarpEngine::shutdown()
     std::scoped_lock lock(stateMutex_);
     rawInput_.stop();
 
-    if (fence_ && fenceEvent_ && fenceValue_ > 0 && fence_->GetCompletedValue() < fenceValue_)
-    {
-        fence_->SetEventOnCompletion(fenceValue_, static_cast<HANDLE>(fenceEvent_));
-        WaitForSingleObject(static_cast<HANDLE>(fenceEvent_), 1000);
-    }
+    waitForGpuFence(fenceValue_, 1000u);
 
     latewarp_.shutdown();
     releaseD3D12Resources();
@@ -338,8 +330,13 @@ void FrameWarpEngine::shutdown()
 
     hasPrevCalibCam_ = false;
     prevCalibTimestampUs_ = 0;
+    hasSeenStreamlineCam_ = false;
+    lastStreamlineCamUs_ = 0;
+    hasSeenStreamlineDepth_ = false;
+    lastStreamlineDepthUs_ = 0;
     presentingFrameId_ = 0;
     hasPresentingFrameId_ = false;
+    lastPresentStartUs_ = 0;
     presentCount_ = 0;
 
     taggedDepth_ = nullptr;
@@ -368,7 +365,7 @@ void FrameWarpEngine::shutdown()
     pendingLatSample_ = PendingLatencySample {};
     gpuQueueEmaMs_ = 0.0f;
     device_ = nullptr;
-    initialized_ = false;
+    initialized_.store(false, std::memory_order_release);
     status_ = WarpStatus {};
 }
 
@@ -433,6 +430,8 @@ void FrameWarpEngine::onStreamlineConstants(const CameraConstants& cam)
     cameraTracker_.recordCamera(stamped);
 
     std::scoped_lock lock(stateMutex_);
+    hasSeenStreamlineCam_ = true;
+    lastStreamlineCamUs_ = stamped.timestampUs;
     if (hasPrevCalibCam_ && stamped.frameId == prevCalibCam_.frameId + 1u)
     {
         int64_t prevMx = 0;
@@ -483,6 +482,7 @@ void FrameWarpEngine::onSimulationStart(uint32_t frameId)
 void FrameWarpEngine::onPresentStart(uint32_t frameId)
 {
     std::scoped_lock lock(stateMutex_);
+    lastPresentStartUs_ = RawMouseInput::nowUs();
     if (hasPresentingFrameId_ && presentingFrameId_ == frameId)
         return;
     presentingFrameId_ = frameId;
@@ -496,7 +496,7 @@ void FrameWarpEngine::onStreamlineResources(ID3D12Resource* depth, uint32_t dept
                                             uint32_t hudlessLifecycle)
 {
     std::scoped_lock lock(stateMutex_);
-    if (!initialized_ || !config_.enabled)
+    if (!initialized_.load(std::memory_order_relaxed) || !config_.enabled)
         return;
 
     uint32_t snapFrameId = frameId;
@@ -509,6 +509,8 @@ void FrameWarpEngine::onStreamlineResources(ID3D12Resource* depth, uint32_t dept
 
     if (depth)
     {
+        hasSeenStreamlineDepth_ = true;
+        lastStreamlineDepthUs_ = RawMouseInput::nowUs();
         setTaggedResource(taggedDepth_, depth);
         taggedDepthW_ = depthW;
         taggedDepthH_ = depthH;
@@ -540,7 +542,7 @@ void FrameWarpEngine::onStreamlineResources(ID3D12Resource* depth, uint32_t dept
 void FrameWarpEngine::onStreamlineEvaluate(uint32_t frameId, ID3D12GraphicsCommandList* cmdList)
 {
     std::scoped_lock lock(stateMutex_);
-    if (!initialized_ || !config_.enabled || !cmdList)
+    if (!initialized_.load(std::memory_order_relaxed) || !config_.enabled || !cmdList)
         return;
 
     const uint32_t slot = frameId % kSnapshotSlots;
@@ -594,6 +596,15 @@ void FrameWarpEngine::flushRetiredResources(bool forceAll)
         }
     }
     retiredResources_.resize(write);
+}
+
+bool FrameWarpEngine::waitForGpuFence(uint64_t targetFence, uint32_t timeoutMs)
+{
+    if (!fence_ || !fenceEvent_ || targetFence == 0ull || fence_->GetCompletedValue() >= targetFence)
+        return true;
+    if (FAILED(fence_->SetEventOnCompletion(targetFence, static_cast<HANDLE>(fenceEvent_))))
+        return false;
+    return WaitForSingleObject(static_cast<HANDLE>(fenceEvent_), timeoutMs) == WAIT_OBJECT_0;
 }
 
 bool FrameWarpEngine::ensureCommandObjects()
@@ -1101,7 +1112,7 @@ bool FrameWarpEngine::ensureHudlessSnapshot(uint32_t slot, uint32_t width, uint3
 void FrameWarpEngine::snapshotDepthOnCmdList(ID3D12GraphicsCommandList* cmdList, uint32_t frameId, ID3D12Resource* src,
                                              uint32_t srcW, uint32_t srcH, uint32_t srcState)
 {
-    if (!initialized_ || !device_ || !cmdList || !src)
+    if (!initialized_.load(std::memory_order_acquire) || !device_ || !cmdList || !src)
         return;
 
     const D3D12_RESOURCE_DESC desc = src->GetDesc();
@@ -1153,7 +1164,7 @@ void FrameWarpEngine::snapshotDepthOnCmdList(ID3D12GraphicsCommandList* cmdList,
 void FrameWarpEngine::snapshotHudlessOnCmdList(ID3D12GraphicsCommandList* cmdList, uint32_t frameId,
                                                ID3D12Resource* src, uint32_t srcState)
 {
-    if (!initialized_ || !device_ || !cmdList || !src)
+    if (!initialized_.load(std::memory_order_acquire) || !device_ || !cmdList || !src)
         return;
 
     const D3D12_RESOURCE_DESC desc = src->GetDesc();
@@ -1257,15 +1268,17 @@ bool FrameWarpEngine::onBeforePresent(ID3D12CommandQueue* queue, ID3D12Resource*
     flushRetiredResources(false);
 
     status_.warpedThisFrame = false;
+    status_.hasCamera = false;
+    status_.hasDepth = false;
+    status_.hasPresentMarkers = false;
     status_.hudlessActive = false;
     status_.gunMaskActive = false;
     status_.edgeBlurActive = false;
     status_.usingDepthSnapshot = false;
 
-    if (!initialized_ || !status_.ngxReady)
+    if (!initialized_.load(std::memory_order_relaxed) || !status_.ngxReady)
     {
-        status_.pausedReason = WarpPauseReason::NgxUnavailable;
-        ++status_.skippedFrames;
+        recordWarpSkip(status_, WarpPauseReason::NgxUnavailable, WarpSkipBucket::Other);
         return false;
     }
 
@@ -1296,28 +1309,37 @@ bool FrameWarpEngine::onBeforePresent(ID3D12CommandQueue* queue, ID3D12Resource*
         setTaggedResource(taggedHudless_, nullptr);
         hasTaggedDepthFrameId_ = false;
         hasTaggedHudlessFrameId_ = false;
-        status_.pausedReason = WarpPauseReason::Disabled;
-        ++status_.skippedFrames;
+        recordWarpSkip(status_, WarpPauseReason::Disabled, WarpSkipBucket::Disabled);
         return false;
     }
 
     if (!queue || !backbuffer)
     {
-        status_.pausedReason = WarpPauseReason::NoCameraConstants;
-        ++status_.skippedFrames;
+        recordWarpSkip(status_, WarpPauseReason::NoCameraConstants, WarpSkipBucket::Other);
         return false;
     }
 
-    const uint32_t effectiveFrameId = hasPresentingFrameId_ ? presentingFrameId_ : frameId;
+    const uint64_t presentNowUs = RawMouseInput::nowUs();
+    const bool streamlineCamFresh = isTimestampFreshUs(hasSeenStreamlineCam_, lastStreamlineCamUs_, presentNowUs);
+    const bool streamlineMarkersFresh = isTimestampFreshUs(hasPresentingFrameId_, lastPresentStartUs_, presentNowUs);
+    const bool streamlineDepthFresh = isTimestampFreshUs(hasSeenStreamlineDepth_, lastStreamlineDepthUs_, presentNowUs);
+    status_.hasCamera = streamlineCamFresh;
+    status_.hasPresentMarkers = streamlineMarkersFresh;
+    status_.hasDepth = streamlineDepthFresh && (lastDepthSlot_ >= 0 || taggedDepth_ != nullptr);
+
+    if (!streamlineMarkersFresh)
+    {
+        recordWarpSkip(status_, WarpPauseReason::NoPresentMarkers, WarpSkipBucket::NoMarker);
+        return false;
+    }
+
+    const uint32_t effectiveFrameId = presentingFrameId_;
 
     CameraConstants renderedCam {};
     bool exactCamMatch = false;
-    if (!cameraTracker_.findCamera(effectiveFrameId, renderedCam, &exactCamMatch) ||
-        (hasPresentingFrameId_ && !exactCamMatch))
+    if (!cameraTracker_.findCamera(effectiveFrameId, renderedCam, &exactCamMatch) || !exactCamMatch)
     {
-        status_.pausedReason = WarpPauseReason::NoCameraConstants;
-        ++status_.skippedFrames;
-        ++status_.cameraSkips;
+        recordWarpSkip(status_, WarpPauseReason::NoCameraConstants, WarpSkipBucket::Camera);
         return false;
     }
 
@@ -1326,8 +1348,7 @@ bool FrameWarpEngine::onBeforePresent(ID3D12CommandQueue* queue, ID3D12Resource*
 
     CameraConstants latestCam = renderedCam;
     cameraTracker_.latestCamera(latestCam);
-    const uint64_t presentNowUs = RawMouseInput::nowUs();
-    const uint32_t cadenceFrameId = hasPresentingFrameId_ ? presentingFrameId_ : latestCam.frameId;
+    const uint32_t cadenceFrameId = presentingFrameId_;
     const bool hostFgActive = hostFgActive_.load(std::memory_order_acquire);
     const FgPresentPhase fgPhase =
         fgCadence_.observePresent(cadenceFrameId, presentNowUs, config_.fgTimingMode, hostFgActive);
@@ -1338,9 +1359,7 @@ bool FrameWarpEngine::onBeforePresent(ID3D12CommandQueue* queue, ID3D12Resource*
 
     if (fgPhase.overflow)
     {
-        status_.pausedReason = WarpPauseReason::NoCameraConstants;
-        ++status_.skippedFrames;
-        ++status_.overflowSkips;
+        recordWarpSkip(status_, WarpPauseReason::NoCameraConstants, WarpSkipBucket::Overflow);
         return false;
     }
 
@@ -1369,13 +1388,16 @@ bool FrameWarpEngine::onBeforePresent(ID3D12CommandQueue* queue, ID3D12Resource*
     bool usingLiveDepth = false;
 
     const uint32_t snapSlot = targetFrameId % kSnapshotSlots;
-    if (depthRing_[snapSlot].valid && depthRing_[snapSlot].frameId == targetFrameId && depthRing_[snapSlot].tex)
+    if (streamlineDepthFresh)
     {
-        depthSlot = static_cast<int>(snapSlot);
-    }
-    else if (lastDepthSlot_ >= 0 && depthRing_[lastDepthSlot_].valid && depthRing_[lastDepthSlot_].tex)
-    {
-        depthSlot = lastDepthSlot_;
+        if (depthRing_[snapSlot].valid && depthRing_[snapSlot].frameId == targetFrameId && depthRing_[snapSlot].tex)
+        {
+            depthSlot = static_cast<int>(snapSlot);
+        }
+        else if (lastDepthSlot_ >= 0 && depthRing_[lastDepthSlot_].valid && depthRing_[lastDepthSlot_].tex)
+        {
+            depthSlot = lastDepthSlot_;
+        }
     }
 
     if (depthSlot >= 0)
@@ -1386,7 +1408,7 @@ bool FrameWarpEngine::onBeforePresent(ID3D12CommandQueue* queue, ID3D12Resource*
         depthH = d.depthH;
         status_.usingDepthSnapshot = true;
     }
-    else if (fgPhase.multiplier == 1u && taggedDepth_)
+    else if (fgPhase.multiplier == 1u && !hostFgActive && streamlineDepthFresh && taggedDepth_)
     {
         depthTex = taggedDepth_;
         depthW = taggedDepthW_;
@@ -1394,10 +1416,24 @@ bool FrameWarpEngine::onBeforePresent(ID3D12CommandQueue* queue, ID3D12Resource*
         usingLiveDepth = true;
     }
 
+    status_.hasDepth = (depthTex != nullptr);
     if (!depthTex)
     {
-        status_.pausedReason = WarpPauseReason::NoCameraConstants;
-        ++status_.skippedFrames;
+        recordWarpSkip(status_, WarpPauseReason::NoDepthBuffer, WarpSkipBucket::NoDepth);
+        return false;
+    }
+
+    const bool fgActive = (fgPhase.multiplier > 1u) || hostFgActive;
+    const WarpPauseReason fgGate = evaluateFgWarpGate(fgActive, config_.autoSensitivity, cameraTracker_.isYawTrusted(),
+                                                      cameraTracker_.isPitchTrusted(), liveMouse);
+    if (fgGate == WarpPauseReason::NoLiveMouse)
+    {
+        recordWarpSkip(status_, WarpPauseReason::NoLiveMouse, WarpSkipBucket::NoLiveMouse);
+        return false;
+    }
+    if (fgGate == WarpPauseReason::CalibratingSensitivity)
+    {
+        recordWarpSkip(status_, WarpPauseReason::CalibratingSensitivity, WarpSkipBucket::Calibrating);
         return false;
     }
 
@@ -1407,8 +1443,7 @@ bool FrameWarpEngine::onBeforePresent(ID3D12CommandQueue* queue, ID3D12Resource*
     {
         if (!liveMouse)
         {
-            status_.pausedReason = WarpPauseReason::NoCameraConstants;
-            ++status_.skippedFrames;
+            recordWarpSkip(status_, WarpPauseReason::NoLiveMouse, WarpSkipBucket::NoLiveMouse);
             return false;
         }
 
@@ -1416,18 +1451,14 @@ bool FrameWarpEngine::onBeforePresent(ID3D12CommandQueue* queue, ID3D12Resource*
         CameraConstants curCam {};
         if (!cameraTracker_.findCameraPair(targetFrameId, prevCam, curCam))
         {
-            status_.pausedReason = WarpPauseReason::NoCameraConstants;
-            ++status_.skippedFrames;
-            ++status_.cameraSkips;
+            recordWarpSkip(status_, WarpPauseReason::NoCameraConstants, WarpSkipBucket::Camera);
             return false;
         }
 
         const float fwdDot = math::vec3Dot(math::vec3Normalize(prevCam.fwd), math::vec3Normalize(curCam.fwd));
         if (fwdDot <= 0.8f)
         {
-            status_.pausedReason = WarpPauseReason::NoCameraConstants;
-            ++status_.skippedFrames;
-            ++status_.cameraSkips;
+            recordWarpSkip(status_, WarpPauseReason::NoCameraConstants, WarpSkipBucket::Camera);
             return false;
         }
 
@@ -1465,9 +1496,7 @@ bool FrameWarpEngine::onBeforePresent(ID3D12CommandQueue* queue, ID3D12Resource*
     {
         if (presentNowUs > anchorMouseUs && (presentNowUs - anchorMouseUs) > 150000ull)
         {
-            status_.pausedReason = WarpPauseReason::NoCameraConstants;
-            ++status_.skippedFrames;
-            ++status_.cameraSkips;
+            recordWarpSkip(status_, WarpPauseReason::NoCameraConstants, WarpSkipBucket::Camera);
             return false;
         }
 
@@ -1534,8 +1563,26 @@ bool FrameWarpEngine::onBeforePresent(ID3D12CommandQueue* queue, ID3D12Resource*
     if (!cameraTracker_.computeTargetCameraFromAnchor(sourceCam, anchorCam, anchorDx, anchorDy, config_, targetCam,
                                                       yawDeltaDeg, pitchDeltaDeg, pauseReason))
     {
-        status_.pausedReason = pauseReason;
-        ++status_.skippedFrames;
+        WarpSkipBucket bucket = WarpSkipBucket::Other;
+        switch (pauseReason)
+        {
+        case WarpPauseReason::CameraStillDuringMouse:
+            bucket = WarpSkipBucket::Still;
+            break;
+        case WarpPauseReason::CalibratingSensitivity:
+            bucket = WarpSkipBucket::Calibrating;
+            break;
+        case WarpPauseReason::Disabled:
+            bucket = WarpSkipBucket::Disabled;
+            break;
+        case WarpPauseReason::NoCameraConstants:
+            bucket = WarpSkipBucket::Camera;
+            break;
+        default:
+            bucket = WarpSkipBucket::Other;
+            break;
+        }
+        recordWarpSkip(status_, pauseReason, bucket);
         return false;
     }
 
@@ -1550,8 +1597,7 @@ bool FrameWarpEngine::onBeforePresent(ID3D12CommandQueue* queue, ID3D12Resource*
     if (!math::buildLatewarpMatrixBuffer(matrixPayload, centeredTargetW2V, targetProj, centeredRenderedW2V,
                                          sourceCam.viewToClip))
     {
-        status_.pausedReason = WarpPauseReason::InvalidMatrix;
-        ++status_.skippedFrames;
+        recordWarpSkip(status_, WarpPauseReason::InvalidMatrix, WarpSkipBucket::Other);
         return false;
     }
 
@@ -1561,7 +1607,7 @@ bool FrameWarpEngine::onBeforePresent(ID3D12CommandQueue* queue, ID3D12Resource*
     const DXGI_FORMAT bbComparableFmt = makeReadableColorFormat(bbDesc.Format);
     if (width == 0 || height == 0 || !ensureTextures(width, height, static_cast<uint32_t>(bbDesc.Format)))
     {
-        ++status_.skippedFrames;
+        recordWarpSkip(status_, status_.pausedReason, WarpSkipBucket::Other);
         return false;
     }
 
@@ -1569,10 +1615,10 @@ bool FrameWarpEngine::onBeforePresent(ID3D12CommandQueue* queue, ID3D12Resource*
     // noWarpMaskTex_) and Latewarp's single feature handle across rapid-fire FG presents.
     FrameSlot& slot = slots_[presentCount_ % kPresentSlots];
     const bool needWait = (fenceValue_ > 0 && fence_->GetCompletedValue() < fenceValue_);
-    if (needWait)
+    if (needWait && !waitForGpuFence(fenceValue_, 100u))
     {
-        fence_->SetEventOnCompletion(fenceValue_, static_cast<HANDLE>(fenceEvent_));
-        WaitForSingleObject(static_cast<HANDLE>(fenceEvent_), 100);
+        recordWarpSkip(status_, status_.pausedReason, WarpSkipBucket::Fence);
+        return false;
     }
 
     // Complete pending GPU-fence latency sample without adding any extra wait.
@@ -1622,7 +1668,7 @@ bool FrameWarpEngine::onBeforePresent(ID3D12CommandQueue* queue, ID3D12Resource*
 
     if (FAILED(slot.alloc->Reset()) || FAILED(cmdList_->Reset(slot.alloc, nullptr)))
     {
-        ++status_.skippedFrames;
+        recordWarpSkip(status_, status_.pausedReason, WarpSkipBucket::Other);
         return false;
     }
 
@@ -1933,7 +1979,7 @@ bool FrameWarpEngine::onBeforePresent(ID3D12CommandQueue* queue, ID3D12Resource*
 
     if (FAILED(cmdList_->Close()))
     {
-        ++status_.skippedFrames;
+        recordWarpSkip(status_, status_.pausedReason, WarpSkipBucket::Other);
         return false;
     }
 
@@ -1944,8 +1990,7 @@ bool FrameWarpEngine::onBeforePresent(ID3D12CommandQueue* queue, ID3D12Resource*
 
     if (!evalOk)
     {
-        status_.pausedReason = WarpPauseReason::NgxUnavailable;
-        ++status_.skippedFrames;
+        recordWarpSkip(status_, WarpPauseReason::NgxUnavailable, WarpSkipBucket::Other);
         return false;
     }
 
