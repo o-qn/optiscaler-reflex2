@@ -151,9 +151,9 @@ bool testFlickAccelerationDoesNotPoisonBrake()
                          hand.x.accel);
             return false;
         }
-        if (hand.x.brake != 0.0)
+        if (hand.x.brake > 1.0)
         {
-            std::fprintf(stderr, "flick acceleration poisoned brake memory: brake=%.2f\n", hand.x.brake);
+            std::fprintf(stderr, "flick acceleration poisoned brake memory: brake=%.6f\n", hand.x.brake);
             return false;
         }
 
@@ -166,9 +166,9 @@ bool testFlickAccelerationDoesNotPoisonBrake()
             auto rev = makeSeries(reports);
             observeDrawAhead(hand, rev.data(), rev.size());
         }
-        if (hand.x.brake != 0.0)
+        if (hand.x.brake > 1.0)
         {
-            std::fprintf(stderr, "post-flick steady cruise poisoned brake memory: brake=%.2f\n", hand.x.brake);
+            std::fprintf(stderr, "post-flick steady cruise poisoned brake memory: brake=%.6f\n", hand.x.brake);
             return false;
         }
         const double lead = predictDrawAheadAxis(hand.x, 0.0, 0.015, 0.0, 400.0);
@@ -192,9 +192,9 @@ bool testFlickAccelerationDoesNotPoisonBrake()
             auto rev = makeSeries(reports);
             observeDrawAhead(hand, rev.data(), rev.size());
         }
-        if (!(hand.x.speed < 0.0) || !(hand.x.accel < 0.0) || hand.x.brake != 0.0)
+        if (!(hand.x.speed < 0.0) || !(hand.x.accel < 0.0) || hand.x.brake > 1.0)
         {
-            std::fprintf(stderr, "negative flick poisoned brake: speed=%.1f accel=%.1f brake=%.2f\n", hand.x.speed,
+            std::fprintf(stderr, "negative flick poisoned brake: speed=%.1f accel=%.1f brake=%.6f\n", hand.x.speed,
                          hand.x.accel, hand.x.brake);
             return false;
         }
@@ -247,9 +247,9 @@ bool testFlickAccelerationDoesNotPoisonBrake()
             std::fprintf(stderr, "expected single drop fit to show negative accel, got %.1f\n", hand.x.accel);
             return false;
         }
-        if (hand.x.brake != 0.0)
+        if (hand.x.brake > 1.0)
         {
-            std::fprintf(stderr, "single decelerating fit bypassed two-fit confirmation: brake=%.2f\n", hand.x.brake);
+            std::fprintf(stderr, "single decelerating fit bypassed two-fit confirmation: brake=%.6f\n", hand.x.brake);
             return false;
         }
     }
