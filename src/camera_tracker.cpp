@@ -611,6 +611,19 @@ bool CameraTracker::computeTargetCameraFromAnchor(const CameraConstants& rendere
         return computeTargetCamera(renderedFrom, anchorDx, anchorDy, cfg, outTarget, outYawDeg, outPitchDeg,
                                    outPauseReason, reversalScale);
 
+    // Never warp an interpolated/generated frame while auto-sensitivity is still calibrating on either axis.
+    if (cfg.autoSensitivity)
+    {
+        std::scoped_lock lock(mutex_);
+        const bool yawOk = yawAxis_.known && yawAxis_.trust >= kTrustOn;
+        const bool pitchOk = pitchAxis_.known && pitchAxis_.trust >= kTrustOn;
+        if (!yawOk || !pitchOk)
+        {
+            outPauseReason = WarpPauseReason::CalibratingSensitivity;
+            return false;
+        }
+    }
+
     const float scale = std::clamp(cfg.latencyReduction, 0.0f, 1.0f);
     if (scale <= 1e-6f)
     {

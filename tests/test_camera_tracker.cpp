@@ -558,7 +558,23 @@ bool testPitchedYawCalibrationAndAnchor()
         return false;
     }
 
-    // 2. Anchor warp at +60 deg pitch: anchor yaw 0, renderedFrom yaw 2, mouse +50 counts -> 6 deg target.
+    // 2. Anchor warp at +60 deg pitch: calibrate pitch as well (generated frames require both axes trusted),
+    //    then verify anchor yaw 0, renderedFrom yaw 2, mouse +50 counts -> 6 deg target.
+    prev = makeCam(frame++, yaw, 60.0f);
+    for (int i = 0; i < 10; ++i)
+    {
+        // Oscillate pitch around 60 deg so all samples stay well away from the zenith clamp.
+        const int32_t stepDy = (i % 2 == 0) ? -20 : 20;
+        const float stepPitch = 60.0f + ((i % 2 == 0) ? (20.0f * kTrueSens) : 0.0f);
+        CameraConstants cur = makeCam(frame++, yaw, stepPitch);
+        yTracker.updateCalibration(prev, cur, 0, stepDy);
+        prev = cur;
+    }
+    if (!yTracker.isPitchTrusted())
+    {
+        std::fprintf(stderr, "Y-up +60 deg pitch calibration failed: trusted=%d\n", yTracker.isPitchTrusted() ? 1 : 0);
+        return false;
+    }
     WarpConfig cfg {};
     cfg.autoSensitivity = true;
     cfg.latencyReduction = 1.0f;
@@ -667,6 +683,191 @@ bool testUniversalMenuPauseRecovery()
     return true;
 }
 
+bool testGeneratedFrameCalibrationGuard()
+{
+    constexpr float kSens = 0.05f;
+    CameraTracker tracker;
+    WarpConfig cfg {};
+    cfg.autoSensitivity = true;
+    cfg.latencyReduction = 1.0f;
+
+    const CameraConstants sourceCam = makeCam(10, 0.0f, 0.0f);
+    const CameraConstants anchorCam = makeCam(11, 2.0f, 0.0f);
+    CameraConstants target {};
+    float yawDeg = 0.0f;
+    float pitchDeg = 0.0f;
+    WarpPauseReason pause = WarpPauseReason::None;
+
+    // Neither axis trusted -> generated frame must be rejected with CalibratingSensitivity.
+    if (tracker.computeTargetCameraFromAnchor(sourceCam, anchorCam, 10, 0, cfg, target, yawDeg, pitchDeg, pause) ||
+        pause != WarpPauseReason::CalibratingSensitivity)
+    {
+        std::fprintf(stderr, "Expected CalibratingSensitivity with both axes untrusted (pause=%d)\n",
+                     static_cast<int>(pause));
+        return false;
+    }
+
+    // Calibrate only yaw (horizontal panning like TLOU2) -> pitch still untrusted, generated frame must remain blocked.
+    float yaw = 0.0f;
+    uint32_t frameId = 20;
+    CameraConstants prev = makeCam(frameId++, yaw, 0.0f);
+    for (int i = 0; i < 12; ++i)
+    {
+        const int32_t dx = 20;
+        yaw += static_cast<float>(dx) * kSens;
+        CameraConstants cur = makeCam(frameId++, yaw, 0.0f);
+        tracker.updateCalibration(prev, cur, dx, 0);
+        prev = cur;
+    }
+    if (!tracker.isYawTrusted() || tracker.isPitchTrusted())
+    {
+        std::fprintf(stderr, "Expected yaw trusted and pitch untrusted (yaw=%d pitch=%d)\n",
+                     tracker.isYawTrusted() ? 1 : 0, tracker.isPitchTrusted() ? 1 : 0);
+        return false;
+    }
+    if (tracker.computeTargetCameraFromAnchor(sourceCam, anchorCam, 10, 0, cfg, target, yawDeg, pitchDeg, pause) ||
+        pause != WarpPauseReason::CalibratingSensitivity)
+    {
+        std::fprintf(stderr, "Expected CalibratingSensitivity with pitch still untrusted (pause=%d)\n",
+                     static_cast<int>(pause));
+        return false;
+    }
+
+    // Base frame (source == anchor) is still allowed at CameraTracker level when not FG-gated.
+    if (!tracker.computeTargetCameraFromAnchor(anchorCam, anchorCam, 10, 0, cfg, target, yawDeg, pitchDeg, pause) ||
+        pause != WarpPauseReason::None)
+    {
+        std::fprintf(stderr, "Expected base frame allowed when yaw trusted (pause=%d)\n", static_cast<int>(pause));
+        return false;
+    }
+
+    // Manual sensitivity bypasses calibration guard on generated frames.
+    WarpConfig manualCfg = cfg;
+    manualCfg.autoSensitivity = false;
+    if (!tracker.computeTargetCameraFromAnchor(sourceCam, anchorCam, 10, 0, manualCfg, target, yawDeg, pitchDeg,
+                                               pause) ||
+        pause != WarpPauseReason::None)
+    {
+        std::fprintf(stderr, "Expected generated frame allowed with autoSensitivity=false (pause=%d)\n",
+                     static_cast<int>(pause));
+        return false;
+    }
+
+    // Now calibrate pitch -> both axes trusted, generated frame must be allowed.
+    float pitch = 0.0f;
+    prev = makeCam(frameId++, yaw, pitch);
+    for (int i = 0; i < 12; ++i)
+    {
+        const int32_t dy = -20;
+        pitch += static_cast<float>(-dy) * kSens;
+        CameraConstants cur = makeCam(frameId++, yaw, pitch);
+        tracker.updateCalibration(prev, cur, 0, dy);
+        prev = cur;
+    }
+    if (!tracker.isYawTrusted() || !tracker.isPitchTrusted())
+    {
+        std::fprintf(stderr, "Expected both axes trusted (yaw=%d pitch=%d)\n", tracker.isYawTrusted() ? 1 : 0,
+                     tracker.isPitchTrusted() ? 1 : 0);
+        return false;
+    }
+    if (!tracker.computeTargetCameraFromAnchor(sourceCam, anchorCam, 10, 0, cfg, target, yawDeg, pitchDeg, pause) ||
+        pause != WarpPauseReason::None)
+    {
+        std::fprintf(stderr, "Expected generated frame allowed once both axes trusted (pause=%d)\n",
+                     static_cast<int>(pause));
+        return false;
+    }
+    return true;
+}
+
+bool testFgGateFreshnessAutoAndSkipBuckets()
+{
+    // All-or-nothing FG gate
+    if (evaluateFgWarpGate(false, true, false, false, false) != WarpPauseReason::None)
+    {
+        std::fprintf(stderr, "Non-FG should not be blocked by FG gate\n");
+        return false;
+    }
+    if (evaluateFgWarpGate(true, true, true, true, false) != WarpPauseReason::NoLiveMouse)
+    {
+        std::fprintf(stderr, "FG without live mouse must return NoLiveMouse\n");
+        return false;
+    }
+    if (evaluateFgWarpGate(true, true, true, false, true) != WarpPauseReason::CalibratingSensitivity ||
+        evaluateFgWarpGate(true, true, false, true, true) != WarpPauseReason::CalibratingSensitivity)
+    {
+        std::fprintf(stderr, "FG with autoSensitivity and untrusted axis must return CalibratingSensitivity\n");
+        return false;
+    }
+    if (evaluateFgWarpGate(true, false, false, false, true) != WarpPauseReason::None ||
+        evaluateFgWarpGate(true, true, true, true, true) != WarpPauseReason::None)
+    {
+        std::fprintf(stderr, "FG gate should allow when calibrated or manual sensitivity with live mouse\n");
+        return false;
+    }
+
+    // Time-based freshness window (500 ms default)
+    if (isTimestampFreshUs(false, 1000000ull, 1000000ull))
+    {
+        std::fprintf(stderr, "Unseen timestamp must not be fresh\n");
+        return false;
+    }
+    if (!isTimestampFreshUs(true, 1000000ull, 1500000ull))
+    {
+        std::fprintf(stderr, "Exact boundary 500ms timestamp should be fresh\n");
+        return false;
+    }
+    if (isTimestampFreshUs(true, 1000000ull, 1500001ull))
+    {
+        std::fprintf(stderr, "500ms+1us timestamp must be expired\n");
+        return false;
+    }
+    if (isTimestampFreshUs(true, 2000000ull, 1000000ull))
+    {
+        std::fprintf(stderr, "Future timestamp must not be fresh\n");
+        return false;
+    }
+
+    // Auto camera source selection
+    if (!shouldPreferStreamlineAuto(true, true, true, true) || shouldPreferStreamlineAuto(true, false, true, true) ||
+        shouldPreferStreamlineAuto(true, true, false, true) || shouldPreferStreamlineAuto(false, true, true, true) ||
+        !shouldPreferStreamlineAuto(true, false, false, false))
+    {
+        std::fprintf(stderr, "shouldPreferStreamlineAuto truth table mismatch\n");
+        return false;
+    }
+
+    // Skip bucket accounting invariant
+    WarpStatus st {};
+    recordWarpSkip(st, WarpPauseReason::Disabled, WarpSkipBucket::Disabled);
+    recordWarpSkip(st, WarpPauseReason::NoPresentMarkers, WarpSkipBucket::NoMarker);
+    recordWarpSkip(st, WarpPauseReason::NoDepthBuffer, WarpSkipBucket::NoDepth);
+    recordWarpSkip(st, WarpPauseReason::CalibratingSensitivity, WarpSkipBucket::Calibrating);
+    recordWarpSkip(st, WarpPauseReason::NoLiveMouse, WarpSkipBucket::NoLiveMouse);
+    recordWarpSkip(st, WarpPauseReason::CameraStillDuringMouse, WarpSkipBucket::Still);
+    recordWarpSkip(st, WarpPauseReason::NoCameraConstants, WarpSkipBucket::Overflow);
+    recordWarpSkip(st, WarpPauseReason::NoCameraConstants, WarpSkipBucket::Camera);
+    recordWarpSkip(st, WarpPauseReason::None, WarpSkipBucket::Fence);
+    recordWarpSkip(st, WarpPauseReason::InvalidMatrix, WarpSkipBucket::Other);
+
+    if (st.skippedFrames != 10ull || totalBucketedSkips(st) != st.skippedFrames)
+    {
+        std::fprintf(stderr, "Skip bucket invariant failed: skipped=%llu sum=%llu\n",
+                     static_cast<unsigned long long>(st.skippedFrames),
+                     static_cast<unsigned long long>(totalBucketedSkips(st)));
+        return false;
+    }
+    if (std::string(warpPauseReasonName(WarpPauseReason::NoPresentMarkers)) != "NoPresentMarkers" ||
+        std::string(warpPauseReasonName(WarpPauseReason::NoDepthBuffer)) != "NoDepthBuffer" ||
+        std::string(warpPauseReasonName(WarpPauseReason::CalibratingSensitivity)) != "CalibratingSensitivity" ||
+        std::string(warpPauseReasonName(WarpPauseReason::NoLiveMouse)) != "NoLiveMouse")
+    {
+        std::fprintf(stderr, "warpPauseReasonName returned unexpected name\n");
+        return false;
+    }
+    return true;
+}
+
 } // namespace
 
 int main()
@@ -692,6 +893,10 @@ int main()
     if (!testPitchedYawCalibrationAndAnchor())
         return 1;
     if (!testUniversalMenuPauseRecovery())
+        return 1;
+    if (!testGeneratedFrameCalibrationGuard())
+        return 1;
+    if (!testFgGateFreshnessAutoAndSkipBuckets())
         return 1;
     std::printf("test_camera_tracker: all tests passed\n");
     return 0;

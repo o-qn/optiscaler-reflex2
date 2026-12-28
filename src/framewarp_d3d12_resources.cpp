@@ -940,7 +940,7 @@ void FrameWarpEngine::snapshotMvOnCmdList(ID3D12GraphicsCommandList* cmdList, co
                                           int32_t dArrivedY, uint64_t dtUs)
 {
     ID3D12Resource* src = static_cast<ID3D12Resource*>(in.mv);
-    if (!initialized_ || !device_ || !cmdList || !src || slot >= kSnapshotSlots)
+    if (!initialized_.load(std::memory_order_acquire) || !device_ || !cmdList || !src || slot >= kSnapshotSlots)
         return;
 
     const D3D12_RESOURCE_DESC desc = src->GetDesc();
@@ -1012,7 +1012,7 @@ void FrameWarpEngine::snapshotMvOnCmdList(ID3D12GraphicsCommandList* cmdList, co
 void FrameWarpEngine::snapshotDepthOnCmdList(ID3D12GraphicsCommandList* cmdList, uint32_t frameId, ID3D12Resource* src,
                                              uint32_t srcW, uint32_t srcH, uint32_t srcState)
 {
-    if (!initialized_ || !device_ || !cmdList || !src)
+    if (!initialized_.load(std::memory_order_acquire) || !device_ || !cmdList || !src)
         return;
 
     const D3D12_RESOURCE_DESC desc = src->GetDesc();
@@ -1105,7 +1105,7 @@ void FrameWarpEngine::snapshotDepthOnCmdList(ID3D12GraphicsCommandList* cmdList,
 void FrameWarpEngine::snapshotHudlessOnCmdList(ID3D12GraphicsCommandList* cmdList, uint32_t frameId,
                                                ID3D12Resource* src, uint32_t srcState)
 {
-    if (!initialized_ || !device_ || !cmdList || !src)
+    if (!initialized_.load(std::memory_order_acquire) || !device_ || !cmdList || !src)
         return;
 
     const D3D12_RESOURCE_DESC desc = src->GetDesc();
