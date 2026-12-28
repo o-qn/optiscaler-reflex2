@@ -1449,6 +1449,311 @@ bool testJitteredPoleClampDecaysResidual()
     return true;
 }
 
+bool testFovBucketSwitchRetentionAndLru()
+{
+    auto makeFovCam = [](uint32_t frameId, float fovDeg, float yawDeg, float pitchDeg)
+    {
+        CameraConstants c = makeCam(frameId, yawDeg, pitchDeg);
+        c.fovYRad = math::degToRad(fovDeg);
+        return c;
+    };
+
+    const auto calibrateBucket = [&](CameraTracker& tracker, uint32_t& frameId, float fovDeg, float sens)
+    {
+        float yaw = 0.0f;
+        float pitch = 0.0f;
+        CameraConstants prev = makeFovCam(frameId++, fovDeg, yaw, pitch);
+        for (int i = 0; i < 10; ++i)
+        {
+            const int32_t dx = 25;
+            yaw += static_cast<float>(dx) * sens;
+            CameraConstants cur = makeFovCam(frameId++, fovDeg, yaw, pitch);
+            tracker.updateCalibration(prev, cur, dx, 0);
+            prev = cur;
+        }
+        for (int i = 0; i < 10; ++i)
+        {
+            const int32_t dy = -20;
+            pitch += static_cast<float>(-dy) * sens;
+            CameraConstants cur = makeFovCam(frameId++, fovDeg, yaw, pitch);
+            tracker.updateCalibration(prev, cur, 0, dy);
+            prev = cur;
+        }
+    };
+
+    CameraTracker tracker;
+    WarpConfig cfg {};
+    cfg.autoSensitivity = true;
+    cfg.latencyReduction = 1.0f;
+    cfg.maxAngleDeg = 45.0f;
+    uint32_t frame = 1;
+
+    // 1. Calibrate hip-fire (75 deg vFOV, 0.12 deg/count).
+    calibrateBucket(tracker, frame, 75.0f, 0.12f);
+    if (!tracker.isYawTrusted() || !tracker.isPitchTrusted() ||
+        std::fabs(tracker.measuredYawDegPerCount() - 0.12f) > 0.005f || tracker.cachedFovBucketCount() != 1u)
+    {
+        std::fprintf(stderr, "FOV bucket test: hip-fire calibration failed (count=%zu yaw=%.4f)\n",
+                     tracker.cachedFovBucketCount(), tracker.measuredYawDegPerCount());
+        return false;
+    }
+
+    // 2. Transient ADS zoom frames (75 -> 60 -> 45) must not allocate buckets or warp with hip-fire sens.
+    tracker.updateCalibration(makeFovCam(frame, 75.0f, 0.0f, 0.0f), makeFovCam(frame + 1, 60.0f, 0.0f, 0.0f), 20, 0);
+    frame += 2;
+    tracker.updateCalibration(makeFovCam(frame, 60.0f, 0.0f, 0.0f), makeFovCam(frame + 1, 45.0f, 0.0f, 0.0f), 20, 0);
+    frame += 2;
+    if (tracker.cachedFovBucketCount() != 1u || !tracker.isYawTrusted())
+    {
+        std::fprintf(stderr, "FOV bucket test: zoom transition disturbed hip-fire bucket (count=%zu trusted=%d)\n",
+                     tracker.cachedFovBucketCount(), tracker.isYawTrusted() ? 1 : 0);
+        return false;
+    }
+    CameraConstants target {};
+    float yawOut = 0.0f;
+    float pitchOut = 0.0f;
+    WarpPauseReason pause = WarpPauseReason::None;
+    if (!tracker.computeTargetCamera(makeFovCam(frame++, 45.0f, 0.0f, 0.0f), 20, 0, cfg, target, yawOut, pitchOut,
+                                     pause) ||
+        std::fabs(yawOut) > 1e-4f)
+    {
+        std::fprintf(stderr, "FOV bucket test: unseen ADS FOV warped with hip-fire sens (yawOut=%.4f)\n", yawOut);
+        return false;
+    }
+
+    // 3. Settle and calibrate ADS (45 deg vFOV, 0.06 deg/count).
+    calibrateBucket(tracker, frame, 45.0f, 0.06f);
+    if (tracker.cachedFovBucketCount() != 2u || !tracker.isYawTrusted() || !tracker.isPitchTrusted() ||
+        std::fabs(tracker.measuredYawDegPerCount() - 0.06f) > 0.005f)
+    {
+        std::fprintf(stderr, "FOV bucket test: ADS calibration failed (count=%zu yaw=%.4f)\n",
+                     tracker.cachedFovBucketCount(), tracker.measuredYawDegPerCount());
+        return false;
+    }
+
+    // 4. Uncommanded cutscene turn in ADS drops ADS trust only — hip-fire stays trusted!
+    for (int i = 0; i < 6; ++i)
+        tracker.updateCalibration(makeFovCam(frame, 45.0f, 0.0f, 0.0f), makeFovCam(frame + 1, 45.0f, 5.0f, 0.0f), 0, 0),
+            frame += 2;
+    if (tracker.isYawTrusted())
+    {
+        std::fprintf(stderr, "FOV bucket test: expected ADS trust to drop on uncommanded turns\n");
+        return false;
+    }
+    // Single settled hip-fire frame switches active bucket back with full retained trust & sensitivity.
+    tracker.updateCalibration(makeFovCam(frame, 75.0f, 0.0f, 0.0f), makeFovCam(frame + 1, 75.0f, 2.4f, 0.0f), 20, 0);
+    frame += 2;
+    if (!tracker.isYawTrusted() || !tracker.isPitchTrusted() ||
+        std::fabs(tracker.measuredYawDegPerCount() - 0.12f) > 0.005f)
+    {
+        std::fprintf(stderr, "FOV bucket test: hip-fire round-trip lost trust (yaw=%d pitch=%d sens=%.4f)\n",
+                     tracker.isYawTrusted() ? 1 : 0, tracker.isPitchTrusted() ? 1 : 0,
+                     tracker.measuredYawDegPerCount());
+        return false;
+    }
+
+    // 5. Re-calibrate ADS (45 deg), then add 60 deg & 30 deg -> 4 buckets all retained.
+    //    Touch 75 deg so 45 deg is LRU, then add 20 deg -> evicts 45 deg while capping count at 4.
+    calibrateBucket(tracker, frame, 45.0f, 0.06f);
+    calibrateBucket(tracker, frame, 60.0f, 0.09f);
+    calibrateBucket(tracker, frame, 30.0f, 0.04f);
+    if (tracker.cachedFovBucketCount() != 4u)
+    {
+        std::fprintf(stderr, "FOV bucket test: expected 4 cached buckets, got %zu\n", tracker.cachedFovBucketCount());
+        return false;
+    }
+    // Active is 30 deg; check computeTargetCamera resolves 75 deg bucket directly without switching active bucket.
+    if (!tracker.computeTargetCamera(makeFovCam(frame++, 75.0f, 0.0f, 0.0f), 20, 0, cfg, target, yawOut, pitchOut,
+                                     pause) ||
+        std::fabs(yawOut - 2.4f) > 0.15f)
+    {
+        std::fprintf(stderr, "FOV bucket test: computeTargetCamera picked wrong bucket for 75 deg (yawOut=%.4f)\n",
+                     yawOut);
+        return false;
+    }
+    // Refresh 75 deg as MRU via updateCalibration so 45 deg is LRU.
+    tracker.updateCalibration(makeFovCam(frame, 75.0f, 0.0f, 0.0f), makeFovCam(frame + 1, 75.0f, 2.4f, 0.0f), 20, 0);
+    frame += 2;
+    calibrateBucket(tracker, frame, 20.0f, 0.025f);
+    if (tracker.cachedFovBucketCount() != 4u)
+    {
+        std::fprintf(stderr, "FOV bucket test: bucket count exceeded cap of 4 (%zu)\n", tracker.cachedFovBucketCount());
+        return false;
+    }
+    // 45 deg was evicted (LRU) -> zero warp in computeTargetCamera.
+    if (!tracker.computeTargetCamera(makeFovCam(frame++, 45.0f, 0.0f, 0.0f), 20, 0, cfg, target, yawOut, pitchOut,
+                                     pause) ||
+        std::fabs(yawOut) > 1e-4f)
+    {
+        std::fprintf(stderr, "FOV bucket test: expected evicted 45 deg bucket to emit 0 warp, got %.4f\n", yawOut);
+        return false;
+    }
+    // 75, 60, 30, 20 deg remain trusted.
+    tracker.updateCalibration(makeFovCam(frame, 60.0f, 0.0f, 0.0f), makeFovCam(frame + 1, 60.0f, 1.8f, 0.0f), 20, 0);
+    frame += 2;
+    if (!tracker.isYawTrusted() || std::fabs(tracker.measuredYawDegPerCount() - 0.09f) > 0.005f)
+    {
+        std::fprintf(stderr, "FOV bucket test: 60 deg bucket was unexpectedly evicted (trusted=%d sens=%.4f)\n",
+                     tracker.isYawTrusted() ? 1 : 0, tracker.measuredYawDegPerCount());
+        return false;
+    }
+    return true;
+}
+
+bool testOffAxisPivotRecoveryAndFallback()
+{
+    auto makeOrbitCam = [](uint32_t frameId, float yawDeg, float pitchDeg, float dist, float lat)
+    {
+        CameraConstants c = makeCam(frameId, yawDeg, pitchDeg);
+        // Pivot at world origin: pos = -dist * fwd - lat * right.
+        c.pos = { -c.fwd.x * dist - c.right.x * lat, -c.fwd.y * dist - c.right.y * lat,
+                  -c.fwd.z * dist - c.right.z * lat };
+        return c;
+    };
+
+    // 1. Positive over-the-shoulder offset (D=2.8, S=+0.65).
+    {
+        CameraTracker tracker;
+        CameraConstants prev {};
+        for (int i = 0; i < 12; ++i)
+        {
+            CameraConstants cur =
+                makeOrbitCam(static_cast<uint32_t>(10 + i), static_cast<float>(i) * 3.0f, 0.0f, 2.8f, 0.65f);
+            if (i > 0)
+                tracker.updateCalibration(prev, cur, 25, 0);
+            prev = cur;
+        }
+        if (std::fabs(tracker.estimatedPivotDistance() - 2.8f) > 0.1f ||
+            std::fabs(tracker.estimatedPivotLateralOffset() - 0.65f) > 0.1f)
+        {
+            std::fprintf(stderr, "off-axis pivot (+S) failed: D=%.3f S=%.3f expected (2.8, 0.65)\n",
+                         tracker.estimatedPivotDistance(), tracker.estimatedPivotLateralOffset());
+            return false;
+        }
+
+        // Pure rotation reset must clear BOTH D and S.
+        const Vec3 fixedPos = prev.pos;
+        for (int i = 0; i < 6; ++i)
+        {
+            CameraConstants cur =
+                makeCam(static_cast<uint32_t>(30 + i), 36.0f + static_cast<float>(i + 1) * 3.0f, 0.0f);
+            cur.pos = fixedPos;
+            tracker.updateCalibration(prev, cur, 25, 0);
+            prev = cur;
+        }
+        if (tracker.estimatedPivotDistance() != 0.0f || tracker.estimatedPivotLateralOffset() != 0.0f)
+        {
+            std::fprintf(stderr, "off-axis pivot reset failed: D=%.3f S=%.3f expected (0, 0)\n",
+                         tracker.estimatedPivotDistance(), tracker.estimatedPivotLateralOffset());
+            return false;
+        }
+    }
+
+    // 2. Negative over-the-shoulder offset (D=3.2, S=-0.55).
+    {
+        CameraTracker tracker;
+        CameraConstants prev {};
+        for (int i = 0; i < 12; ++i)
+        {
+            CameraConstants cur =
+                makeOrbitCam(static_cast<uint32_t>(50 + i), static_cast<float>(i) * 3.0f, 0.0f, 3.2f, -0.55f);
+            if (i > 0)
+                tracker.updateCalibration(prev, cur, 25, 0);
+            prev = cur;
+        }
+        if (std::fabs(tracker.estimatedPivotDistance() - 3.2f) > 0.1f ||
+            std::fabs(tracker.estimatedPivotLateralOffset() - (-0.55f)) > 0.1f)
+        {
+            std::fprintf(stderr, "off-axis pivot (-S) failed: D=%.3f S=%.3f expected (3.2, -0.55)\n",
+                         tracker.estimatedPivotDistance(), tracker.estimatedPivotLateralOffset());
+            return false;
+        }
+    }
+
+    // 3. Pure pitch orbit (dR == 0): ill-conditioned lateral term falls back cleanly to D-only.
+    {
+        CameraTracker tracker;
+        CameraConstants prev {};
+        for (int i = 0; i < 12; ++i)
+        {
+            CameraConstants cur =
+                makeOrbitCam(static_cast<uint32_t>(80 + i), 0.0f, -15.0f + static_cast<float>(i) * 2.5f, 3.0f, 0.65f);
+            if (i > 0)
+                tracker.updateCalibration(prev, cur, 0, -20);
+            prev = cur;
+        }
+        if (std::fabs(tracker.estimatedPivotDistance() - 3.0f) > 0.15f || tracker.estimatedPivotLateralOffset() != 0.0f)
+        {
+            std::fprintf(stderr, "pure-pitch D-only fallback failed: D=%.3f S=%.3f expected (3.0, 0.0)\n",
+                         tracker.estimatedPivotDistance(), tracker.estimatedPivotLateralOffset());
+            return false;
+        }
+    }
+
+    // 4. Small turn (0.4 deg < 0.5 deg): uses D-only fallback and keeps S=0.0f.
+    {
+        CameraTracker tracker;
+        CameraConstants prev {};
+        for (int i = 0; i < 12; ++i)
+        {
+            CameraConstants cur =
+                makeOrbitCam(static_cast<uint32_t>(110 + i), static_cast<float>(i) * 0.4f, 0.0f, 3.5f, 0.0f);
+            if (i > 0)
+                tracker.updateCalibration(prev, cur, 10, 0);
+            prev = cur;
+        }
+        if (std::fabs(tracker.estimatedPivotDistance() - 3.5f) > 0.2f || tracker.estimatedPivotLateralOffset() != 0.0f)
+        {
+            std::fprintf(stderr, "small-turn D-only fallback failed: D=%.3f S=%.3f expected (3.5, 0.0)\n",
+                         tracker.estimatedPivotDistance(), tracker.estimatedPivotLateralOffset());
+            return false;
+        }
+    }
+
+    // 5. Wildly inconsistent lateral offsets with consistent D fail lateral IQR (publish S=0.0f).
+    {
+        CameraTracker tracker;
+        for (int i = 0; i < 10; ++i)
+        {
+            const float lat = (i % 2 == 0) ? 0.8f : -0.8f;
+            const float yaw0 = static_cast<float>(i) * 3.0f;
+            const float yaw1 = yaw0 + 3.0f;
+            tracker.updateCalibration(makeOrbitCam(static_cast<uint32_t>(140 + i * 2), yaw0, 0.0f, 3.0f, lat),
+                                      makeOrbitCam(static_cast<uint32_t>(141 + i * 2), yaw1, 0.0f, 3.0f, lat), 25, 0);
+        }
+        if (tracker.estimatedPivotLateralOffset() != 0.0f)
+        {
+            std::fprintf(stderr, "inconsistent lateral offset IQR check failed: got S=%.3f expected 0.0\n",
+                         tracker.estimatedPivotLateralOffset());
+            return false;
+        }
+    }
+
+    // 6. FP walk with excessive implied lateral ratio (|S| > 0.75 * D) must be rejected cleanly.
+    {
+        CameraTracker tracker;
+        CameraConstants prev = makeCam(200, 0.0f, 0.0f);
+        prev.pos = { 0.0f, 0.0f, 0.0f };
+        for (int i = 1; i <= 10; ++i)
+        {
+            CameraConstants cur = makeCam(static_cast<uint32_t>(200 + i), static_cast<float>(i) * 3.0f, 0.0f);
+            // Move forward 0.10 m/frame while turning: implies huge S (~1.9 m) relative to D.
+            cur.pos = { 0.0f, 0.0f, 0.10f * static_cast<float>(i) };
+            tracker.updateCalibration(prev, cur, 25, 0);
+            prev = cur;
+        }
+        if (tracker.pivotSampleCount() != 0 || tracker.estimatedPivotDistance() != 0.0f ||
+            tracker.estimatedPivotLateralOffset() != 0.0f)
+        {
+            std::fprintf(stderr, "FP off-axis rejection failed: samples=%u D=%.3f S=%.3f expected (0, 0, 0)\n",
+                         tracker.pivotSampleCount(), tracker.estimatedPivotDistance(),
+                         tracker.estimatedPivotLateralOffset());
+            return false;
+        }
+    }
+    return true;
+}
+
 } // namespace
 
 int main()
@@ -1492,6 +1797,10 @@ int main()
     if (!testWorldUpMultiFrameConfirmation())
         return 1;
     if (!testJitteredPoleClampDecaysResidual())
+        return 1;
+    if (!testFovBucketSwitchRetentionAndLru())
+        return 1;
+    if (!testOffAxisPivotRecoveryAndFallback())
         return 1;
     std::printf("test_camera_tracker: all tests passed\n");
     return 0;

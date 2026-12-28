@@ -18,7 +18,7 @@ struct DrawAheadAxis
 {
     double speed = 0.0; // counts / sec
     double accel = 0.0; // counts / sec^2
-    double brake = 0.0; // hardest confirmed |accel| recently (counts / sec^2)
+    double brake = 0.0; // hardest confirmed deceleration recently (counts / sec^2)
 };
 
 struct DrawAheadHand
@@ -101,7 +101,8 @@ inline void observeDrawAhead(DrawAheadHand& hand, const MouseSample* newestFirst
 
     const auto fit = [&](DrawAheadAxis& a, const double (&p)[3], double moved)
     {
-        const double before = std::fabs(a.accel);
+        const double prevSide = (a.speed < 0.0) ? -1.0 : 1.0;
+        const double prevDecel = (a.speed != 0.0) ? (std::max) (0.0, -prevSide * a.accel) : 0.0;
         a.brake *= keep;
         if (!curve)
         {
@@ -113,8 +114,11 @@ inline void observeDrawAhead(DrawAheadHand& hand, const MouseSample* newestFirst
         bend *= (bend * bend) / (bend * bend + noise);
         a.speed = (s[0] * (p[1] - bend * s[3]) - s[1] * (p[0] - bend * s[2])) / (line * draw_ahead_detail::kWindowSec);
         a.accel = 2.0 * bend / (draw_ahead_detail::kWindowSec * draw_ahead_detail::kWindowSec);
-        // Require two consecutive fits to confirm hard braking so one delayed report cannot poison brake.
-        a.brake = (std::max) (a.brake, (std::min) (before, std::fabs(a.accel)));
+        // Require two consecutive decelerating fits (-side * accel > 0) to confirm hard braking
+        // so fast flick acceleration or a single delayed report cannot poison brake memory.
+        const double side = (a.speed < 0.0) ? -1.0 : 1.0;
+        const double decel = (std::max) (0.0, -side * a.accel);
+        a.brake = (std::max) (a.brake, (std::min) (prevDecel, decel));
     };
 
     fit(hand.x, px, dx);

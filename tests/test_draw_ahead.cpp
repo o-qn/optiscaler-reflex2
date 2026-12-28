@@ -130,6 +130,132 @@ bool testWholeCountNoiseSuppression()
     return true;
 }
 
+bool testFlickAccelerationDoesNotPoisonBrake()
+{
+    // 1. Fast positive flick acceleration must NOT record into brake memory or shrink subsequent lead.
+    {
+        std::vector<std::pair<uint64_t, int32_t>> reports;
+        uint64_t t = 400000;
+        DrawAheadHand hand {};
+        for (int i = 0; i < 16; ++i)
+        {
+            const int32_t dx = 1 + i; // strong positive accel while moving positively
+            reports.emplace_back(t, dx);
+            t += 1000;
+            auto rev = makeSeries(reports);
+            observeDrawAhead(hand, rev.data(), rev.size());
+        }
+        if (!(hand.x.speed > 0.0) || !(hand.x.accel > 0.0))
+        {
+            std::fprintf(stderr, "expected positive flick speed/accel, got speed=%.1f accel=%.1f\n", hand.x.speed,
+                         hand.x.accel);
+            return false;
+        }
+        if (hand.x.brake != 0.0)
+        {
+            std::fprintf(stderr, "flick acceleration poisoned brake memory: brake=%.2f\n", hand.x.brake);
+            return false;
+        }
+
+        // Subsequent steady cruise at the post-flick speed (16000 counts/s, 15 ms horizon, 0 undo):
+        // no braking occurred so lead must stay full coast (240 counts) rather than shrinking.
+        for (int i = 0; i < 16; ++i)
+        {
+            reports.emplace_back(t, 16);
+            t += 1000;
+            auto rev = makeSeries(reports);
+            observeDrawAhead(hand, rev.data(), rev.size());
+        }
+        if (hand.x.brake != 0.0)
+        {
+            std::fprintf(stderr, "post-flick steady cruise poisoned brake memory: brake=%.2f\n", hand.x.brake);
+            return false;
+        }
+        const double lead = predictDrawAheadAxis(hand.x, 0.0, 0.015, 0.0, 400.0);
+        if (lead < 200.0)
+        {
+            std::fprintf(stderr, "post-flick steady lead was shrunk by accel: %.2f\n", lead);
+            return false;
+        }
+    }
+
+    // 2. Fast negative flick acceleration (speed < 0, accel < 0) must also NOT record brake.
+    {
+        std::vector<std::pair<uint64_t, int32_t>> reports;
+        uint64_t t = 500000;
+        DrawAheadHand hand {};
+        for (int i = 0; i < 16; ++i)
+        {
+            const int32_t dx = -(1 + i);
+            reports.emplace_back(t, dx);
+            t += 1000;
+            auto rev = makeSeries(reports);
+            observeDrawAhead(hand, rev.data(), rev.size());
+        }
+        if (!(hand.x.speed < 0.0) || !(hand.x.accel < 0.0) || hand.x.brake != 0.0)
+        {
+            std::fprintf(stderr, "negative flick poisoned brake: speed=%.1f accel=%.1f brake=%.2f\n", hand.x.speed,
+                         hand.x.accel, hand.x.brake);
+            return false;
+        }
+    }
+
+    // 3. Negative-speed deceleration (speed < 0, accel > 0 -> -side * accel > 0) MUST confirm brake after 2 fits.
+    {
+        std::vector<std::pair<uint64_t, int32_t>> reports;
+        uint64_t t = 600000;
+        DrawAheadHand hand {};
+        for (int i = 0; i < 20; ++i)
+        {
+            const int32_t dx = -std::max(0, 10 - i / 2);
+            reports.emplace_back(t, dx);
+            t += 1000;
+            auto rev = makeSeries(reports);
+            observeDrawAhead(hand, rev.data(), rev.size());
+        }
+        if (hand.x.brake <= 0.0)
+        {
+            std::fprintf(stderr, "expected negative-speed deceleration to confirm brake, got %.2f\n", hand.x.brake);
+            return false;
+        }
+        const double lead = predictDrawAheadAxis(hand.x, 0.0, 0.025, 0.0, 200.0);
+        if (lead > 1e-6)
+        {
+            std::fprintf(stderr, "negative decelerating hand overshot past zero: %.2f\n", lead);
+            return false;
+        }
+    }
+
+    // 4. Two-fit confirmation rule: a single delayed/decelerating fit must NOT set brake.
+    {
+        std::vector<std::pair<uint64_t, int32_t>> reports;
+        uint64_t t = 700000;
+        DrawAheadHand hand {};
+        for (int i = 0; i < 12; ++i)
+        {
+            reports.emplace_back(t, 8);
+            t += 1000;
+        }
+        auto rev = makeSeries(reports);
+        observeDrawAhead(hand, rev.data(), rev.size());
+        // Single sudden drop in the latest report.
+        reports.emplace_back(t, 0);
+        rev = makeSeries(reports);
+        observeDrawAhead(hand, rev.data(), rev.size());
+        if (!(hand.x.accel < 0.0))
+        {
+            std::fprintf(stderr, "expected single drop fit to show negative accel, got %.1f\n", hand.x.accel);
+            return false;
+        }
+        if (hand.x.brake != 0.0)
+        {
+            std::fprintf(stderr, "single decelerating fit bypassed two-fit confirmation: brake=%.2f\n", hand.x.brake);
+            return false;
+        }
+    }
+    return true;
+}
+
 } // namespace
 
 int main()
@@ -139,6 +265,8 @@ int main()
     if (!testBrakingAndNoReversalOvershoot())
         return 1;
     if (!testWholeCountNoiseSuppression())
+        return 1;
+    if (!testFlickAccelerationDoesNotPoisonBrake())
         return 1;
     std::printf("test_draw_ahead: ALL PASSED\n");
     return 0;
