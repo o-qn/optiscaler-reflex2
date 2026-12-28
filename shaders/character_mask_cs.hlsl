@@ -56,12 +56,43 @@ float2 mvAtDepthUv(float2 uv)
 
 bool isForeground(int2 dp, float d, float z)
 {
-    const int dx = max(1, int(float(DepthH) * 0.08f));
-    float left = max(distanceAt(dp - int2(dx, 0)), distanceAt(dp - int2(3 * dx, 0)));
-    float right = max(distanceAt(dp + int2(dx, 0)), distanceAt(dp + int2(3 * dx, 0)));
-    left = max(left, distanceAt(dp - int2(6 * dx, 0)));
-    right = max(right, distanceAt(dp + int2(6 * dx, 0)));
-    bool silhouette = min(left, right) > z * 1.09f;
+    const float zThresh = z * 1.09f;
+    // Cap probe stride so 1440p/4K depth taps stay within L1/L2 cache lines.
+    const int dx = clamp(int(float(DepthH) * 0.05f), 2, 72);
+    float left = distanceAt(dp - int2(dx, 0));
+    if (left <= zThresh)
+        left = max(left, distanceAt(dp - int2(2 * dx, 0)));
+    if (left <= zThresh)
+        left = max(left, distanceAt(dp - int2(4 * dx, 0)));
+
+    float right = distanceAt(dp + int2(dx, 0));
+    if (right <= zThresh)
+        right = max(right, distanceAt(dp + int2(2 * dx, 0)));
+    if (right <= zThresh)
+        right = max(right, distanceAt(dp + int2(4 * dx, 0)));
+
+    bool silhouette = (left > zThresh) && (right > zThresh);
+
+    // Vertical silhouette check (head/arms/feet overhangs); short-circuits on floors (down <= z)
+    // and flat walls (up <= z).
+    const int dy = clamp(int(float(DepthH) * 0.045f), 2, 64);
+    if (!silhouette)
+    {
+        float up = distanceAt(dp - int2(0, dy));
+        if (up <= zThresh)
+            up = max(up, distanceAt(dp - int2(0, 2 * dy)));
+        if (up <= zThresh)
+            up = max(up, distanceAt(dp - int2(0, 3 * dy)));
+        if (up > zThresh)
+        {
+            float down = distanceAt(dp + int2(0, dy));
+            if (down <= zThresh)
+                down = max(down, distanceAt(dp + int2(0, 2 * dy)));
+            if (down <= zThresh)
+                down = max(down, distanceAt(dp + int2(0, 3 * dy)));
+            silhouette = (down > zThresh);
+        }
+    }
 
     [branch] if (HasMv > 0.5f && MvW > 0u && MvH > 0u)
     {
@@ -85,10 +116,17 @@ bool isForeground(int2 dp, float d, float z)
             }
             else if (!silhouette && res > max(noise, speed * 0.24f))
             {
-                const float2 stepUv = float2(float(3 * dx) / dSize.x, 0.0f);
-                const float2 mvL = mvAtDepthUv(uv - stepUv);
-                const float2 mvR = mvAtDepthUv(uv + stepUv);
-                const bool neighboursDiffer = (length(mvL - actual) > noise) || (length(mvR - actual) > noise);
+                const float2 stepUvX = float2(float(2 * dx) / dSize.x, 0.0f);
+                const float2 mvL = mvAtDepthUv(uv - stepUvX);
+                const float2 mvR = mvAtDepthUv(uv + stepUvX);
+                bool neighboursDiffer = (length(mvL - actual) > noise) || (length(mvR - actual) > noise);
+                if (!neighboursDiffer)
+                {
+                    const float2 stepUvY = float2(0.0f, float(2 * dy) / dSize.y);
+                    const float2 mvU = mvAtDepthUv(uv - stepUvY);
+                    const float2 mvD = mvAtDepthUv(uv + stepUvY);
+                    neighboursDiffer = (length(mvU - actual) > noise) || (length(mvD - actual) > noise);
+                }
                 silhouette = neighboursDiffer && (length(actual) < speed * 0.8f || max(left, right) > z * 1.05f);
             }
         }
@@ -114,6 +152,16 @@ uint classify(int2 p)
     return isForeground(dp, d, z) ? 1u : 0u;
 }
 
+float loadExistingMask(uint2 px)
+{
+    if (HasExistingMask <= 0.5f || ExistingMaskW == 0u || ExistingMaskH == 0u)
+        return 0.0f;
+    const float2 uv = (float2(px) + 0.5f) / float2(float(OutW), float(OutH));
+    const int2 maxE = int2(int(ExistingMaskW) - 1, int(ExistingMaskH) - 1);
+    const int2 ep = clamp(int2(uv * float2(float(ExistingMaskW), float(ExistingMaskH))), int2(0, 0), maxE);
+    return (ExistingMaskTex.Load(int3(ep, 0)) > 0.5f) ? 1.0f : 0.0f;
+}
+
 groupshared uint s_tile[20][20];
 
 [numthreads(16, 16, 1)]
@@ -123,34 +171,40 @@ void main(uint3 dtid : SV_DispatchThreadID, uint3 gid : SV_GroupID, uint3 tid : 
     if (OutW == 0u || OutH == 0u || DepthW == 0u || DepthH == 0u)
         return;
 
+    const int rad = int(min(uint(DilationRadius + 0.5f), 2u));
+    const float2 outSize = float2(float(OutW), float(OutH));
+    const float invH = 1.0f / max(float(OutH), 1.0f);
+    const float2 minOffset = (float2(int2(gid.xy * 16u) - rad) + 0.5f - 0.5f * outSize) * invH;
+    const float2 maxOffset = (float2(int2(gid.xy * 16u) + 15 + rad) + 0.5f - 0.5f * outSize) * invH;
+    const bool groupOutsideRoi = (maxOffset.x < -0.67f) || (minOffset.x > 0.67f) || (maxOffset.y < -0.42f);
+
     const int2 maxO = int2(int(OutW) - 1, int(OutH) - 1);
-    for (uint i = gi; i < 400u; i += 256u)
+    const uint tileDim = 16u + 2u * uint(rad);
+    const uint tileCount = tileDim * tileDim;
+    if (!groupOutsideRoi)
     {
-        const int2 k = int2(int(i % 20u), int(i / 20u));
-        const int2 p = clamp(int2(gid.xy * 16u) + k - 2, int2(0, 0), maxO);
-        s_tile[k.y][k.x] = classify(p);
+        for (uint i = gi; i < tileCount; i += 256u)
+        {
+            const int2 k = int2(int(i % tileDim), int(i / tileDim));
+            const int2 rawP = int2(gid.xy * 16u) + k - rad;
+            const bool inBounds = all(rawP >= int2(0, 0)) && all(rawP <= maxO);
+            s_tile[k.y][k.x] = inBounds ? classify(rawP) : 0u;
+        }
     }
     GroupMemoryBarrierWithGroupSync();
 
     if (dtid.x >= OutW || dtid.y >= OutH)
         return;
 
-    const int rad = int(min(uint(DilationRadius + 0.5f), 2u));
     uint keep = 0u;
-    for (int oy = -rad; oy <= rad; ++oy)
+    if (!groupOutsideRoi)
     {
-        for (int ox = -rad; ox <= rad; ++ox)
-            keep |= s_tile[int(tid.y) + 2 + oy][int(tid.x) + 2 + ox];
+        for (int oy = -rad; oy <= rad && keep == 0u; ++oy)
+        {
+            for (int ox = -rad; ox <= rad; ++ox)
+                keep |= s_tile[int(tid.y) + rad + oy][int(tid.x) + rad + ox];
+        }
     }
 
-    if (keep == 0u && HasExistingMask > 0.5f && ExistingMaskW > 0u && ExistingMaskH > 0u)
-    {
-        const float2 uv = (float2(dtid.xy) + 0.5f) / float2(float(OutW), float(OutH));
-        const int2 maxE = int2(int(ExistingMaskW) - 1, int(ExistingMaskH) - 1);
-        const int2 ep = clamp(int2(uv * float2(float(ExistingMaskW), float(ExistingMaskH))), int2(0, 0), maxE);
-        if (ExistingMaskTex.Load(int3(ep, 0)) > 0.5f)
-            keep = 1u;
-    }
-
-    OutMaskTex[dtid.xy] = (keep != 0u) ? 1.0f : 0.0f;
+    OutMaskTex[dtid.xy] = (keep != 0u) ? 1.0f : loadExistingMask(dtid.xy);
 }

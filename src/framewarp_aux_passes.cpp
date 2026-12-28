@@ -439,8 +439,9 @@ void FrameWarpEngine::dispatchCharacterMaskPass(uint32_t presentSlotIdx, uint32_
     const DepthSnapshot& d = depthRing_[depthSlot];
     const uint32_t dSubW = (depthW > 0u && depthW <= d.width) ? depthW : d.width;
     const uint32_t dSubH = (depthH > 0u && depthH <= d.height) ? depthH : d.height;
-    const uint32_t outMaskW = inOutMask ? inOutMaskW : dSubW;
-    const uint32_t outMaskH = inOutMask ? inOutMaskH : dSubH;
+    const bool useHalfRes = (!inOutMask && dSubW >= 640u && dSubH >= 360u);
+    const uint32_t outMaskW = inOutMask ? inOutMaskW : (useHalfRes ? ((dSubW + 1u) / 2u) : dSubW);
+    const uint32_t outMaskH = inOutMask ? inOutMaskH : (useHalfRes ? ((dSubH + 1u) / 2u) : dSubH);
     if (pivotDist < 0.4f || outMaskW == 0u || outMaskH == 0u || !ensureCharacterMaskTexture(outMaskW, outMaskH))
         return;
 
@@ -510,7 +511,7 @@ void FrameWarpEngine::dispatchCharacterMaskPass(uint32_t presentSlotIdx, uint32_
     const float mvScaleY = hasMvForCharMask ? mvRing_[charMvSlot].mvScaleY : 1.0f;
     const float hasMvFlag = hasMvForCharMask ? 1.0f : 0.0f;
     const float hasExFlag = hasExisting ? 1.0f : 0.0f;
-    const float dilation = 2.0f;
+    const float dilation = useHalfRes ? 1.0f : 2.0f;
     uint32_t cmConsts[16] {};
     cmConsts[0] = outMaskW;
     cmConsts[1] = outMaskH;
