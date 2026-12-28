@@ -626,11 +626,14 @@ bool testPitchedYawCalibrationAndAnchor()
         return false;
     }
 
-    // 4. Learned Y-up worldUpHint preserves accurate yaw calibration when later pitched -60 deg down.
+    // 4. Learned Y-up worldUpHint (after multi-frame non-steep confirmation) preserves accurate yaw
+    //    calibration when later pitched -60 deg down.
     CameraTracker hintTracker;
     hintTracker.recordCamera(makeCam(1, 0.0f, 0.0f));
+    hintTracker.recordCamera(makeCam(2, 0.0f, 0.0f));
+    hintTracker.recordCamera(makeCam(3, 0.0f, 0.0f));
     float dYaw = 0.0f;
-    uint32_t dFrame = 2;
+    uint32_t dFrame = 4;
     CameraConstants dPrev = makeCam(dFrame++, dYaw, -60.0f);
     for (int i = 0; i < 10; ++i)
     {
@@ -1191,6 +1194,261 @@ bool testCoastOvershootAndPoleClampResidual()
     return true;
 }
 
+bool testPivotRejectsStrafeAndResetsOnStationaryTurn()
+{
+    // 1. Small lateral strafing (orthogonal to dF, formerly absorbed by +0.01f slack) must not lock pivot.
+    {
+        CameraTracker tracker;
+        float yaw = 0.0f;
+        CameraConstants prev = makeCam(1, yaw, 0.0f);
+        prev.pos = { 0.0f, 0.0f, 0.0f };
+        for (int i = 1; i <= 12; ++i)
+        {
+            yaw += 3.0f;
+            CameraConstants cur = makeCam(static_cast<uint32_t>(i + 1), yaw, 0.0f);
+            // Move strictly forward/back (nearly orthogonal to dF for small yaw turns) with small magnitude.
+            cur.pos = { 0.0f, 0.0f, 0.05f * static_cast<float>(i) };
+            tracker.updateCalibration(prev, cur, 25, 0);
+            prev = cur;
+        }
+        if (tracker.pivotSampleCount() != 0 || tracker.estimatedPivotDistance() != 0.0f)
+        {
+            std::fprintf(stderr, "pivot strafe test failed: samples=%u dist=%.3f expected 0\n",
+                         tracker.pivotSampleCount(), tracker.estimatedPivotDistance());
+            return false;
+        }
+    }
+
+    // 2. Wildly inconsistent orbit radii must fail IQR check and publish 0.0f.
+    {
+        CameraTracker tracker;
+        CameraConstants prev {};
+        for (int i = 0; i < 10; ++i)
+        {
+            const float radius = (i % 2 == 0) ? 1.5f : 6.0f;
+            CameraConstants c = makeCam(static_cast<uint32_t>(10 + i), static_cast<float>(i) * 3.0f, 0.0f);
+            c.pos = { -c.fwd.x * radius, -c.fwd.y * radius, -c.fwd.z * radius };
+            if (i > 0)
+            {
+                CameraConstants p = makeCam(static_cast<uint32_t>(9 + i), static_cast<float>(i - 1) * 3.0f, 0.0f);
+                p.pos = { -p.fwd.x * radius, -p.fwd.y * radius, -p.fwd.z * radius };
+                tracker.updateCalibration(p, c, 25, 0);
+            }
+            prev = c;
+        }
+        (void) prev;
+        if (tracker.estimatedPivotDistance() != 0.0f)
+        {
+            std::fprintf(stderr, "pivot IQR test failed: expected 0 for inconsistent radii, got %.3f\n",
+                         tracker.estimatedPivotDistance());
+            return false;
+        }
+    }
+
+    // 3. Valid orbit lock must reset after sustained pure rotation (dP2 < 1e-6f).
+    {
+        CameraTracker tracker;
+        constexpr float kTruePivot = 3.6f;
+        CameraConstants prev {};
+        uint32_t frame = 100;
+        for (int i = 0; i < 10; ++i)
+        {
+            CameraConstants c = makeCam(frame++, static_cast<float>(i) * 3.0f, 0.0f);
+            c.pos = { -c.fwd.x * kTruePivot, -c.fwd.y * kTruePivot, -c.fwd.z * kTruePivot };
+            if (i > 0)
+                tracker.updateCalibration(prev, c, 25, 0);
+            prev = c;
+        }
+        if (tracker.estimatedPivotDistance() <= 0.0f)
+        {
+            std::fprintf(stderr, "pivot stationary reset test: warmup failed to lock\n");
+            return false;
+        }
+
+        const Vec3 fixedPos = prev.pos;
+        for (int i = 0; i < 6; ++i)
+        {
+            CameraConstants c = makeCam(frame++, 30.0f + static_cast<float>(i + 1) * 3.0f, 0.0f);
+            c.pos = fixedPos;
+            tracker.updateCalibration(prev, c, 25, 0);
+            prev = c;
+        }
+        if (tracker.pivotSampleCount() != 0 || tracker.estimatedPivotDistance() != 0.0f)
+        {
+            std::fprintf(stderr, "pivot stationary reset test failed: samples=%u dist=%.3f expected 0\n",
+                         tracker.pivotSampleCount(), tracker.estimatedPivotDistance());
+            return false;
+        }
+    }
+    return true;
+}
+
+bool testWorldUpMultiFrameConfirmation()
+{
+    constexpr float kTrueSens = 0.12f;
+
+    // 1. Steep Y-up -60 deg oscillating near yaw=0 (where |r.z| < 0.15 so a single frame is ambiguous)
+    //    without prior confirmation must keep local-frame fallback (~0.06 deg/count), NOT misclassify
+    //    as Z-up (which would collapse yaw deltas to ~0 deg).
+    {
+        CameraTracker tracker;
+        uint32_t frame = 1;
+        CameraConstants prev = makeCam(frame++, 0.0f, -60.0f);
+        for (int i = 0; i < 10; ++i)
+        {
+            const int32_t dx = (i % 2 == 0) ? 25 : -25;
+            const float nextYaw = (i % 2 == 0) ? (25.0f * kTrueSens) : 0.0f;
+            CameraConstants cur = makeCam(frame++, nextYaw, -60.0f);
+            tracker.updateCalibration(prev, cur, dx, 0);
+            prev = cur;
+        }
+        const float expectedLocal = kTrueSens * 0.5f; // cos(-60 deg)
+        if (std::fabs(tracker.measuredYawDegPerCount() - expectedLocal) > 0.01f)
+        {
+            std::fprintf(stderr, "steep Y-up -60 deg without hint did not stay local-frame: got %.5f expected ~%.5f\n",
+                         tracker.measuredYawDegPerCount(), expectedLocal);
+            return false;
+        }
+    }
+
+    // 2. Single level Y-up frame is not enough to confirm worldUpHint_.
+    {
+        CameraTracker tracker;
+        tracker.recordCamera(makeCam(1, 0.0f, 0.0f));
+        uint32_t frame = 2;
+        CameraConstants prev = makeCam(frame++, 0.0f, -60.0f);
+        for (int i = 0; i < 10; ++i)
+        {
+            const int32_t dx = (i % 2 == 0) ? 25 : -25;
+            const float nextYaw = (i % 2 == 0) ? (25.0f * kTrueSens) : 0.0f;
+            CameraConstants cur = makeCam(frame++, nextYaw, -60.0f);
+            tracker.updateCalibration(prev, cur, dx, 0);
+            prev = cur;
+        }
+        const float expectedLocal = kTrueSens * 0.5f;
+        if (std::fabs(tracker.measuredYawDegPerCount() - expectedLocal) > 0.01f)
+        {
+            std::fprintf(stderr, "single level frame falsely locked worldUpHint: got %.5f expected ~%.5f\n",
+                         tracker.measuredYawDegPerCount(), expectedLocal);
+            return false;
+        }
+    }
+
+    // 3. One steep -70 deg Y-up spawn frame followed by 4 level Y-up frames must confirm Y-up majority vote.
+    {
+        CameraTracker tracker;
+        tracker.recordCamera(makeCam(1, 0.0f, -70.0f));
+        for (uint32_t f = 2; f <= 5; ++f)
+            tracker.recordCamera(makeCam(f, 0.0f, 0.0f));
+
+        uint32_t frame = 6;
+        CameraConstants prev = makeCam(frame++, 0.0f, -60.0f);
+        for (int i = 0; i < 10; ++i)
+        {
+            const int32_t dx = (i % 2 == 0) ? 25 : -25;
+            const float nextYaw = (i % 2 == 0) ? (25.0f * kTrueSens) : 0.0f;
+            CameraConstants cur = makeCam(frame++, nextYaw, -60.0f);
+            tracker.updateCalibration(prev, cur, dx, 0);
+            prev = cur;
+        }
+        if (!tracker.isYawTrusted() || std::fabs(tracker.measuredYawDegPerCount() - kTrueSens) > 0.005f)
+        {
+            std::fprintf(stderr, "majority-vote Y-up recovery failed: trusted=%d meas=%.5f expected %.5f\n",
+                         tracker.isYawTrusted() ? 1 : 0, tracker.measuredYawDegPerCount(), kTrueSens);
+            return false;
+        }
+    }
+
+    // 4. Symmetric Z-up confirmation: 3 level Z-up frames confirm Z-up for -60 deg pitch facing +Y.
+    {
+        auto makeZCam = [](uint32_t id, float yawDeg, float pitchDeg)
+        {
+            CameraConstants c {};
+            c.valid = true;
+            c.frameId = id;
+            c.fovYRad = math::degToRad(75.0f);
+            math::rotateCameraBasis({ 1.0f, 0.0f, 0.0f }, { 0.0f, 0.0f, 1.0f }, { 0.0f, 1.0f, 0.0f },
+                                    math::degToRad(yawDeg), math::degToRad(pitchDeg), c.right, c.up, c.fwd);
+            c.worldToView = math::buildWorldToView(c.pos, c.right, c.up, c.fwd);
+            return c;
+        };
+
+        CameraTracker tracker;
+        tracker.recordCamera(makeZCam(1, 0.0f, 0.0f));
+        tracker.recordCamera(makeZCam(2, 0.0f, 0.0f));
+        tracker.recordCamera(makeZCam(3, 0.0f, 0.0f));
+        uint32_t frame = 4;
+        CameraConstants prev = makeZCam(frame++, 0.0f, -60.0f);
+        for (int i = 0; i < 10; ++i)
+        {
+            const int32_t dx = (i % 2 == 0) ? 25 : -25;
+            const float nextYaw = (i % 2 == 0) ? (25.0f * kTrueSens) : 0.0f;
+            CameraConstants cur = makeZCam(frame++, nextYaw, -60.0f);
+            tracker.updateCalibration(prev, cur, dx, 0);
+            prev = cur;
+        }
+        if (!tracker.isYawTrusted() || std::fabs(tracker.measuredYawDegPerCount() - kTrueSens) > 0.005f)
+        {
+            std::fprintf(stderr, "confirmed Z-up -60 deg calibration failed: trusted=%d meas=%.5f expected %.5f\n",
+                         tracker.isYawTrusted() ? 1 : 0, tracker.measuredYawDegPerCount(), kTrueSens);
+            return false;
+        }
+    }
+    return true;
+}
+
+bool testJitteredPoleClampDecaysResidual()
+{
+    CameraTracker tracker;
+    uint32_t frame = 1;
+    float yaw = 0.0f;
+    float pitch = -40.0f;
+    CameraConstants prev = makeCam(frame++, yaw, pitch);
+
+    for (int i = 0; i < 10; ++i)
+    {
+        pitch += 2.4f;
+        CameraConstants cur = makeCam(frame++, yaw, pitch);
+        tracker.updateCalibration(prev, cur, 0, -20);
+        prev = cur;
+    }
+    if (!tracker.isPitchTrusted())
+    {
+        std::fprintf(stderr, "jittered pole clamp test: expected pitch trusted after warmup\n");
+        return false;
+    }
+
+    // Mouse pushes dy=-20 (told = +2.4 deg, threshold = max(0.05, 0.1 * 2.4) = 0.24 deg) while
+    // pitch jitters by +/-0.15 deg (above legacy 0.05 deg cutoff, below proportional decay cutoff).
+    for (int i = 0; i < 60; ++i)
+    {
+        yaw += 3.0f;
+        pitch += (i % 2 == 0) ? 0.15f : -0.15f;
+        CameraConstants cur = makeCam(frame++, yaw, pitch);
+        tracker.updateCalibration(prev, cur, 25, -20);
+        prev = cur;
+    }
+
+    // Uncommanded +10 deg snap + three +1 deg turns must drop trust (residual decayed toward 0).
+    pitch += 10.0f;
+    CameraConstants snap = makeCam(frame++, yaw, pitch);
+    tracker.updateCalibration(prev, snap, 0, 0);
+    prev = snap;
+    for (int i = 0; i < 3; ++i)
+    {
+        pitch += 1.0f;
+        CameraConstants cur = makeCam(frame++, yaw, pitch);
+        tracker.updateCalibration(prev, cur, 0, 0);
+        prev = cur;
+    }
+    if (tracker.isPitchTrusted())
+    {
+        std::fprintf(stderr, "jittered pole clamp test: +10 deg snap was absorbed by wound-up residual\n");
+        return false;
+    }
+    return true;
+}
+
 } // namespace
 
 int main()
@@ -1228,6 +1486,12 @@ int main()
     if (!testStretchResetOnUncommandedTurnAndTrustCut())
         return 1;
     if (!testCoastOvershootAndPoleClampResidual())
+        return 1;
+    if (!testPivotRejectsStrafeAndResetsOnStationaryTurn())
+        return 1;
+    if (!testWorldUpMultiFrameConfirmation())
+        return 1;
+    if (!testJitteredPoleClampDecaysResidual())
         return 1;
     std::printf("test_camera_tracker: all tests passed\n");
     return 0;

@@ -48,7 +48,17 @@ float maskSample(float2 uv)
 {
     if (HasMask <= 0.5f || MaskWidth <= 0.5f || MaskHeight <= 0.5f)
         return 0.0f;
-    return MaskTex.SampleLevel(LinearClamp, uv, 0.0f);
+    uint texW = 0u;
+    uint texH = 0u;
+    MaskTex.GetDimensions(texW, texH);
+    if (texW == 0u || texH == 0u)
+        return 0.0f;
+    const float2 texSize = float2(float(texW), float(texH));
+    const float2 maskSize = float2(MaskWidth, MaskHeight);
+    const float2 minUv = float2(0.5f, 0.5f) / texSize;
+    const float2 maxUv = max(minUv, (maskSize - 0.5f) / texSize);
+    const float2 scaledUv = clamp(uv * (maskSize / texSize), minUv, maxUv);
+    return MaskTex.SampleLevel(LinearClamp, scaledUv, 0.0f);
 }
 
 float coverSample(float2 uv)

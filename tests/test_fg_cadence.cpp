@@ -434,6 +434,60 @@ bool testInterpolateCamera()
     return true;
 }
 
+bool testInterpolateCameraOutOfOrderTimestamps()
+{
+    CameraConstants a = makeCam(1, 0.0f);
+    CameraConstants b = makeCam(2, 10.0f);
+    a.timestampUs = 20000;
+    b.timestampUs = 10000;
+    const CameraConstants mid = interpolateCamera(a, b, 0.5f);
+    if (mid.timestampUs != 15000)
+    {
+        std::fprintf(stderr, "out-of-order interpolateCamera timestamp mismatch: got %llu expected 15000\n",
+                     static_cast<unsigned long long>(mid.timestampUs));
+        return false;
+    }
+    return true;
+}
+
+bool testHighFpsSubDtFloor()
+{
+    // 400 FPS base (2500 us/frame) at 6x MFG -> subDt ~416 us (below old 1000 us floor).
+    FgCadenceTracker tracker;
+    uint64_t ts = 10000;
+    constexpr uint64_t kSubDtUs = 417;
+    // Run enough frames for the baseFrameUs_ EMA (seeded at 16667 us) to converge to 2500 us.
+    for (uint32_t f = 1; f <= 20; ++f)
+    {
+        for (int k = 0; k < 6; ++k)
+        {
+            tracker.observePresent(f, ts, FgTimingMode::Auto, true);
+            ts += kSubDtUs;
+        }
+    }
+
+    // Early marker jump on 6th present of frame 21 must stay locked via continuousValid_ (frameOffset == -1).
+    for (int k = 0; k < 5; ++k)
+    {
+        const FgPresentPhase p = tracker.observePresent(21, ts, FgTimingMode::Auto, true);
+        ts += kSubDtUs;
+        if (p.overflow || p.frameOffset != 0)
+        {
+            std::fprintf(stderr, "high-FPS 6x setup mismatch at k=%d: ov=%d off=%d\n", k, p.overflow ? 1 : 0,
+                         p.frameOffset);
+            return false;
+        }
+    }
+    const FgPresentPhase earlyReal = tracker.observePresent(22, ts, FgTimingMode::Auto, true);
+    if (earlyReal.overflow || earlyReal.frameOffset != -1 || earlyReal.isGenerated || earlyReal.subIndex != 5)
+    {
+        std::fprintf(stderr, "high-FPS 6x spaced lock lost: ov=%d off=%d sub=%u gen=%d\n", earlyReal.overflow ? 1 : 0,
+                     earlyReal.frameOffset, earlyReal.subIndex, earlyReal.isGenerated ? 1 : 0);
+        return false;
+    }
+    return true;
+}
+
 } // namespace
 
 int main()
@@ -455,6 +509,10 @@ int main()
     if (!testFgTimingModes())
         return 1;
     if (!testInterpolateCamera())
+        return 1;
+    if (!testInterpolateCameraOutOfOrderTimestamps())
+        return 1;
+    if (!testHighFpsSubDtFloor())
         return 1;
     std::printf("test_fg_cadence: all tests passed\n");
     return 0;
