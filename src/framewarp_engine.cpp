@@ -714,20 +714,32 @@ void FrameWarpEngine::completePendingLatencySample(bool waitedOnPreviousFence)
         return;
 
     const uint64_t afterWaitUs = RawMouseInput::nowUs();
+    const uint64_t elapsedUs =
+        (afterWaitUs > pendingLatSample_.submitUs) ? (afterWaitUs - pendingLatSample_.submitUs) : 0ull;
     uint64_t gpuDoneUs = afterWaitUs;
-    if (waitedOnPreviousFence && pendingLatSample_.fenceValue == fenceValue_)
+    double gpuMs = 0.0;
+    const bool hasValidGpuTimestamp =
+        pendingLatSample_.hasTimestamps && timestampMap_ && pendingLatSample_.timestampSlot < kPresentSlots &&
+        d3d12::tryComputeGpuDurationMs(timestampMap_[pendingLatSample_.timestampSlot * 2u],
+                                       timestampMap_[pendingLatSample_.timestampSlot * 2u + 1u],
+                                       pendingLatSample_.timestampFreqHz, gpuMs);
+    if (pendingLatSample_.hasTimestamps && pendingLatSample_.timestampSlot < kPresentSlots)
+        slots_[pendingLatSample_.timestampSlot].timestampPending = false;
+
+    if (hasValidGpuTimestamp)
     {
-        const float execMs =
-            std::clamp(static_cast<float>(
-                           afterWaitUs > pendingLatSample_.submitUs ? afterWaitUs - pendingLatSample_.submitUs : 0ull) /
-                           1000.0f,
-                       0.2f, 80.0f);
+        const float execMs = std::clamp(static_cast<float>(gpuMs), 0.01f, 80.0f);
+        gpuQueueEmaMs_ = (gpuQueueEmaMs_ <= 0.0f) ? execMs : (gpuQueueEmaMs_ * 0.85f + execMs * 0.15f);
+        const uint64_t gpuExecUs = std::min<uint64_t>(elapsedUs, static_cast<uint64_t>(std::llround(gpuMs * 1000.0)));
+        gpuDoneUs = pendingLatSample_.submitUs + gpuExecUs;
+    }
+    else if (waitedOnPreviousFence && pendingLatSample_.fenceValue == fenceValue_)
+    {
+        const float execMs = std::clamp(static_cast<float>(elapsedUs) / 1000.0f, 0.2f, 80.0f);
         gpuQueueEmaMs_ = (gpuQueueEmaMs_ <= 0.0f) ? execMs : (gpuQueueEmaMs_ * 0.85f + execMs * 0.15f);
     }
     else
     {
-        const uint64_t elapsedUs =
-            (afterWaitUs > pendingLatSample_.submitUs) ? (afterWaitUs - pendingLatSample_.submitUs) : 0ull;
         const uint64_t estExecUs = (gpuQueueEmaMs_ > 0.1f)
                                        ? std::min<uint64_t>(elapsedUs, static_cast<uint64_t>(gpuQueueEmaMs_ * 1000.0f))
                                        : (elapsedUs / 2ull);
@@ -1387,6 +1399,14 @@ bool FrameWarpEngine::onBeforePresent(ID3D12CommandQueue* queue, ID3D12Resource*
         return false;
     }
 
+    UINT64 timestampFreqHz = 0ull;
+    const bool canQueryTimestamps = timestampQueryHeap_ && timestampReadback_ && timestampMap_ &&
+                                    SUCCEEDED(queue->GetTimestampFrequency(&timestampFreqHz)) &&
+                                    timestampFreqHz != 0ull && timestampFreqHz != UINT64_MAX;
+    const uint32_t tsBase = slot.timestampBaseIndex;
+    if (canQueryTimestamps)
+        cmdList_->EndQuery(timestampQueryHeap_, D3D12_QUERY_TYPE_TIMESTAMP, tsBase);
+
     bool nextUiMaskInSrvState = uiMaskInSrvState_;
 
     // Copy rendered backbuffer into colourCopy_ for Latewarp SRV input.
@@ -1493,9 +1513,12 @@ bool FrameWarpEngine::onBeforePresent(ID3D12CommandQueue* queue, ID3D12Resource*
     if (!math::buildLatewarpMatrixBuffer(matrixPayload, centeredTargetW2V, targetProjForWarp, centeredRenderedW2V,
                                          renderedProjForWarp))
     {
-        d3d12::pushTransition(cmdList_, backbuffer, D3D12_RESOURCE_STATE_COPY_SOURCE, D3D12_RESOURCE_STATE_PRESENT);
-        d3d12::pushTransition(cmdList_, colourCopy_, D3D12_RESOURCE_STATE_NON_PIXEL_SHADER_RESOURCE,
-                              D3D12_RESOURCE_STATE_COPY_DEST);
+        d3d12::BarrierBatch<4> restoreBarriers;
+        restoreBarriers.transition(cmdList_, backbuffer, D3D12_RESOURCE_STATE_COPY_SOURCE,
+                                   D3D12_RESOURCE_STATE_PRESENT);
+        restoreBarriers.transition(cmdList_, colourCopy_, D3D12_RESOURCE_STATE_NON_PIXEL_SHADER_RESOURCE,
+                                   D3D12_RESOURCE_STATE_COPY_DEST);
+        restoreBarriers.flush(cmdList_);
         if (updatePrevBackbuffer)
         {
             temporalHud_.reset();
@@ -1570,14 +1593,17 @@ bool FrameWarpEngine::onBeforePresent(ID3D12CommandQueue* queue, ID3D12Resource*
     status_.ngxReady = latewarp_.isReady();
     status_.statusText = latewarp_.status();
 
+    d3d12::BarrierBatch<8> postCopyBarriers;
     if (evalOk)
     {
         if (useMirrorPad)
         {
-            d3d12::pushTransition(cmdList_, paddedOutputTex_, D3D12_RESOURCE_STATE_UNORDERED_ACCESS,
-                                  D3D12_RESOURCE_STATE_COPY_SOURCE);
-            d3d12::pushTransition(cmdList_, backbuffer, D3D12_RESOURCE_STATE_COPY_SOURCE,
-                                  D3D12_RESOURCE_STATE_COPY_DEST);
+            d3d12::BarrierBatch<4> preCopyBarriers;
+            preCopyBarriers.transition(cmdList_, paddedOutputTex_, D3D12_RESOURCE_STATE_UNORDERED_ACCESS,
+                                       D3D12_RESOURCE_STATE_COPY_SOURCE);
+            preCopyBarriers.transition(cmdList_, backbuffer, D3D12_RESOURCE_STATE_COPY_SOURCE,
+                                       D3D12_RESOURCE_STATE_COPY_DEST);
+            preCopyBarriers.flush(cmdList_);
 
             D3D12_TEXTURE_COPY_LOCATION dstLoc {};
             dstLoc.pResource = backbuffer;
@@ -1598,9 +1624,10 @@ bool FrameWarpEngine::onBeforePresent(ID3D12CommandQueue* queue, ID3D12Resource*
             cropBox.back = 1;
 
             cmdList_->CopyTextureRegion(&dstLoc, 0, 0, 0, &srcLoc, &cropBox);
-            d3d12::pushTransition(cmdList_, backbuffer, D3D12_RESOURCE_STATE_COPY_DEST, D3D12_RESOURCE_STATE_PRESENT);
-            d3d12::pushTransition(cmdList_, paddedOutputTex_, D3D12_RESOURCE_STATE_COPY_SOURCE,
-                                  D3D12_RESOURCE_STATE_UNORDERED_ACCESS);
+            postCopyBarriers.transition(cmdList_, backbuffer, D3D12_RESOURCE_STATE_COPY_DEST,
+                                        D3D12_RESOURCE_STATE_PRESENT);
+            postCopyBarriers.transition(cmdList_, paddedOutputTex_, D3D12_RESOURCE_STATE_COPY_SOURCE,
+                                        D3D12_RESOURCE_STATE_UNORDERED_ACCESS);
             status_.edgeBlurActive = false;
             status_.mirrorEdgePadActive = true;
         }
@@ -1612,38 +1639,54 @@ bool FrameWarpEngine::onBeforePresent(ID3D12CommandQueue* queue, ID3D12Resource*
         }
         else
         {
-            d3d12::pushTransition(cmdList_, outputTex_, D3D12_RESOURCE_STATE_UNORDERED_ACCESS,
-                                  D3D12_RESOURCE_STATE_COPY_SOURCE);
-            d3d12::pushTransition(cmdList_, backbuffer, D3D12_RESOURCE_STATE_COPY_SOURCE,
-                                  D3D12_RESOURCE_STATE_COPY_DEST);
+            d3d12::BarrierBatch<4> preCopyBarriers;
+            preCopyBarriers.transition(cmdList_, outputTex_, D3D12_RESOURCE_STATE_UNORDERED_ACCESS,
+                                       D3D12_RESOURCE_STATE_COPY_SOURCE);
+            preCopyBarriers.transition(cmdList_, backbuffer, D3D12_RESOURCE_STATE_COPY_SOURCE,
+                                       D3D12_RESOURCE_STATE_COPY_DEST);
+            preCopyBarriers.flush(cmdList_);
             cmdList_->CopyResource(backbuffer, outputTex_);
-            d3d12::pushTransition(cmdList_, backbuffer, D3D12_RESOURCE_STATE_COPY_DEST, D3D12_RESOURCE_STATE_PRESENT);
-            d3d12::pushTransition(cmdList_, outputTex_, D3D12_RESOURCE_STATE_COPY_SOURCE,
-                                  D3D12_RESOURCE_STATE_UNORDERED_ACCESS);
+            postCopyBarriers.transition(cmdList_, backbuffer, D3D12_RESOURCE_STATE_COPY_DEST,
+                                        D3D12_RESOURCE_STATE_PRESENT);
+            postCopyBarriers.transition(cmdList_, outputTex_, D3D12_RESOURCE_STATE_COPY_SOURCE,
+                                        D3D12_RESOURCE_STATE_UNORDERED_ACCESS);
             status_.edgeBlurActive = false;
         }
     }
     else
     {
-        d3d12::pushTransition(cmdList_, backbuffer, D3D12_RESOURCE_STATE_COPY_SOURCE, D3D12_RESOURCE_STATE_PRESENT);
+        postCopyBarriers.transition(cmdList_, backbuffer, D3D12_RESOURCE_STATE_COPY_SOURCE,
+                                    D3D12_RESOURCE_STATE_PRESENT);
+    }
+
+    const bool resolvedTimestamps = canQueryTimestamps && evalOk;
+    if (resolvedTimestamps)
+    {
+        cmdList_->EndQuery(timestampQueryHeap_, D3D12_QUERY_TYPE_TIMESTAMP, tsBase + 1u);
+        cmdList_->ResolveQueryData(timestampQueryHeap_, D3D12_QUERY_TYPE_TIMESTAMP, tsBase, 2u, timestampReadback_,
+                                   static_cast<UINT64>(tsBase) * sizeof(uint64_t));
     }
 
     // Prepare colourCopy_ for next frame's COPY_DEST (and save prevBackbuffer_ if temporal HUD lock ran).
     if (updatePrevBackbuffer && prevBackbuffer_)
     {
-        d3d12::pushTransition(cmdList_, colourCopy_, D3D12_RESOURCE_STATE_NON_PIXEL_SHADER_RESOURCE,
-                              D3D12_RESOURCE_STATE_COPY_SOURCE);
-        d3d12::pushTransition(cmdList_, prevBackbuffer_, D3D12_RESOURCE_STATE_NON_PIXEL_SHADER_RESOURCE,
-                              D3D12_RESOURCE_STATE_COPY_DEST);
+        postCopyBarriers.transition(cmdList_, colourCopy_, D3D12_RESOURCE_STATE_NON_PIXEL_SHADER_RESOURCE,
+                                    D3D12_RESOURCE_STATE_COPY_SOURCE);
+        postCopyBarriers.transition(cmdList_, prevBackbuffer_, D3D12_RESOURCE_STATE_NON_PIXEL_SHADER_RESOURCE,
+                                    D3D12_RESOURCE_STATE_COPY_DEST);
+        postCopyBarriers.flush(cmdList_);
         cmdList_->CopyResource(prevBackbuffer_, colourCopy_);
-        d3d12::pushTransition(cmdList_, prevBackbuffer_, D3D12_RESOURCE_STATE_COPY_DEST,
-                              D3D12_RESOURCE_STATE_NON_PIXEL_SHADER_RESOURCE);
-        d3d12::pushTransition(cmdList_, colourCopy_, D3D12_RESOURCE_STATE_COPY_SOURCE, D3D12_RESOURCE_STATE_COPY_DEST);
+        postCopyBarriers.transition(cmdList_, prevBackbuffer_, D3D12_RESOURCE_STATE_COPY_DEST,
+                                    D3D12_RESOURCE_STATE_NON_PIXEL_SHADER_RESOURCE);
+        postCopyBarriers.transition(cmdList_, colourCopy_, D3D12_RESOURCE_STATE_COPY_SOURCE,
+                                    D3D12_RESOURCE_STATE_COPY_DEST);
+        postCopyBarriers.flush(cmdList_);
     }
     else
     {
-        d3d12::pushTransition(cmdList_, colourCopy_, D3D12_RESOURCE_STATE_NON_PIXEL_SHADER_RESOURCE,
-                              D3D12_RESOURCE_STATE_COPY_DEST);
+        postCopyBarriers.transition(cmdList_, colourCopy_, D3D12_RESOURCE_STATE_NON_PIXEL_SHADER_RESOURCE,
+                                    D3D12_RESOURCE_STATE_COPY_DEST);
+        postCopyBarriers.flush(cmdList_);
     }
 
     if (FAILED(cmdList_->Close()))
@@ -1696,10 +1739,18 @@ bool FrameWarpEngine::onBeforePresent(ID3D12CommandQueue* queue, ID3D12Resource*
         (finalEndUs > anchorMouseUs)
             ? (anchorMouseUs + static_cast<uint64_t>(static_cast<double>(finalEndUs - anchorMouseUs) * lr))
             : anchorMouseUs;
+    if (resolvedTimestamps)
+    {
+        slot.timestampFreqHz = timestampFreqHz;
+        slot.timestampPending = true;
+    }
     pendingLatSample_.fenceValue = slot.fenceValue;
     pendingLatSample_.submitUs = submitDoneUs;
     pendingLatSample_.anchorMouseUs = anchorMouseUs;
     pendingLatSample_.effectiveUsedUs = effectiveUsedUs;
+    pendingLatSample_.timestampSlot = presentSlotIdx;
+    pendingLatSample_.timestampFreqHz = resolvedTimestamps ? timestampFreqHz : 0ull;
+    pendingLatSample_.hasTimestamps = resolvedTimestamps;
     pendingLatSample_.hasMotion = haveAnchorMouse && (anchorDx != 0 || anchorDy != 0);
     pendingLatSample_.valid = true;
 

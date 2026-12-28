@@ -236,7 +236,10 @@ void FrameWarpEngine::markDeviceLost(const char* message)
     status_.statusText = message ? message : "D3D12 device lost";
     pendingLatSample_.valid = false;
     for (uint32_t i = 0; i < kPresentSlots; ++i)
+    {
         slots_[i].mvProbePending = false;
+        slots_[i].timestampPending = false;
+    }
 }
 
 bool FrameWarpEngine::waitForGpuFence(uint64_t targetFence, uint32_t timeoutMs)
@@ -273,6 +276,7 @@ bool FrameWarpEngine::ensureCommandObjects()
 
     for (uint32_t i = 0; i < kPresentSlots; ++i)
     {
+        slots_[i].timestampBaseIndex = i * 2u;
         if (!slots_[i].alloc)
         {
             if (FAILED(device_->CreateCommandAllocator(D3D12_COMMAND_LIST_TYPE_DIRECT, IID_PPV_ARGS(&slots_[i].alloc))))
@@ -365,6 +369,37 @@ bool FrameWarpEngine::ensureCommandObjects()
         fenceEvent_ = CreateEventW(nullptr, FALSE, FALSE, nullptr);
         if (!fenceEvent_)
             return false;
+    }
+
+    // Optional GPU timestamp queries for exact pass duration telemetry; fall back cleanly on failure.
+    if (!timestampQueryHeap_ && !timestampReadback_)
+    {
+        constexpr uint32_t kTimestampCount = kPresentSlots * 2u;
+        constexpr UINT64 kTimestampBytes = static_cast<UINT64>(kTimestampCount) * sizeof(uint64_t);
+        D3D12_QUERY_HEAP_DESC qhDesc {};
+        qhDesc.Type = D3D12_QUERY_HEAP_TYPE_TIMESTAMP;
+        qhDesc.Count = kTimestampCount;
+        qhDesc.NodeMask = 0u;
+        if (SUCCEEDED(device_->CreateQueryHeap(&qhDesc, IID_PPV_ARGS(&timestampQueryHeap_))))
+        {
+            const D3D12_HEAP_PROPERTIES readbackHeap = d3d12::makeHeapProps(D3D12_HEAP_TYPE_READBACK);
+            D3D12_RESOURCE_DESC tsDesc = bufDesc;
+            tsDesc.Width = kTimestampBytes;
+            D3D12_RANGE tsRange { 0, static_cast<SIZE_T>(kTimestampBytes) };
+            if (SUCCEEDED(device_->CreateCommittedResource(&readbackHeap, D3D12_HEAP_FLAG_NONE, &tsDesc,
+                                                           D3D12_RESOURCE_STATE_COPY_DEST, nullptr,
+                                                           IID_PPV_ARGS(&timestampReadback_))) &&
+                SUCCEEDED(timestampReadback_->Map(0, &tsRange, reinterpret_cast<void**>(&timestampMap_))))
+            {
+                // Populated by ResolveQueryData before fence completion; avoid writing to readback memory.
+            }
+            else
+            {
+                d3d12::safeRelease(timestampReadback_);
+                d3d12::safeRelease(timestampQueryHeap_);
+                timestampMap_ = nullptr;
+            }
+        }
     }
     return true;
 }
@@ -1240,9 +1275,20 @@ void FrameWarpEngine::releaseD3D12Resources()
         d3d12::safeRelease(slots_[i].mvProbeReadback);
         slots_[i].mvProbePending = false;
         slots_[i].mvProbeFenceValue = 0;
+        slots_[i].timestampBaseIndex = 0;
+        slots_[i].timestampFreqHz = 0;
+        slots_[i].timestampPending = false;
         d3d12::safeRelease(slots_[i].alloc);
         slots_[i].fenceValue = 0;
     }
+    if (timestampReadback_ && timestampMap_)
+    {
+        D3D12_RANGE emptyRange { 0, 0 };
+        timestampReadback_->Unmap(0, &emptyRange);
+        timestampMap_ = nullptr;
+    }
+    d3d12::safeRelease(timestampReadback_);
+    d3d12::safeRelease(timestampQueryHeap_);
     d3d12::safeRelease(colourCopy_);
     d3d12::safeRelease(uiColorAlphaTex_);
     d3d12::safeRelease(noWarpMaskTex_);
