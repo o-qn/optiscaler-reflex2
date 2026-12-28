@@ -160,11 +160,20 @@ Mat4 buildWorldToView(const Vec3& pos, const Vec3& right, const Vec3& up, const 
     return r;
 }
 
-Vec3 computeOrbitEyeOffset(const Vec3& sourceFwd, const Vec3& targetFwd, float orbitMeters)
+Vec3 computeOrbitEyeOffset(const Vec3& sourceFwd, const Vec3& targetFwd, float orbitMeters, const Vec3& sourceRight,
+                           const Vec3& targetRight, float lateralMeters)
 {
-    if (!std::isfinite(orbitMeters) || orbitMeters <= 0.0f)
-        return { 0.0f, 0.0f, 0.0f };
-    return vec3Scale(vec3Sub(vec3Normalize(sourceFwd), vec3Normalize(targetFwd)), orbitMeters);
+    Vec3 offset { 0.0f, 0.0f, 0.0f };
+    if (std::isfinite(orbitMeters) && orbitMeters > 0.0f)
+        offset = vec3Scale(vec3Sub(vec3Normalize(sourceFwd), vec3Normalize(targetFwd)), orbitMeters);
+    if (std::isfinite(lateralMeters) && std::fabs(lateralMeters) > 1e-6f)
+    {
+        const Vec3 sr = vec3Normalize(sourceRight);
+        const Vec3 tr = vec3Normalize(targetRight);
+        if (vec3Length(sr) > 0.5f && vec3Length(tr) > 0.5f)
+            offset = vec3Add(offset, vec3Scale(vec3Sub(sr, tr), lateralMeters));
+    }
+    return offset;
 }
 
 float edgeBudgetAngleDeg(float halfFovTangent, float edgeFraction)

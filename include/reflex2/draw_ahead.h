@@ -18,7 +18,7 @@ struct DrawAheadAxis
 {
     double speed = 0.0; // counts / sec
     double accel = 0.0; // counts / sec^2
-    double brake = 0.0; // hardest confirmed |accel| recently (counts / sec^2)
+    double brake = 0.0; // hardest confirmed deceleration recently (counts / sec^2)
 };
 
 struct DrawAheadHand
@@ -35,6 +35,7 @@ constexpr double kWindowSec = 0.012;
 constexpr double kMemorySec = 1.2;
 constexpr double kSlowStopSec = 0.050;
 constexpr double kReactionSec = 0.005;
+constexpr double kMinBrakeDecel = 100.0; // counts / sec^2 floor against FP/quantization noise
 } // namespace draw_ahead_detail
 
 // Fits a least-squares parabola to newest-first MouseSample reports.
@@ -99,9 +100,20 @@ inline void observeDrawAhead(DrawAheadHand& hand, const MouseSample* newestFirst
     // Whole-count quantization variance (1/12) creates spurious curvature on slow steady turns.
     const double noise = curve ? (line / det / 12.0) : 0.0;
 
+    const auto decelOf = [](double speed, double accel)
+    {
+        if (speed == 0.0)
+            return 0.0;
+        const double side = (speed < 0.0) ? -1.0 : 1.0;
+        const double decel = -side * accel;
+        const double floor =
+            (std::max) (draw_ahead_detail::kMinBrakeDecel, 0.05 * std::fabs(speed) / draw_ahead_detail::kSlowStopSec);
+        return (decel > floor) ? decel : 0.0;
+    };
+
     const auto fit = [&](DrawAheadAxis& a, const double (&p)[3], double moved)
     {
-        const double before = std::fabs(a.accel);
+        const double prevDecel = decelOf(a.speed, a.accel);
         a.brake *= keep;
         if (!curve)
         {
@@ -113,8 +125,10 @@ inline void observeDrawAhead(DrawAheadHand& hand, const MouseSample* newestFirst
         bend *= (bend * bend) / (bend * bend + noise);
         a.speed = (s[0] * (p[1] - bend * s[3]) - s[1] * (p[0] - bend * s[2])) / (line * draw_ahead_detail::kWindowSec);
         a.accel = 2.0 * bend / (draw_ahead_detail::kWindowSec * draw_ahead_detail::kWindowSec);
-        // Require two consecutive fits to confirm hard braking so one delayed report cannot poison brake.
-        a.brake = (std::max) (a.brake, (std::min) (before, std::fabs(a.accel)));
+        // Require two consecutive decelerating fits above the conservative noise floor to confirm hard braking
+        // so fast flick acceleration, steady-cruise FP noise, or a single delayed report cannot poison brake memory.
+        const double decel = decelOf(a.speed, a.accel);
+        a.brake = (std::max) (a.brake, (std::min) (prevDecel, decel));
     };
 
     fit(hand.x, px, dx);

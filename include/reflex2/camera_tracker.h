@@ -15,6 +15,8 @@ class CameraTracker
     static constexpr size_t kRingSize = 32;
     static constexpr size_t kSimStartRingSize = 64;
     static constexpr size_t kCalibWindowSize = 15;
+    static constexpr size_t kFovBucketCount = 4;
+    static constexpr float kFovBucketTolRad = 0.035f; // ~2.0 deg vFOV match window
     static constexpr size_t kPivotWindowSize = 25;
     static constexpr uint32_t kWorldUpConfirmFrames = 3;
     static constexpr int kTrustOn = 3;
@@ -74,7 +76,9 @@ class CameraTracker
     float signedPitchDegPerCount() const;
     bool detectedInvertY() const;
     float estimatedPivotDistance() const;
+    float estimatedPivotLateralOffset() const;
     uint32_t pivotSampleCount() const;
+    size_t cachedFovBucketCount() const;
 
   private:
     struct AxisCalib
@@ -92,6 +96,16 @@ class CameraTracker
         uint32_t stretchFrames = 0;
     };
 
+    struct FovBucket
+    {
+        float fovYRad = 0.0f;
+        uint64_t lastUsedTick = 0;
+        bool hasFov = false;
+        bool used = false;
+        AxisCalib yaw {};
+        AxisCalib pitch {};
+    };
+
     struct SimStartEntry
     {
         uint32_t frameId = 0;
@@ -107,6 +121,9 @@ class CameraTracker
 
     static float axisConfidence(const AxisCalib& axis);
     static void updateAxis(AxisCalib& axis, int32_t counts, float angleDeg);
+    static bool isValidFovYRad(float fovYRad);
+    int findFovBucketLocked(float fovYRad) const;
+    size_t selectFovBucketLocked(float fovYRad);
     void updateWorldUpHintLocked(const CameraConstants& cam);
     void resetPivotLocked();
     void updatePivot(const CameraConstants& prevCam, const CameraConstants& curCam);
@@ -120,13 +137,18 @@ class CameraTracker
     size_t simStartWriteIndex_ = 0;
     size_t simStartCount_ = 0;
 
-    AxisCalib yawAxis_ {};
-    AxisCalib pitchAxis_ {};
+    std::array<FovBucket, kFovBucketCount> fovBuckets_ {};
+    size_t activeBucket_ = 0;
+    uint64_t bucketTick_ = 0;
 
     std::array<float, kPivotWindowSize> pivotWindow_ {};
     size_t pivotNext_ = 0;
     size_t pivotCount_ = 0;
     float pivotMeters_ = 0.0f;
+    std::array<float, kPivotWindowSize> pivotLateralWindow_ {};
+    size_t pivotLateralNext_ = 0;
+    size_t pivotLateralCount_ = 0;
+    float pivotLateralMeters_ = 0.0f;
     uint32_t pivotStationaryFrames_ = 0;
 
     Vec3 worldUpHint_ {};

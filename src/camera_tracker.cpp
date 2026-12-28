@@ -28,8 +28,9 @@ void CameraTracker::reset()
     simStartRing_.fill(SimStartEntry {});
     simStartWriteIndex_ = 0;
     simStartCount_ = 0;
-    yawAxis_ = AxisCalib {};
-    pitchAxis_ = AxisCalib {};
+    fovBuckets_.fill(FovBucket {});
+    activeBucket_ = 0;
+    bucketTick_ = 0;
     resetPivotLocked();
     worldUpHint_ = Vec3 {};
     hasWorldUpHint_ = false;
@@ -461,12 +462,131 @@ void CameraTracker::updateWorldUpHintLocked(const CameraConstants& cam)
     }
 }
 
+bool CameraTracker::isValidFovYRad(float fovYRad)
+{
+    return std::isfinite(fovYRad) && fovYRad > 0.01f && fovYRad < 3.0f;
+}
+
+int CameraTracker::findFovBucketLocked(float fovYRad) const
+{
+    if (!isValidFovYRad(fovYRad))
+        return static_cast<int>(activeBucket_);
+
+    int bestIdx = -1;
+    float bestDiff = kFovBucketTolRad;
+    for (size_t i = 0; i < kFovBucketCount; ++i)
+    {
+        const FovBucket& b = fovBuckets_[i];
+        if (!b.used || !b.hasFov)
+            continue;
+        const float diff = std::fabs(b.fovYRad - fovYRad);
+        if (diff <= bestDiff)
+        {
+            bestDiff = diff;
+            bestIdx = static_cast<int>(i);
+        }
+    }
+    if (bestIdx >= 0)
+        return bestIdx;
+
+    const FovBucket& active = fovBuckets_[activeBucket_];
+    if (active.used && !active.hasFov)
+        return static_cast<int>(activeBucket_);
+    if (!active.used)
+        return static_cast<int>(activeBucket_);
+    return -1;
+}
+
+size_t CameraTracker::selectFovBucketLocked(float fovYRad)
+{
+    if (!isValidFovYRad(fovYRad))
+        return activeBucket_;
+
+    const size_t prevActive = activeBucket_;
+    int bestIdx = -1;
+    float bestDiff = kFovBucketTolRad;
+    for (size_t i = 0; i < kFovBucketCount; ++i)
+    {
+        const FovBucket& b = fovBuckets_[i];
+        if (!b.used || !b.hasFov)
+            continue;
+        const float diff = std::fabs(b.fovYRad - fovYRad);
+        if (diff <= bestDiff)
+        {
+            bestDiff = diff;
+            bestIdx = static_cast<int>(i);
+        }
+    }
+
+    if (bestIdx >= 0)
+    {
+        activeBucket_ = static_cast<size_t>(bestIdx);
+        fovBuckets_[activeBucket_].lastUsedTick = ++bucketTick_;
+    }
+    else if (fovBuckets_[0].used && !fovBuckets_[0].hasFov)
+    {
+        // Claim an FOV-less calibration bucket (from updateCalibrationFromAngles) without losing it.
+        fovBuckets_[0].hasFov = true;
+        fovBuckets_[0].fovYRad = fovYRad;
+        fovBuckets_[0].lastUsedTick = ++bucketTick_;
+        activeBucket_ = 0;
+    }
+    else
+    {
+        size_t target = 0;
+        bool foundEmpty = false;
+        for (size_t i = 0; i < kFovBucketCount; ++i)
+        {
+            if (!fovBuckets_[i].used)
+            {
+                target = i;
+                foundEmpty = true;
+                break;
+            }
+        }
+        if (!foundEmpty)
+        {
+            uint64_t oldestTick = fovBuckets_[0].lastUsedTick;
+            for (size_t i = 1; i < kFovBucketCount; ++i)
+            {
+                if (fovBuckets_[i].lastUsedTick < oldestTick)
+                {
+                    oldestTick = fovBuckets_[i].lastUsedTick;
+                    target = i;
+                }
+            }
+        }
+        FovBucket& dst = fovBuckets_[target];
+        dst = FovBucket {};
+        dst.fovYRad = fovYRad;
+        dst.lastUsedTick = ++bucketTick_;
+        dst.hasFov = true;
+        dst.used = true;
+        activeBucket_ = target;
+    }
+
+    if (activeBucket_ != prevActive)
+    {
+        // Clear transient easing/stretch state on bucket switch while preserving learned calibration & trust.
+        FovBucket& cur = fovBuckets_[activeBucket_];
+        cur.yaw.easingResidualDeg = 0.0f;
+        cur.pitch.easingResidualDeg = 0.0f;
+        resetStretch(cur.yaw);
+        resetStretch(cur.pitch);
+    }
+    return activeBucket_;
+}
+
 void CameraTracker::resetPivotLocked()
 {
     pivotWindow_.fill(0.0f);
     pivotNext_ = 0;
     pivotCount_ = 0;
     pivotMeters_ = 0.0f;
+    pivotLateralWindow_.fill(0.0f);
+    pivotLateralNext_ = 0;
+    pivotLateralCount_ = 0;
+    pivotLateralMeters_ = 0.0f;
     pivotStationaryFrames_ = 0;
 }
 
@@ -499,8 +619,8 @@ void CameraTracker::updatePivot(const CameraConstants& prevCam, const CameraCons
     if (turnDeg < 0.3f || turnDeg > 30.0f)
         return;
 
-    // For an orbiting camera rotating around pos + D * fwd:
-    //   prevPos - curPos ~= D * (curFwd - prevFwd)
+    // For an orbiting camera rotating around pos + D * fwd + S * right:
+    //   prevPos - curPos ~= D * (curFwd - prevFwd) + S * (curRight - prevRight)
     const Vec3 dP = math::vec3Sub(prevCam.pos, curCam.pos);
     const Vec3 dF = math::vec3Sub(curFwd, prevFwd);
     const float dP2 = math::vec3Dot(dP, dP);
@@ -515,19 +635,69 @@ void CameraTracker::updatePivot(const CameraConstants& prevCam, const CameraCons
         return;
     }
 
-    const float dist = math::vec3Dot(dP, dF) / dF2;
-    if (!std::isfinite(dist) || dist < 0.4f || dist > 15.0f)
-        return;
+    float dist = 0.0f;
+    float lat = 0.0f;
+    bool hasLat = false;
+    bool triedTwoParam = false;
 
-    const Vec3 res = math::vec3Sub(dP, math::vec3Scale(dF, dist));
-    if (math::vec3Dot(res, res) > 0.15f * dP2)
-        return;
+    if (turnDeg >= 0.5f)
+    {
+        const Vec3 prevRight = math::vec3Normalize(prevCam.right);
+        const Vec3 curRight = math::vec3Normalize(curCam.right);
+        if (math::vec3Length(prevRight) > 0.5f && math::vec3Length(curRight) > 0.5f)
+        {
+            const Vec3 dR = math::vec3Sub(curRight, prevRight);
+            const float dR2 = math::vec3Dot(dR, dR);
+            const float dFdR = math::vec3Dot(dF, dR);
+            const float det = dF2 * dR2 - dFdR * dFdR;
+            // Well-conditioned when dR has meaningful magnitude and is non-collinear with dF
+            // (rejects pure pitch where dR ~= 0 and falls back to D-only).
+            if (dR2 >= 0.05f * dF2 && det > 0.25f * dF2 * dR2)
+            {
+                triedTwoParam = true;
+                const float rhsF = math::vec3Dot(dP, dF);
+                const float rhsR = math::vec3Dot(dP, dR);
+                const float dist2 = (dR2 * rhsF - dFdR * rhsR) / det;
+                const float lat2 = (dF2 * rhsR - dFdR * rhsF) / det;
+                if (!std::isfinite(dist2) || dist2 < 0.4f || dist2 > 15.0f || !std::isfinite(lat2) ||
+                    std::fabs(lat2) > 1.5f || std::fabs(lat2) > 0.75f * dist2)
+                {
+                    return;
+                }
+                const Vec3 res =
+                    math::vec3Sub(dP, math::vec3Add(math::vec3Scale(dF, dist2), math::vec3Scale(dR, lat2)));
+                if (math::vec3Dot(res, res) > 0.15f * dP2)
+                    return;
+                dist = dist2;
+                lat = lat2;
+                hasLat = true;
+            }
+        }
+    }
+
+    if (!triedTwoParam)
+    {
+        dist = math::vec3Dot(dP, dF) / dF2;
+        if (!std::isfinite(dist) || dist < 0.4f || dist > 15.0f)
+            return;
+
+        const Vec3 res = math::vec3Sub(dP, math::vec3Scale(dF, dist));
+        if (math::vec3Dot(res, res) > 0.15f * dP2)
+            return;
+    }
 
     std::scoped_lock lock(mutex_);
     pivotStationaryFrames_ = 0;
     pivotWindow_[pivotNext_] = dist;
     pivotNext_ = (pivotNext_ + 1) % kPivotWindowSize;
     pivotCount_ = std::min(kPivotWindowSize, pivotCount_ + 1);
+    if (hasLat)
+    {
+        pivotLateralWindow_[pivotLateralNext_] = lat;
+        pivotLateralNext_ = (pivotLateralNext_ + 1) % kPivotWindowSize;
+        pivotLateralCount_ = std::min(kPivotWindowSize, pivotLateralCount_ + 1);
+    }
+
     if (pivotCount_ >= 5)
     {
         std::array<float, kPivotWindowSize> sorted {};
@@ -541,6 +711,25 @@ void CameraTracker::updatePivot(const CameraConstants& prevCam, const CameraCons
             pivotMeters_ = med;
         else
             pivotMeters_ = 0.0f;
+    }
+
+    if (pivotMeters_ <= 0.0f)
+    {
+        pivotLateralMeters_ = 0.0f;
+    }
+    else if (pivotLateralCount_ >= 5)
+    {
+        std::array<float, kPivotWindowSize> latSorted {};
+        std::copy_n(pivotLateralWindow_.begin(), pivotLateralCount_, latSorted.begin());
+        std::sort(latSorted.begin(), latSorted.begin() + static_cast<ptrdiff_t>(pivotLateralCount_));
+        const float latMed = latSorted[pivotLateralCount_ / 2];
+        const float latQ1 = latSorted[pivotLateralCount_ / 4];
+        const float latQ3 = latSorted[(pivotLateralCount_ * 3) / 4];
+        const float latIqr = latQ3 - latQ1;
+        if (latIqr <= std::max(0.15f, 0.25f * std::fabs(latMed)))
+            pivotLateralMeters_ = latMed;
+        else
+            pivotLateralMeters_ = 0.0f;
     }
 }
 
@@ -584,6 +773,8 @@ void CameraTracker::updateCalibration(const CameraConstants& prevCam, const Came
         updateWorldUpHintLocked(curCam);
         hint = worldUpHint_;
         hasHint = hasWorldUpHint_;
+        if (isValidFovYRad(curCam.fovYRad))
+            selectFovBucketLocked(curCam.fovYRad);
     }
 
     float yawRad = 0.0f;
@@ -643,8 +834,10 @@ void CameraTracker::updateCalibrationFromAngles(float yawDeg, float pitchDeg, in
         cameraStillDuringMouse_ = false;
     }
 
-    updateAxis(yawAxis_, mouseDx, yawDeg);
-    updateAxis(pitchAxis_, mouseDy, pitchDeg);
+    FovBucket& bucket = fovBuckets_[activeBucket_];
+    bucket.used = true;
+    updateAxis(bucket.yaw, mouseDx, yawDeg);
+    updateAxis(bucket.pitch, mouseDy, pitchDeg);
 }
 
 float CameraTracker::effectiveMaxAngleDeg(const CameraConstants& cam, const WarpConfig& cfg, float reversalScale)
@@ -689,8 +882,18 @@ bool CameraTracker::computeTargetCamera(const CameraConstants& rendered, int32_t
         std::scoped_lock lock(mutex_);
         if (cfg.autoSensitivity)
         {
-            signedYawPerCount = yawAxis_.perCount * axisConfidence(yawAxis_);
-            signedPitchPerCount = pitchAxis_.perCount * axisConfidence(pitchAxis_);
+            const int bucketIdx = findFovBucketLocked(rendered.fovYRad);
+            if (bucketIdx >= 0)
+            {
+                const FovBucket& bucket = fovBuckets_[static_cast<size_t>(bucketIdx)];
+                signedYawPerCount = bucket.yaw.perCount * axisConfidence(bucket.yaw);
+                signedPitchPerCount = bucket.pitch.perCount * axisConfidence(bucket.pitch);
+            }
+            else
+            {
+                signedYawPerCount = 0.0f;
+                signedPitchPerCount = 0.0f;
+            }
         }
         stillPause = cfg.skipWhenCameraStill && cameraStillDuringMouse_;
         hint = worldUpHint_;
@@ -763,8 +966,15 @@ bool CameraTracker::computeTargetCameraFromAnchor(const CameraConstants& rendere
     if (cfg.autoSensitivity)
     {
         std::scoped_lock lock(mutex_);
-        const bool yawOk = yawAxis_.known && yawAxis_.trust >= kTrustOn;
-        const bool pitchOk = pitchAxis_.known && pitchAxis_.trust >= kTrustOn;
+        const int bucketIdx = findFovBucketLocked(anchorCam.fovYRad);
+        bool yawOk = false;
+        bool pitchOk = false;
+        if (bucketIdx >= 0)
+        {
+            const FovBucket& bucket = fovBuckets_[static_cast<size_t>(bucketIdx)];
+            yawOk = bucket.yaw.known && bucket.yaw.trust >= kTrustOn;
+            pitchOk = bucket.pitch.known && bucket.pitch.trust >= kTrustOn;
+        }
         if (!yawOk || !pitchOk)
         {
             outPauseReason = WarpPauseReason::CalibratingSensitivity;
@@ -839,43 +1049,46 @@ bool CameraTracker::isPausedDueToStillCamera() const
 bool CameraTracker::isYawTrusted() const
 {
     std::scoped_lock lock(mutex_);
-    return yawAxis_.known && yawAxis_.trust >= kTrustOn;
+    const AxisCalib& yaw = fovBuckets_[activeBucket_].yaw;
+    return yaw.known && yaw.trust >= kTrustOn;
 }
 
 bool CameraTracker::isPitchTrusted() const
 {
     std::scoped_lock lock(mutex_);
-    return pitchAxis_.known && pitchAxis_.trust >= kTrustOn;
+    const AxisCalib& pitch = fovBuckets_[activeBucket_].pitch;
+    return pitch.known && pitch.trust >= kTrustOn;
 }
 
 float CameraTracker::measuredYawDegPerCount() const
 {
     std::scoped_lock lock(mutex_);
-    return std::fabs(yawAxis_.perCount);
+    return std::fabs(fovBuckets_[activeBucket_].yaw.perCount);
 }
 
 float CameraTracker::measuredPitchDegPerCount() const
 {
     std::scoped_lock lock(mutex_);
-    return std::fabs(pitchAxis_.perCount);
+    return std::fabs(fovBuckets_[activeBucket_].pitch.perCount);
 }
 
 float CameraTracker::signedYawDegPerCount() const
 {
     std::scoped_lock lock(mutex_);
-    return yawAxis_.perCount;
+    return fovBuckets_[activeBucket_].yaw.perCount;
 }
 
 float CameraTracker::signedPitchDegPerCount() const
 {
     std::scoped_lock lock(mutex_);
-    return pitchAxis_.perCount;
+    return fovBuckets_[activeBucket_].pitch.perCount;
 }
 
 bool CameraTracker::detectedInvertY() const
 {
     std::scoped_lock lock(mutex_);
-    return pitchAxis_.known && pitchAxis_.perCount > 0.0f;
+    const AxisCalib& pitch = fovBuckets_[activeBucket_].pitch;
+    return pitch.known && pitch.perCount > 0.0f;
 }
 
 float CameraTracker::estimatedPivotDistance() const
@@ -884,10 +1097,28 @@ float CameraTracker::estimatedPivotDistance() const
     return pivotMeters_;
 }
 
+float CameraTracker::estimatedPivotLateralOffset() const
+{
+    std::scoped_lock lock(mutex_);
+    return pivotLateralMeters_;
+}
+
 uint32_t CameraTracker::pivotSampleCount() const
 {
     std::scoped_lock lock(mutex_);
     return static_cast<uint32_t>(pivotCount_);
+}
+
+size_t CameraTracker::cachedFovBucketCount() const
+{
+    std::scoped_lock lock(mutex_);
+    size_t n = 0;
+    for (const FovBucket& b : fovBuckets_)
+    {
+        if (b.used)
+            ++n;
+    }
+    return n;
 }
 
 } // namespace reflex2

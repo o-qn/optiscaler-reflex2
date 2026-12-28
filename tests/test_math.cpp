@@ -619,6 +619,59 @@ bool testSteepPitchInferWorldUpAmbiguity()
     return true;
 }
 
+bool testOffAxisOrbitEyeOffset()
+{
+    const Vec3 zero { 0.0f, 0.0f, 0.0f };
+    const Vec3 r0 { 1.0f, 0.0f, 0.0f };
+    const Vec3 u0 { 0.0f, 1.0f, 0.0f };
+    const Vec3 f0 { 0.0f, 0.0f, 1.0f };
+
+    constexpr float kOrbitDist = 2.8f;
+    for (float kLateral : { 0.65f, -0.55f })
+    {
+        Vec3 r1 {}, u1 {}, f1 {};
+        math::rotateCameraBasis(r0, u0, f0, math::degToRad(14.0f), math::degToRad(-7.0f), r1, u1, f1);
+        const Vec3 targetPos = math::computeOrbitEyeOffset(f0, f1, kOrbitDist, r0, r1, kLateral);
+        const Mat4 renderedW2V = math::buildWorldToView(zero, r0, u0, f0);
+        const Mat4 targetW2V = math::buildWorldToView(targetPos, r1, u1, f1);
+
+        const float pivotWorld[4] = {
+            f0.x * kOrbitDist + r0.x * kLateral,
+            f0.y * kOrbitDist + r0.y * kLateral,
+            f0.z * kOrbitDist + r0.z * kLateral,
+            1.0f,
+        };
+        float pRendered[4] {};
+        float pTarget[4] {};
+        math::mat4TransformRowVec4(pivotWorld, renderedW2V, pRendered);
+        math::mat4TransformRowVec4(pivotWorld, targetW2V, pTarget);
+
+        if (!approx(pRendered[0], kLateral, 1e-4f) || !approx(pRendered[1], 0.0f, 1e-4f) ||
+            !approx(pRendered[2], kOrbitDist, 1e-4f) || !approx(pTarget[0], kLateral, 1e-4f) ||
+            !approx(pTarget[1], 0.0f, 1e-4f) || !approx(pTarget[2], kOrbitDist, 1e-4f))
+        {
+            std::fprintf(stderr,
+                         "off-axis orbit pivot moved (lat=%.2f): rendered=(%.4f,%.4f,%.4f) target=(%.4f,%.4f,%.4f)\n",
+                         kLateral, pRendered[0], pRendered[1], pRendered[2], pTarget[0], pTarget[1], pTarget[2]);
+            return false;
+        }
+    }
+
+    // 3-arg call site matches 6-arg call with lateralMeters=0 and zero right vectors safely ignore lateralMeters.
+    Vec3 r1 {}, u1 {}, f1 {};
+    math::rotateCameraBasis(r0, u0, f0, math::degToRad(10.0f), 0.0f, r1, u1, f1);
+    const Vec3 a3 = math::computeOrbitEyeOffset(f0, f1, kOrbitDist);
+    const Vec3 a6Zero = math::computeOrbitEyeOffset(f0, f1, kOrbitDist, r0, r1, 0.0f);
+    const Vec3 a6NoRight = math::computeOrbitEyeOffset(f0, f1, kOrbitDist, zero, zero, 0.65f);
+    if (!approx(a3.x, a6Zero.x, 1e-6f) || !approx(a3.y, a6Zero.y, 1e-6f) || !approx(a3.z, a6Zero.z, 1e-6f) ||
+        !approx(a3.x, a6NoRight.x, 1e-6f) || !approx(a3.y, a6NoRight.y, 1e-6f) || !approx(a3.z, a6NoRight.z, 1e-6f))
+    {
+        std::fprintf(stderr, "computeOrbitEyeOffset 3-arg / zero-right compatibility mismatch\n");
+        return false;
+    }
+    return true;
+}
+
 } // namespace
 
 int main()
@@ -644,6 +697,8 @@ int main()
     if (!testEdgeBudgetAngleDeg())
         return 1;
     if (!testSteepPitchInferWorldUpAmbiguity())
+        return 1;
+    if (!testOffAxisOrbitEyeOffset())
         return 1;
     std::printf("test_math: all tests passed\n");
     return 0;
