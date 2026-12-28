@@ -499,6 +499,47 @@ bool testComputeMirrorPadLayout()
     return true;
 }
 
+bool testOrbitEyeOffsetKeepsPivotFixed()
+{
+    const Vec3 zero { 0.0f, 0.0f, 0.0f };
+    const Vec3 r0 { 1.0f, 0.0f, 0.0f };
+    const Vec3 u0 { 0.0f, 1.0f, 0.0f };
+    const Vec3 f0 { 0.0f, 0.0f, 1.0f };
+
+    const Vec3 zeroOff = math::computeOrbitEyeOffset(f0, { 0.5f, 0.0f, 0.866f }, 0.0f);
+    const Vec3 negOff = math::computeOrbitEyeOffset(f0, { 0.5f, 0.0f, 0.866f }, -2.0f);
+    if (!approx(zeroOff.x, 0.0f, 1e-6f) || !approx(zeroOff.y, 0.0f, 1e-6f) || !approx(zeroOff.z, 0.0f, 1e-6f) ||
+        !approx(negOff.x, 0.0f, 1e-6f) || !approx(negOff.y, 0.0f, 1e-6f) || !approx(negOff.z, 0.0f, 1e-6f))
+    {
+        std::fprintf(stderr, "computeOrbitEyeOffset should return zero for non-positive orbitMeters\n");
+        return false;
+    }
+
+    constexpr float kOrbitDist = 3.0f;
+    Vec3 r1 {}, u1 {}, f1 {};
+    math::rotateCameraBasis(r0, u0, f0, math::degToRad(14.0f), math::degToRad(-7.0f), r1, u1, f1);
+    const Vec3 targetPos = math::computeOrbitEyeOffset(f0, f1, kOrbitDist);
+    const Mat4 renderedW2V = math::buildWorldToView(zero, r0, u0, f0);
+    const Mat4 targetW2V = math::buildWorldToView(targetPos, r1, u1, f1);
+
+    const Vec3 f0Unit = math::vec3Normalize(f0);
+    const float pivotWorld[4] = { f0Unit.x * kOrbitDist, f0Unit.y * kOrbitDist, f0Unit.z * kOrbitDist, 1.0f };
+    float pRendered[4] {};
+    float pTarget[4] {};
+    math::mat4TransformRowVec4(pivotWorld, renderedW2V, pRendered);
+    math::mat4TransformRowVec4(pivotWorld, targetW2V, pTarget);
+
+    if (!approx(pRendered[0], 0.0f, 1e-4f) || !approx(pRendered[1], 0.0f, 1e-4f) ||
+        !approx(pRendered[2], kOrbitDist, 1e-4f) || !approx(pTarget[0], 0.0f, 1e-4f) ||
+        !approx(pTarget[1], 0.0f, 1e-4f) || !approx(pTarget[2], kOrbitDist, 1e-4f))
+    {
+        std::fprintf(stderr, "orbit pivot moved in view space: rendered=(%.4f,%.4f,%.4f) target=(%.4f,%.4f,%.4f)\n",
+                     pRendered[0], pRendered[1], pRendered[2], pTarget[0], pTarget[1], pTarget[2]);
+        return false;
+    }
+    return true;
+}
+
 } // namespace
 
 int main()
@@ -518,6 +559,8 @@ int main()
     if (!testSteepPitchWorldUpAndZenithClamp())
         return 1;
     if (!testComputeMirrorPadLayout())
+        return 1;
+    if (!testOrbitEyeOffsetKeepsPivotFixed())
         return 1;
     std::printf("test_math: all tests passed\n");
     return 0;
