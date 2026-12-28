@@ -29,9 +29,6 @@ void mat4TransformRowVec4(const float v[4], const Mat4& m, float out[4]);
 // Builds row-major row-vector WorldToView from camera position and basis vectors.
 Mat4 buildWorldToView(const Vec3& pos, const Vec3& right, const Vec3& up, const Vec3& fwd);
 
-// Computes the camera eye offset required to orbit around a pivot located orbitMeters ahead of sourceFwd.
-Vec3 computeOrbitEyeOffset(const Vec3& sourceFwd, const Vec3& targetFwd, float orbitMeters);
-
 // Computes the maximum warp angle (degrees) that stays within a fractional edge budget
 // for a given half-FOV tangent (tan(fov / 2)). Returns 0 for invalid or non-positive inputs.
 float edgeBudgetAngleDeg(float halfFovTangent, float edgeFraction);

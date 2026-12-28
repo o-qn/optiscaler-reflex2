@@ -553,6 +553,57 @@ bool testEasedThirdPersonStartStopReversal()
     return true;
 }
 
+bool testMismatchResetsEasingResidual()
+{
+    CameraTracker tracker;
+    constexpr float kSens = 0.12f;
+    float yaw = 0.0f;
+    uint32_t frame = 1;
+    CameraConstants prev = makeCam(frame++, yaw, 0.0f);
+
+    // Calibrate and push yaw trust well above kTrustOn (trust -> 8 after 14 steady samples).
+    for (int i = 0; i < 14; ++i)
+    {
+        yaw += 25.0f * kSens;
+        CameraConstants cur = makeCam(frame++, yaw, 0.0f);
+        tracker.updateCalibration(prev, cur, 25, 0);
+        prev = cur;
+    }
+    if (!tracker.isYawTrusted())
+    {
+        std::fprintf(stderr, "mismatch residual test: expected yaw trusted after warmup\n");
+        return false;
+    }
+
+    // Build positive lag residual (+2.0 deg): told=3.0 deg, observed=+1.0 deg (trust -> 7).
+    yaw += 1.0f;
+    CameraConstants lagged = makeCam(frame++, yaw, 0.0f);
+    tracker.updateCalibration(prev, lagged, 25, 0);
+    prev = lagged;
+
+    // Wrong-sign mismatch cuts trust by kTrustCut (7 -> 4, still trusted) and must reset residual to 0.
+    yaw -= 3.0f;
+    CameraConstants mismatch = makeCam(frame++, yaw, 0.0f);
+    tracker.updateCalibration(prev, mismatch, 25, 0);
+    prev = mismatch;
+    if (!tracker.isYawTrusted())
+    {
+        std::fprintf(stderr, "mismatch residual test: expected yaw still trusted after single kTrustCut (7 -> 4)\n");
+        return false;
+    }
+
+    // Uncommanded +3.0 deg turn must NOT be absorbed by stale easing residual (trust -> 1, untrusted).
+    yaw += 3.0f;
+    CameraConstants coast = makeCam(frame++, yaw, 0.0f);
+    tracker.updateCalibration(prev, coast, 0, 0);
+    if (tracker.isYawTrusted())
+    {
+        std::fprintf(stderr, "mismatch residual test: uncommanded coast survived after wrong-sign mismatch\n");
+        return false;
+    }
+    return true;
+}
+
 } // namespace
 
 int main()
@@ -574,6 +625,8 @@ int main()
     if (!testFgGateFreshnessAndSkipBuckets())
         return 1;
     if (!testEasedThirdPersonStartStopReversal())
+        return 1;
+    if (!testMismatchResetsEasingResidual())
         return 1;
     std::printf("test_camera_tracker: all tests passed\n");
     return 0;
