@@ -33,6 +33,10 @@ void CameraTracker::reset()
     resetPivotLocked();
     worldUpHint_ = Vec3 {};
     hasWorldUpHint_ = false;
+    worldUpVotesY_ = 0;
+    worldUpVotesZ_ = 0;
+    lastWorldUpFrameId_ = 0;
+    hasLastWorldUpFrameId_ = false;
     stillMouseFrames_ = 0;
     stillMouseAccum_ = 0.0f;
     cameraStillDuringMouse_ = false;
@@ -380,7 +384,8 @@ void CameraTracker::updateAxis(AxisCalib& axis, int32_t counts, float angleDeg)
 
         if (!trustCut)
         {
-            if (std::fabs(angleDeg) < 0.05f)
+            const float stallThreshold = std::max(0.05f, 0.1f * std::fabs(told));
+            if (std::fabs(angleDeg) < stallThreshold)
             {
                 axis.easingResidualDeg *= 0.5f;
                 if (std::fabs(axis.easingResidualDeg) < 0.05f)
@@ -420,20 +425,39 @@ void CameraTracker::updateWorldUpHintLocked(const CameraConstants& cam)
     if (!cam.valid)
         return;
 
+    if (hasLastWorldUpFrameId_ && cam.frameId == lastWorldUpFrameId_)
+        return;
+    hasLastWorldUpFrameId_ = true;
+    lastWorldUpFrameId_ = cam.frameId;
+
     const Vec3 r = math::vec3Normalize(cam.right);
     const Vec3 u = math::vec3Normalize(cam.up);
     if (hasWorldUpHint_ && math::vec3Dot(u, worldUpHint_) > 0.02f && std::fabs(math::vec3Dot(r, worldUpHint_)) < 0.15f)
         return;
 
-    if (u.z > 0.80f && std::fabs(r.z) < 0.15f)
+    const Vec3 f = math::vec3Normalize(cam.fwd);
+    const bool zCand = (u.z > 0.90f && std::fabs(r.z) < 0.15f && std::fabs(f.z) < 0.44f);
+    const bool yCand = (u.y > 0.90f && std::fabs(r.y) < 0.15f && std::fabs(f.y) < 0.44f);
+    if (zCand == yCand)
+        return;
+
+    if (zCand)
     {
-        worldUpHint_ = { 0.0f, 0.0f, 1.0f };
-        hasWorldUpHint_ = true;
+        worldUpVotesZ_ = std::min<uint32_t>(worldUpVotesZ_ + 1u, 1000u);
+        if (worldUpVotesZ_ >= kWorldUpConfirmFrames && worldUpVotesZ_ >= worldUpVotesY_ + kWorldUpConfirmFrames)
+        {
+            worldUpHint_ = { 0.0f, 0.0f, 1.0f };
+            hasWorldUpHint_ = true;
+        }
     }
-    else if (u.y > 0.80f && std::fabs(r.y) < 0.15f)
+    else
     {
-        worldUpHint_ = { 0.0f, 1.0f, 0.0f };
-        hasWorldUpHint_ = true;
+        worldUpVotesY_ = std::min<uint32_t>(worldUpVotesY_ + 1u, 1000u);
+        if (worldUpVotesY_ >= kWorldUpConfirmFrames && worldUpVotesY_ >= worldUpVotesZ_ + kWorldUpConfirmFrames)
+        {
+            worldUpHint_ = { 0.0f, 1.0f, 0.0f };
+            hasWorldUpHint_ = true;
+        }
     }
 }
 
@@ -443,6 +467,7 @@ void CameraTracker::resetPivotLocked()
     pivotNext_ = 0;
     pivotCount_ = 0;
     pivotMeters_ = 0.0f;
+    pivotStationaryFrames_ = 0;
 }
 
 void CameraTracker::updatePivot(const CameraConstants& prevCam, const CameraConstants& curCam)
@@ -480,18 +505,26 @@ void CameraTracker::updatePivot(const CameraConstants& prevCam, const CameraCons
     const Vec3 dF = math::vec3Sub(curFwd, prevFwd);
     const float dP2 = math::vec3Dot(dP, dP);
     const float dF2 = math::vec3Dot(dF, dF);
-    if (dP2 < 1e-6f || dF2 < 1e-6f)
+    if (dF2 < 1e-6f)
         return;
+    if (dP2 < 1e-6f)
+    {
+        std::scoped_lock lock(mutex_);
+        if (++pivotStationaryFrames_ >= 5u)
+            resetPivotLocked();
+        return;
+    }
 
     const float dist = math::vec3Dot(dP, dF) / dF2;
     if (!std::isfinite(dist) || dist < 0.4f || dist > 15.0f)
         return;
 
     const Vec3 res = math::vec3Sub(dP, math::vec3Scale(dF, dist));
-    if (math::vec3Dot(res, res) > 0.15f * dP2 + 0.01f)
+    if (math::vec3Dot(res, res) > 0.15f * dP2)
         return;
 
     std::scoped_lock lock(mutex_);
+    pivotStationaryFrames_ = 0;
     pivotWindow_[pivotNext_] = dist;
     pivotNext_ = (pivotNext_ + 1) % kPivotWindowSize;
     pivotCount_ = std::min(kPivotWindowSize, pivotCount_ + 1);
@@ -499,9 +532,15 @@ void CameraTracker::updatePivot(const CameraConstants& prevCam, const CameraCons
     {
         std::array<float, kPivotWindowSize> sorted {};
         std::copy_n(pivotWindow_.begin(), pivotCount_, sorted.begin());
-        std::nth_element(sorted.begin(), sorted.begin() + static_cast<ptrdiff_t>(pivotCount_ / 2),
-                         sorted.begin() + static_cast<ptrdiff_t>(pivotCount_));
-        pivotMeters_ = sorted[pivotCount_ / 2];
+        std::sort(sorted.begin(), sorted.begin() + static_cast<ptrdiff_t>(pivotCount_));
+        const float med = sorted[pivotCount_ / 2];
+        const float q1 = sorted[pivotCount_ / 4];
+        const float q3 = sorted[(pivotCount_ * 3) / 4];
+        const float iqr = q3 - q1;
+        if (iqr <= std::max(0.25f, 0.25f * med))
+            pivotMeters_ = med;
+        else
+            pivotMeters_ = 0.0f;
     }
 }
 

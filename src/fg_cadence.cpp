@@ -100,7 +100,7 @@ FgPresentPhase FgCadenceTracker::observePresent(uint32_t latestCameraFrameId, ui
     {
         idealSpanUs =
             (baseFrameUs_ * static_cast<uint64_t>(confirmedMult_ - 1u)) / static_cast<uint64_t>(confirmedMult_);
-        const uint64_t subDt = std::max<uint64_t>(baseFrameUs_ / static_cast<uint64_t>(confirmedMult_), 1000ull);
+        const uint64_t subDt = std::max<uint64_t>(baseFrameUs_ / static_cast<uint64_t>(confirmedMult_), 250ull);
         if (timingMode == FgTimingMode::Original)
             spacedCadence = false;
         else if (timingMode == FgTimingMode::Spaced)
@@ -333,9 +333,18 @@ CameraConstants interpolateCamera(const CameraConstants& prevCam, const CameraCo
     out.right = right;
     out.up = up;
     out.worldToView = math::buildWorldToView(out.pos, out.right, out.up, out.fwd);
-    out.timestampUs =
-        prevCam.timestampUs + static_cast<uint64_t>(static_cast<double>(curCam.timestampUs - prevCam.timestampUs) *
-                                                    static_cast<double>(alpha));
+    if (curCam.timestampUs >= prevCam.timestampUs)
+    {
+        out.timestampUs =
+            prevCam.timestampUs + static_cast<uint64_t>(static_cast<double>(curCam.timestampUs - prevCam.timestampUs) *
+                                                        static_cast<double>(alpha));
+    }
+    else
+    {
+        out.timestampUs =
+            curCam.timestampUs + static_cast<uint64_t>(static_cast<double>(prevCam.timestampUs - curCam.timestampUs) *
+                                                       static_cast<double>(1.0f - alpha));
+    }
     return out;
 }
 
