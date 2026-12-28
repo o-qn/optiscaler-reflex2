@@ -32,6 +32,10 @@ Mat4 buildWorldToView(const Vec3& pos, const Vec3& right, const Vec3& up, const 
 // Computes the camera eye offset required to orbit around a pivot located orbitMeters ahead of sourceFwd.
 Vec3 computeOrbitEyeOffset(const Vec3& sourceFwd, const Vec3& targetFwd, float orbitMeters);
 
+// Computes the maximum warp angle (degrees) that stays within a fractional edge budget
+// for a given half-FOV tangent (tan(fov / 2)). Returns 0 for invalid or non-positive inputs.
+float edgeBudgetAngleDeg(float halfFovTangent, float edgeFraction);
+
 // Infers a canonical world-up axis ({0, 1, 0} or {0, 0, 1}) for a non-rolled camera basis.
 // Returns false when the camera is rolled/inverted (outWorldUp falls back to normalized up).
 bool inferWorldUp(const Vec3& right, const Vec3& up, Vec3& outWorldUp, const Vec3* worldUpHint = nullptr);

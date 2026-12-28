@@ -326,6 +326,38 @@ bool testOrbitEyeOffsetKeepsPivotFixed()
     return true;
 }
 
+bool testEdgeBudgetAngleDeg()
+{
+    const float nanVal = std::nanf("");
+    const float infVal = INFINITY;
+    if (math::edgeBudgetAngleDeg(0.0f, 0.06f) != 0.0f || math::edgeBudgetAngleDeg(-1.0f, 0.06f) != 0.0f ||
+        math::edgeBudgetAngleDeg(1.0f, 0.0f) != 0.0f || math::edgeBudgetAngleDeg(1.0f, -0.1f) != 0.0f ||
+        math::edgeBudgetAngleDeg(nanVal, 0.06f) != 0.0f || math::edgeBudgetAngleDeg(infVal, 0.06f) != 0.0f ||
+        math::edgeBudgetAngleDeg(1.0f, nanVal) != 0.0f)
+    {
+        std::fprintf(stderr, "edgeBudgetAngleDeg should return 0 for invalid or non-positive inputs\n");
+        return false;
+    }
+
+    const float tanY = std::tan(math::degToRad(70.0f) * 0.5f);
+    const float tanX = tanY * (16.0f / 9.0f);
+    const float budget06 = (std::min) (math::edgeBudgetAngleDeg(tanX, 0.06f), math::edgeBudgetAngleDeg(tanY, 0.06f));
+    if (budget06 < 3.0f || budget06 > 3.8f)
+    {
+        std::fprintf(stderr, "70 deg vFOV 16:9 edge budget at 0.06 out of [3.0, 3.8]: got %.4f\n", budget06);
+        return false;
+    }
+
+    const float budget12 = (std::min) (math::edgeBudgetAngleDeg(tanX, 0.12f), math::edgeBudgetAngleDeg(tanY, 0.12f));
+    if (!approx(budget12, budget06 * 2.0f, 1e-4f))
+    {
+        std::fprintf(stderr, "edgeBudgetAngleDeg should scale linearly with edgeFraction: 0.06=%.4f 0.12=%.4f\n",
+                     budget06, budget12);
+        return false;
+    }
+    return true;
+}
+
 } // namespace
 
 int main()
@@ -341,6 +373,8 @@ int main()
     if (!testApplyProjectionZoom())
         return 1;
     if (!testOrbitEyeOffsetKeepsPivotFixed())
+        return 1;
+    if (!testEdgeBudgetAngleDeg())
         return 1;
     std::printf("test_math: all tests passed\n");
     return 0;

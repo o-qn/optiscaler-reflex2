@@ -1679,11 +1679,27 @@ bool FrameWarpEngine::onBeforePresent(ID3D12CommandQueue* queue, ID3D12Resource*
     uint64_t finalEndUs = presentNowUs;
     computeAnchorDelta(presentNowUs, anchorDx, anchorDy, &finalEndUs);
 
+    WarpConfig effectiveCfg = config_;
+    if (fgPhase.multiplier > 1u || hostFgActive)
+    {
+        const float tanX = (std::isfinite(sourceCam.viewToClip.m[0]) && std::fabs(sourceCam.viewToClip.m[0]) > 1e-4f)
+                               ? (1.0f / std::fabs(sourceCam.viewToClip.m[0]))
+                               : (std::tan(sourceCam.fovYRad * 0.5f) * sourceCam.aspectRatio);
+        const float tanY = (std::isfinite(sourceCam.viewToClip.m[5]) && std::fabs(sourceCam.viewToClip.m[5]) > 1e-4f)
+                               ? (1.0f / std::fabs(sourceCam.viewToClip.m[5]))
+                               : std::tan(sourceCam.fovYRad * 0.5f);
+        const float edgeFraction = 0.06f + 0.5f * std::clamp(config_.overscanZoomIn, 0.0f, 0.25f);
+        const float fgEdgeCapDeg =
+            (std::min) (math::edgeBudgetAngleDeg(tanX, edgeFraction), math::edgeBudgetAngleDeg(tanY, edgeFraction));
+        if (fgEdgeCapDeg > 0.5f)
+            effectiveCfg.maxAngleDeg = (std::min) (effectiveCfg.maxAngleDeg, fgEdgeCapDeg);
+    }
+
     CameraConstants targetCam {};
     float yawDeltaDeg = 0.0f;
     float pitchDeltaDeg = 0.0f;
     WarpPauseReason pauseReason = WarpPauseReason::None;
-    if (!cameraTracker_.computeTargetCameraFromAnchor(sourceCam, anchorCam, anchorDx, anchorDy, config_, targetCam,
+    if (!cameraTracker_.computeTargetCameraFromAnchor(sourceCam, anchorCam, anchorDx, anchorDy, effectiveCfg, targetCam,
                                                       yawDeltaDeg, pitchDeltaDeg, pauseReason))
     {
         WarpSkipBucket bucket = WarpSkipBucket::Other;
@@ -2005,7 +2021,7 @@ bool FrameWarpEngine::onBeforePresent(ID3D12CommandQueue* queue, ID3D12Resource*
     // Refresh pending mouse delta right before submitting EvaluateFeature, using the same
     // anchor baseline and floorSeq/floorUs so generated and real frames stay locked together.
     computeAnchorDelta(RawMouseInput::nowUs(), anchorDx, anchorDy, &finalEndUs);
-    if (cameraTracker_.computeTargetCameraFromAnchor(sourceCam, anchorCam, anchorDx, anchorDy, config_, targetCam,
+    if (cameraTracker_.computeTargetCameraFromAnchor(sourceCam, anchorCam, anchorDx, anchorDy, effectiveCfg, targetCam,
                                                      yawDeltaDeg, pitchDeltaDeg, pauseReason))
     {
         centeredTargetW2V = math::buildWorldToView(zeroPos, targetCam.right, targetCam.up, targetCam.fwd);
