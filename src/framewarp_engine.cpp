@@ -58,6 +58,7 @@ bool FrameWarpEngine::initialize(ID3D12Device* device, const NgxD3D12Callbacks& 
 
     if (startOwnRawInput)
         rawInput_.start();
+    deviceLost_ = false;
     initialized_.store(true, std::memory_order_release);
     status_.pausedReason = WarpPauseReason::None;
     return true;
@@ -140,6 +141,9 @@ void FrameWarpEngine::shutdown()
     loggedMsaaDepth_ = false;
     loggedMsaaHudless_ = false;
     loggedMsaaMv_ = false;
+    deviceLost_ = false;
+    prevBackbufferFrameId_ = 0;
+    hasPrevBackbufferFrameId_ = false;
     liveMouseActive_.store(false, std::memory_order_release);
     hostFgActive_.store(false, std::memory_order_release);
     turnLatencyEmaMs_ = 0.0f;
@@ -457,7 +461,7 @@ void FrameWarpEngine::onGameMouseRead()
 void FrameWarpEngine::onUpscalerInputs(const UpscalerFrameInputs& in, ID3D12GraphicsCommandList* cmdList)
 {
     std::scoped_lock lock(stateMutex_);
-    if (!initialized_.load(std::memory_order_relaxed) || !config_.enabled || !cmdList)
+    if (!initialized_.load(std::memory_order_relaxed) || !config_.enabled || deviceLost_ || !cmdList)
         return;
 
     const uint64_t nowUs = RawMouseInput::nowUs();
@@ -492,6 +496,10 @@ void FrameWarpEngine::onUpscalerInputs(const UpscalerFrameInputs& in, ID3D12Grap
             snapshotMvOnCmdList(cmdList, in, slot, 0, 0, 0, 0, 0);
             if (mvRing_[slot].valid && mvRing_[slot].frameId == in.frameId && mvRing_[slot].tex)
                 lastUpscalerMvSlot_ = static_cast<int>(slot);
+        }
+        else if (!config_.thirdPersonCharMask)
+        {
+            lastUpscalerMvSlot_ = -1;
         }
         return;
     }
@@ -606,7 +614,7 @@ void FrameWarpEngine::onStreamlineResources(ID3D12Resource* depth, uint32_t dept
                                             uint32_t hudlessLifecycle)
 {
     std::scoped_lock lock(stateMutex_);
-    if (!initialized_.load(std::memory_order_relaxed) || !config_.enabled)
+    if (!initialized_.load(std::memory_order_relaxed) || !config_.enabled || deviceLost_)
         return;
 
     uint32_t snapFrameId = frameId;
@@ -619,8 +627,6 @@ void FrameWarpEngine::onStreamlineResources(ID3D12Resource* depth, uint32_t dept
 
     if (depth)
     {
-        hasSeenStreamlineDepth_ = true;
-        lastStreamlineDepthUs_ = RawMouseInput::nowUs();
         setTaggedResource(taggedDepth_, depth);
         taggedDepthW_ = depthW;
         taggedDepthH_ = depthH;
@@ -640,31 +646,53 @@ void FrameWarpEngine::onStreamlineResources(ID3D12Resource* depth, uint32_t dept
         hasTaggedHudlessFrameId_ = (snapFrameId != 0u);
     }
 
+    if (depth)
+    {
+        bool depthUsable = false;
+        if (cmdList && snapFrameId != 0u)
+        {
+            depthUsable = snapshotDepthOnCmdList(cmdList, snapFrameId, depth, depthW, depthH, depthState,
+                                                 /*isUpscaler=*/false);
+        }
+        else
+        {
+            depthUsable = d3d12::isUsableLiveDepthResource(depth);
+        }
+        if (depthUsable)
+        {
+            hasSeenStreamlineDepth_ = true;
+            lastStreamlineDepthUs_ = RawMouseInput::nowUs();
+        }
+    }
+
     if (!cmdList || snapFrameId == 0u)
         return;
 
-    if (depth)
-        snapshotDepthOnCmdList(cmdList, snapFrameId, depth, depthW, depthH, depthState, /*isUpscaler=*/false);
-    if (hudless && config_.useHudless && hudlessLifecycle != d3d12::kResourceLifecycleValidUntilPresent)
+    // Prefer synchronous HUD-less snapshot whenever a command list is available so Present
+    // never has to replay a potentially stale taggedHudlessState_ barrier.
+    if (hudless && config_.useHudless)
         snapshotHudlessOnCmdList(cmdList, snapFrameId, hudless, hudlessState);
 }
 
 void FrameWarpEngine::onStreamlineEvaluate(uint32_t frameId, ID3D12GraphicsCommandList* cmdList)
 {
     std::scoped_lock lock(stateMutex_);
-    if (!initialized_.load(std::memory_order_relaxed) || !config_.enabled || !cmdList)
+    if (!initialized_.load(std::memory_order_relaxed) || !config_.enabled || deviceLost_ || !cmdList)
         return;
 
     const uint32_t slot = frameId % kSnapshotSlots;
     if (taggedDepth_ && hasTaggedDepthFrameId_ && taggedDepthFrameId_ == frameId &&
         !(depthRing_[slot].valid && !depthRing_[slot].fromUpscaler && depthRing_[slot].frameId == frameId))
     {
-        snapshotDepthOnCmdList(cmdList, frameId, taggedDepth_, taggedDepthW_, taggedDepthH_, taggedDepthState_,
-                               /*isUpscaler=*/false);
+        if (snapshotDepthOnCmdList(cmdList, frameId, taggedDepth_, taggedDepthW_, taggedDepthH_, taggedDepthState_,
+                                   /*isUpscaler=*/false))
+        {
+            hasSeenStreamlineDepth_ = true;
+            lastStreamlineDepthUs_ = RawMouseInput::nowUs();
+        }
     }
 
     if (config_.useHudless && taggedHudless_ && hasTaggedHudlessFrameId_ && taggedHudlessFrameId_ == frameId &&
-        taggedHudlessLifecycle_ != d3d12::kResourceLifecycleValidUntilPresent &&
         !(hudlessRing_[slot].valid && hudlessRing_[slot].frameId == frameId))
     {
         snapshotHudlessOnCmdList(cmdList, frameId, taggedHudless_, taggedHudlessState_);
@@ -673,7 +701,16 @@ void FrameWarpEngine::onStreamlineEvaluate(uint32_t frameId, ID3D12GraphicsComma
 
 void FrameWarpEngine::completePendingLatencySample(bool waitedOnPreviousFence)
 {
-    if (!pendingLatSample_.valid || !fence_ || fence_->GetCompletedValue() < pendingLatSample_.fenceValue)
+    if (!pendingLatSample_.valid || !fence_ || deviceLost_)
+        return;
+
+    const UINT64 completed = fence_->GetCompletedValue();
+    if (d3d12::isDeviceRemovedFence(completed))
+    {
+        markDeviceLost("D3D12 device removed (fence sentinel)");
+        return;
+    }
+    if (completed < pendingLatSample_.fenceValue)
         return;
 
     const uint64_t afterWaitUs = RawMouseInput::nowUs();
@@ -720,8 +757,8 @@ void FrameWarpEngine::completePendingLatencySample(bool waitedOnPreviousFence)
 
 void FrameWarpEngine::submitMvProbeOnly(ID3D12CommandQueue* queue, int depthSlot, int mvSlot)
 {
-    if (!initialized_.load(std::memory_order_relaxed) || !queue || mvSlot < 0 || mvRing_[mvSlot].probed || !cmdList_ ||
-        !mvProbePso_ || !mvProbeRootSig_ || !auxHeap_)
+    if (!initialized_.load(std::memory_order_relaxed) || deviceLost_ || !queue || !fence_ || mvSlot < 0 ||
+        mvRing_[mvSlot].probed || !cmdList_ || !mvProbePso_ || !mvProbeRootSig_ || !auxHeap_)
         return;
 
     const uint32_t presentSlotIdx = static_cast<uint32_t>(presentCount_ % kPresentSlots);
@@ -729,27 +766,48 @@ void FrameWarpEngine::submitMvProbeOnly(ID3D12CommandQueue* queue, int depthSlot
     if (!slot.alloc || !slot.mvProbeReadback || !slot.mvProbeMap)
         return;
 
-    const bool needWait = (fence_ && fenceValue_ > 0ull && fence_->GetCompletedValue() < fenceValue_);
+    bool needWait = false;
+    if (fence_ && fenceValue_ > 0ull)
+    {
+        const UINT64 completed = fence_->GetCompletedValue();
+        if (d3d12::isDeviceRemovedFence(completed))
+        {
+            markDeviceLost("D3D12 device removed (fence sentinel)");
+            return;
+        }
+        needWait = (completed < fenceValue_);
+    }
     if (needWait && !waitForGpuFence(fenceValue_, 100u))
         return;
 
     completePendingLatencySample(needWait);
     processCompletedMvProbes();
     flushRetiredResources(false);
+    if (deviceLost_)
+        return;
 
     if (FAILED(slot.alloc->Reset()) || FAILED(cmdList_->Reset(slot.alloc, nullptr)))
         return;
 
-    dispatchDepthExtractPass(presentSlotIdx, depthSlot);
+    const bool didDepthExtract = dispatchDepthExtractPass(presentSlotIdx, depthSlot);
     const bool submitted = dispatchMvProbePass(presentSlotIdx, depthSlot, mvSlot, true);
     if (FAILED(cmdList_->Close()) || !submitted)
         return;
 
     ID3D12CommandList* lists[] = { cmdList_ };
     queue->ExecuteCommandLists(1, lists);
-    slot.fenceValue = ++fenceValue_;
-    queue->Signal(fence_, slot.fenceValue);
-    slot.mvProbeFenceValue = slot.fenceValue;
+    const uint64_t nextFence = fenceValue_ + 1ull;
+    const HRESULT sigHr = queue->Signal(fence_, nextFence);
+    if (FAILED(sigHr))
+    {
+        markDeviceLost("D3D12 queue->Signal failed during MV probe");
+        return;
+    }
+    fenceValue_ = nextFence;
+    slot.fenceValue = nextFence;
+    if (didDepthExtract && depthSlot >= 0)
+        depthRing_[depthSlot].extracted = true;
+    slot.mvProbeFenceValue = nextFence;
     slot.mvProbePending = true;
     mvRing_[mvSlot].probed = true;
 }
@@ -778,7 +836,7 @@ bool FrameWarpEngine::onBeforePresent(ID3D12CommandQueue* queue, ID3D12Resource*
     status_.hasPresentMarkers = false;
     status_.detectedPivotMeters = cameraTracker_.estimatedPivotDistance();
 
-    if (!initialized_.load(std::memory_order_relaxed) || !status_.ngxReady)
+    if (!initialized_.load(std::memory_order_relaxed) || !status_.ngxReady || deviceLost_)
     {
         recordWarpSkip(status_, WarpPauseReason::NgxUnavailable, WarpSkipBucket::Other);
         return false;
@@ -980,6 +1038,10 @@ bool FrameWarpEngine::onBeforePresent(ID3D12CommandQueue* queue, ID3D12Resource*
             mvSlot = lastUpscalerMvSlot_;
         status_.hasMotionVectors = (mvSlot >= 0);
     }
+    else if (!config_.thirdPersonCharMask)
+    {
+        lastUpscalerMvSlot_ = -1;
+    }
 
     if (depthSlot >= 0)
     {
@@ -989,7 +1051,9 @@ bool FrameWarpEngine::onBeforePresent(ID3D12CommandQueue* queue, ID3D12Resource*
         depthH = d.depthH;
         status_.usingDepthSnapshot = true;
     }
-    else if (!useUniversalPath && fgPhase.multiplier == 1u && !hostFgActive && streamlineDepthFresh && taggedDepth_)
+    else if (!useUniversalPath && fgPhase.multiplier == 1u && !hostFgActive && streamlineDepthFresh && taggedDepth_ &&
+             hasTaggedDepthFrameId_ && taggedDepthFrameId_ == targetFrameId &&
+             d3d12::isUsableLiveDepthResource(taggedDepth_))
     {
         depthTex = taggedDepth_;
         depthW = taggedDepthW_;
@@ -1271,11 +1335,33 @@ bool FrameWarpEngine::onBeforePresent(ID3D12CommandQueue* queue, ID3D12Resource*
 
     const uint32_t presentSlotIdx = static_cast<uint32_t>(presentCount_ % kPresentSlots);
     FrameSlot& slot = slots_[presentSlotIdx];
+    if (!fence_)
+    {
+        recordWarpSkip(status_, WarpPauseReason::NgxUnavailable, WarpSkipBucket::Other);
+        return false;
+    }
+
     // Serialize access to shared GPU textures, Latewarp's single feature handle (including
     // safe releaseFeature() on resize/mirror-pad changes), and post-wait fresh mouse sampling.
-    const bool needWait = (fence_ && fenceValue_ > 0ull && fence_->GetCompletedValue() < fenceValue_);
+    bool needWait = false;
+    if (fenceValue_ > 0ull)
+    {
+        const UINT64 completed = fence_->GetCompletedValue();
+        if (d3d12::isDeviceRemovedFence(completed))
+        {
+            markDeviceLost("D3D12 device removed (fence sentinel)");
+            recordWarpSkip(status_, WarpPauseReason::NgxUnavailable, WarpSkipBucket::Other);
+            return false;
+        }
+        needWait = (completed < fenceValue_);
+    }
     if (needWait && !waitForGpuFence(fenceValue_, 100u))
     {
+        if (deviceLost_)
+        {
+            recordWarpSkip(status_, WarpPauseReason::NgxUnavailable, WarpSkipBucket::Other);
+            return false;
+        }
         logMessage(LogLevel::Warn, "GPU fence wait timed out; skipping frame to avoid overwriting in-flight work");
         recordWarpSkip(status_, WarpPauseReason::None, WarpSkipBucket::Fence);
         return false;
@@ -1283,6 +1369,11 @@ bool FrameWarpEngine::onBeforePresent(ID3D12CommandQueue* queue, ID3D12Resource*
     completePendingLatencySample(needWait);
     processCompletedMvProbes();
     flushRetiredResources(false);
+    if (deviceLost_)
+    {
+        recordWarpSkip(status_, WarpPauseReason::NgxUnavailable, WarpSkipBucket::Other);
+        return false;
+    }
 
     if (!ensureTextures(width, height, static_cast<uint32_t>(bbDesc.Format)))
     {
@@ -1305,7 +1396,7 @@ bool FrameWarpEngine::onBeforePresent(ID3D12CommandQueue* queue, ID3D12Resource*
                           D3D12_RESOURCE_STATE_NON_PIXEL_SHADER_RESOURCE);
 
     // Extract plane 0 (depth) from packed depth-stencil snapshots into clean R32_FLOAT.
-    dispatchDepthExtractPass(presentSlotIdx, depthSlot);
+    const bool didDepthExtract = dispatchDepthExtractPass(presentSlotIdx, depthSlot);
 
     bool depthInverted = sourceCam.depthInverted;
     if (config_.depthInvertedOverride == DepthInversionOverride::ForceNormal)
@@ -1399,8 +1490,39 @@ bool FrameWarpEngine::onBeforePresent(ID3D12CommandQueue* queue, ID3D12Resource*
         targetProjForWarp.m[0] *= invPadScaleX;
         targetProjForWarp.m[5] *= invPadScaleY;
     }
-    math::buildLatewarpMatrixBuffer(matrixPayload, centeredTargetW2V, targetProjForWarp, centeredRenderedW2V,
-                                    renderedProjForWarp);
+    if (!math::buildLatewarpMatrixBuffer(matrixPayload, centeredTargetW2V, targetProjForWarp, centeredRenderedW2V,
+                                         renderedProjForWarp))
+    {
+        d3d12::pushTransition(cmdList_, backbuffer, D3D12_RESOURCE_STATE_COPY_SOURCE, D3D12_RESOURCE_STATE_PRESENT);
+        d3d12::pushTransition(cmdList_, colourCopy_, D3D12_RESOURCE_STATE_NON_PIXEL_SHADER_RESOURCE,
+                              D3D12_RESOURCE_STATE_COPY_DEST);
+        if (updatePrevBackbuffer)
+        {
+            temporalHud_.reset();
+            hasPrevBackbufferFrameId_ = false;
+        }
+        if (SUCCEEDED(cmdList_->Close()))
+        {
+            uiMaskInSrvState_ = nextUiMaskInSrvState;
+            ID3D12CommandList* lists[] = { cmdList_ };
+            queue->ExecuteCommandLists(1, lists);
+            const uint64_t nextFence = fenceValue_ + 1ull;
+            const HRESULT sigHr = queue->Signal(fence_, nextFence);
+            if (FAILED(sigHr))
+            {
+                markDeviceLost("D3D12 queue->Signal failed after invalid matrix");
+            }
+            else
+            {
+                fenceValue_ = nextFence;
+                slot.fenceValue = nextFence;
+                if (didDepthExtract && depthSlot >= 0)
+                    depthRing_[depthSlot].extracted = true;
+            }
+        }
+        recordWarpSkip(status_, WarpPauseReason::InvalidMatrix, WarpSkipBucket::Other);
+        return false;
+    }
     std::memcpy(slot.matrixMap, matrixPayload, sizeof(matrixPayload));
 
     if (useMirrorPad)
@@ -1428,6 +1550,7 @@ bool FrameWarpEngine::onBeforePresent(ID3D12CommandQueue* queue, ID3D12Resource*
     inputs.output = useMirrorPad ? paddedOutputTex_ : outputTex_;
     inputs.width = useMirrorPad ? paddedW_ : width;
     inputs.height = useMirrorPad ? paddedH_ : height;
+    inputs.dxgiFormat = static_cast<uint32_t>(bbComparableFmt);
     inputs.depthWidth = useMirrorPad ? paddedDepthW_ : (depthW ? depthW : width);
     inputs.depthHeight = useMirrorPad ? paddedDepthH_ : (depthH ? depthH : height);
     inputs.depthInverted = depthInverted;
@@ -1533,15 +1656,29 @@ bool FrameWarpEngine::onBeforePresent(ID3D12CommandQueue* queue, ID3D12Resource*
     // Commit tracked GPU resource states only after the command list closes cleanly.
     uiMaskInSrvState_ = nextUiMaskInSrvState;
     if (updatePrevBackbuffer && prevBackbuffer_)
+    {
         temporalHudPing_ = nextTemporalPing;
+        prevBackbufferFrameId_ = targetFrameId;
+        hasPrevBackbufferFrameId_ = true;
+    }
 
     ID3D12CommandList* lists[] = { cmdList_ };
     queue->ExecuteCommandLists(1, lists);
-    slot.fenceValue = ++fenceValue_;
-    queue->Signal(fence_, slot.fenceValue);
+    const uint64_t nextFence = fenceValue_ + 1ull;
+    const HRESULT sigHr = queue->Signal(fence_, nextFence);
+    if (FAILED(sigHr))
+    {
+        markDeviceLost("D3D12 queue->Signal failed");
+        recordWarpSkip(status_, WarpPauseReason::NgxUnavailable, WarpSkipBucket::Other);
+        return false;
+    }
+    fenceValue_ = nextFence;
+    slot.fenceValue = nextFence;
+    if (didDepthExtract && depthSlot >= 0)
+        depthRing_[depthSlot].extracted = true;
     if (submitMvProbe)
     {
-        slot.mvProbeFenceValue = slot.fenceValue;
+        slot.mvProbeFenceValue = nextFence;
         slot.mvProbePending = true;
         if (mvSlot >= 0)
             mvRing_[mvSlot].probed = true;

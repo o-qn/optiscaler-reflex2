@@ -162,9 +162,35 @@ inline DXGI_FORMAT toReadableDepthFormat(DXGI_FORMAT fmt, D3D12_RESOURCE_FLAGS s
     }
 }
 
+inline bool isDeviceRemovedFence(UINT64 value) { return value == UINT64_MAX; }
+
 inline bool shouldTransitionToCopySource(uint32_t state)
 {
     return state != UINT32_MAX && state != 0u && (state & D3D12_RESOURCE_STATE_COPY_SOURCE) == 0u;
+}
+
+inline bool isSafeLiveCopyState(uint32_t state)
+{
+    return state == D3D12_RESOURCE_STATE_COMMON ||
+           (state != UINT32_MAX && (state & D3D12_RESOURCE_STATE_COPY_SOURCE) != 0u);
+}
+
+inline bool isUsableLiveDepthResource(ID3D12Resource* res)
+{
+    if (!res)
+        return false;
+    const D3D12_RESOURCE_DESC desc = res->GetDesc();
+    if (desc.Dimension != D3D12_RESOURCE_DIMENSION_TEXTURE2D || desc.SampleDesc.Count != 1)
+        return false;
+    if ((desc.Flags & D3D12_RESOURCE_FLAG_DENY_SHADER_RESOURCE) != 0)
+        return false;
+    DXGI_FORMAT rawFmt = DXGI_FORMAT_UNKNOWN;
+    DXGI_FORMAT rawSrvFmt = DXGI_FORMAT_UNKNOWN;
+    if (classifyPackedDepthStencil(desc.Format, rawFmt, rawSrvFmt))
+        return false;
+    return desc.Format == DXGI_FORMAT_R32_FLOAT || desc.Format == DXGI_FORMAT_R32_TYPELESS ||
+           desc.Format == DXGI_FORMAT_D32_FLOAT || desc.Format == DXGI_FORMAT_R16_UNORM ||
+           desc.Format == DXGI_FORMAT_R16_TYPELESS || desc.Format == DXGI_FORMAT_D16_UNORM;
 }
 
 inline float hudColorModeForFormat(DXGI_FORMAT fmt)

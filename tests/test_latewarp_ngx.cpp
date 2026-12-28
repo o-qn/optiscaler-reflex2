@@ -63,6 +63,7 @@ struct MockNgx
     uint32_t lastFeatureId = 0;
     uint32_t lastCreatedW = 0;
     uint32_t lastCreatedH = 0;
+    bool createSawStalePointers = false;
 
     std::map<std::string, uint32_t> uints;
     std::map<std::string, void*> voidPtrs;
@@ -100,6 +101,17 @@ struct MockNgx
             m->lastFeatureId = featureId;
             m->lastCreatedW = m->uints["Latewarp.Output.Width"];
             m->lastCreatedH = m->uints["Latewarp.Output.Height"];
+            m->createSawStalePointers = false;
+            for (const auto& [k, v] : m->resources)
+            {
+                if (v != nullptr)
+                    m->createSawStalePointers = true;
+            }
+            for (const auto& [k, v] : m->voidPtrs)
+            {
+                if (v != nullptr)
+                    m->createSawStalePointers = true;
+            }
             if (m->createResult == kNgxSuccess && !m->createReturnsNull)
                 *outHandle = kDummyHandle;
             else
@@ -128,7 +140,8 @@ struct MockNgx
     }
 };
 
-LatewarpInputs makeInputs(uint32_t w, uint32_t h, const float mat[4][16], bool withHud = false)
+LatewarpInputs makeInputs(uint32_t w, uint32_t h, const float mat[4][16], bool withHud = false,
+                          uint32_t dxgiFormat = 28u)
 {
     LatewarpInputs in {};
     in.colour = kDummyColour;
@@ -142,6 +155,7 @@ LatewarpInputs makeInputs(uint32_t w, uint32_t h, const float mat[4][16], bool w
     in.noWarpMask = kDummyMask;
     in.width = w;
     in.height = h;
+    in.dxgiFormat = dxgiFormat;
     in.depthWidth = w / 2u;
     in.depthHeight = h / 2u;
     in.maskWidth = w / 2u;
@@ -290,13 +304,22 @@ bool testEvaluateParametersHudAndResize()
         return false;
     }
 
-    // Resize releases previous handle and recreates at new dimensions.
+    // Resize releases previous handle, clears stale pointers, and recreates at new dimensions.
     const LatewarpInputs resizedIn = makeInputs(2560u, 1440u, mats, false);
     if (!s.evaluate(kDummyCmdList, resizedIn) || mock.releaseCalls != 1 || mock.createCalls != 2 ||
-        mock.lastCreatedW != 2560u || mock.lastCreatedH != 1440u || s.outputWidth() != 2560u ||
-        s.outputHeight() != 1440u)
+        mock.createSawStalePointers || mock.lastCreatedW != 2560u || mock.lastCreatedH != 1440u ||
+        s.outputWidth() != 2560u || s.outputHeight() != 1440u || s.outputFormat() != 28u)
     {
         std::fprintf(stderr, "resize recreate mismatch\n");
+        return false;
+    }
+
+    // Format change (e.g. SDR RGBA8 -> HDR RGBA16F) at identical dimensions recreates and clears stale pointers.
+    const LatewarpInputs hdrIn = makeInputs(2560u, 1440u, mats, false, 10u);
+    if (!s.evaluate(kDummyCmdList, hdrIn) || mock.releaseCalls != 2 || mock.createCalls != 3 ||
+        mock.createSawStalePointers || s.outputFormat() != 10u)
+    {
+        std::fprintf(stderr, "format-change recreate mismatch\n");
         return false;
     }
 
@@ -367,6 +390,116 @@ bool testTransientCreateFailureRecoveryAndBackoff()
         std::fprintf(stderr, "null handle on success should fail cleanly with descriptive status\n");
         return false;
     }
+
+    // Format change at same failing dimensions bypasses backoff immediately.
+    mock.createReturnsNull = false;
+    mock.createResult = kNgxFailOutOfMemory;
+    if (s.evaluate(kDummyCmdList, makeInputs(1920u, 1080u, mats, false, 28u)))
+        return false;
+    const int callsBeforeFmtChange = mock.createCalls;
+    mock.createResult = kNgxSuccess;
+    if (!s.evaluate(kDummyCmdList, makeInputs(1920u, 1080u, mats, false, 24u)) ||
+        mock.createCalls != callsBeforeFmtChange + 1 || s.outputFormat() != 24u)
+    {
+        std::fprintf(stderr, "format change should retry immediately without waiting for backoff\n");
+        return false;
+    }
+    return true;
+}
+
+bool testEvaluateFailureRecovery()
+{
+    MockNgx mock;
+    LatewarpSession s;
+    if (!s.init(kDummyDevice, mock.callbacks(), L"", L""))
+        return false;
+
+    float mats[4][16] {};
+    if (!s.evaluate(kDummyCmdList, makeInputs(1920u, 1080u, mats, false, 28u)))
+        return false;
+
+    // Permanent evaluate errors must NOT trigger the 3-failure recreate loop.
+    mock.evalResult = kNgxFailNotSupported;
+    for (int i = 0; i < 4; ++i)
+    {
+        if (s.evaluate(kDummyCmdList, makeInputs(1920u, 1080u, mats, false, 28u)))
+            return false;
+    }
+    if (!s.hasFeature() || mock.releaseCalls != 0 || mock.createCalls != 1)
+    {
+        std::fprintf(stderr, "permanent evaluate failure should not release/recreate feature\n");
+        return false;
+    }
+
+    // 3 consecutive non-permanent evaluate failures release the feature and enter 1-frame backoff.
+    mock.evalResult = kNgxFailOutOfMemory;
+    if (s.evaluate(kDummyCmdList, makeInputs(1920u, 1080u, mats, false, 28u)) || !s.hasFeature())
+        return false;
+    if (s.evaluate(kDummyCmdList, makeInputs(1920u, 1080u, mats, false, 28u)) || !s.hasFeature())
+        return false;
+    if (s.evaluate(kDummyCmdList, makeInputs(1920u, 1080u, mats, false, 28u)) || s.hasFeature() ||
+        mock.releaseCalls != 1 || !s.isReady())
+    {
+        std::fprintf(stderr, "expected 3 consecutive eval failures to release feature and stay ready\n");
+        return false;
+    }
+
+    const int createBeforeBackoff = mock.createCalls;
+    // Frame 4 is skipped due to 1-frame backoff.
+    if (s.evaluate(kDummyCmdList, makeInputs(1920u, 1080u, mats, false, 28u)) ||
+        mock.createCalls != createBeforeBackoff)
+    {
+        std::fprintf(stderr, "expected 1-frame backoff skip after eval-triggered release\n");
+        return false;
+    }
+
+    // Frame 5 recreates and clears stale pointers, then fails eval again (1/3 of second cycle).
+    if (s.evaluate(kDummyCmdList, makeInputs(1920u, 1080u, mats, false, 28u)) ||
+        mock.createCalls != createBeforeBackoff + 1 || mock.createSawStalePointers || !s.hasFeature())
+    {
+        std::fprintf(stderr, "expected recreate after 1-frame backoff with cleared pointers\n");
+        return false;
+    }
+
+    // Second cycle fails 2 more times -> releases with escalated 2-frame backoff.
+    if (s.evaluate(kDummyCmdList, makeInputs(1920u, 1080u, mats, false, 28u)) || !s.hasFeature())
+        return false;
+    if (s.evaluate(kDummyCmdList, makeInputs(1920u, 1080u, mats, false, 28u)) || s.hasFeature() ||
+        mock.releaseCalls != 2)
+    {
+        std::fprintf(stderr, "expected second eval failure cycle to release feature\n");
+        return false;
+    }
+
+    const int createBeforeBackoff2 = mock.createCalls;
+    if (s.evaluate(kDummyCmdList, makeInputs(1920u, 1080u, mats, false, 28u)) ||
+        s.evaluate(kDummyCmdList, makeInputs(1920u, 1080u, mats, false, 28u)) ||
+        mock.createCalls != createBeforeBackoff2)
+    {
+        std::fprintf(stderr, "expected 2-frame backoff after second eval-triggered release\n");
+        return false;
+    }
+
+    // Recovery resets failure counters so subsequent eval works cleanly.
+    mock.evalResult = kNgxSuccess;
+    if (!s.evaluate(kDummyCmdList, makeInputs(1920u, 1080u, mats, false, 28u)) ||
+        mock.createCalls != createBeforeBackoff2 + 1 || !s.hasFeature())
+    {
+        std::fprintf(stderr, "expected evaluate recovery after 2-frame backoff\n");
+        return false;
+    }
+
+    // After recovery, 2 isolated failures followed by 1 success must NOT release the feature.
+    mock.evalResult = kNgxFailOutOfMemory;
+    if (s.evaluate(kDummyCmdList, makeInputs(1920u, 1080u, mats, false, 28u)) ||
+        s.evaluate(kDummyCmdList, makeInputs(1920u, 1080u, mats, false, 28u)))
+        return false;
+    mock.evalResult = kNgxSuccess;
+    if (!s.evaluate(kDummyCmdList, makeInputs(1920u, 1080u, mats, false, 28u)) || mock.releaseCalls != 2)
+    {
+        std::fprintf(stderr, "expected counter reset on successful eval\n");
+        return false;
+    }
     return true;
 }
 
@@ -424,6 +557,8 @@ int main()
     if (!testEvaluateParametersHudAndResize())
         return 1;
     if (!testTransientCreateFailureRecoveryAndBackoff())
+        return 1;
+    if (!testEvaluateFailureRecovery())
         return 1;
     if (!testPermanentCapabilityFailureAndShutdown())
         return 1;

@@ -143,6 +143,7 @@ class FrameWarpEngine
         uint32_t depthW = 0;
         uint32_t depthH = 0;
         bool needsExtract = false;
+        bool extracted = false;
         bool fromUpscaler = false;
         bool valid = false;
     };
@@ -211,8 +212,9 @@ class FrameWarpEngine
                              int32_t dConsumedX, int32_t dConsumedY, int32_t dArrivedX, int32_t dArrivedY,
                              uint64_t dtUs);
     bool waitForGpuFence(uint64_t targetFence, uint32_t timeoutMs);
+    void markDeviceLost(const char* message);
     void completePendingLatencySample(bool waitedOnPreviousFence);
-    void dispatchDepthExtractPass(uint32_t presentSlotIdx, int depthSlot);
+    bool dispatchDepthExtractPass(uint32_t presentSlotIdx, int depthSlot);
     bool dispatchHudCoverPass(uint32_t presentSlotIdx, uint32_t width, uint32_t height, uint32_t bbComparableFmt,
                               uint32_t targetFrameId, uint32_t snapSlot, bool hostFgActive,
                               const FgPresentPhase& fgPhase, ID3D12Resource*& outColourForWarp,
@@ -418,6 +420,8 @@ class FrameWarpEngine
     uint32_t temporalHudH_ = 0;
     uint32_t temporalHudFormat_ = 0;
     uint32_t temporalHudPing_ = 0;
+    uint32_t prevBackbufferFrameId_ = 0;
+    bool hasPrevBackbufferFrameId_ = false;
     float turnLatencyEmaMs_ = 0.0f;
     float nativeLatencyEmaMs_ = 0.0f;
     struct PendingLatencySample
@@ -439,6 +443,7 @@ class FrameWarpEngine
     bool loggedMsaaDepth_ = false;
     bool loggedMsaaHudless_ = false;
     bool loggedMsaaMv_ = false;
+    bool deviceLost_ = false;
     std::atomic<bool> initialized_ { false };
 };
 

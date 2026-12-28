@@ -203,6 +203,12 @@ void FrameWarpEngine::retireResource(ID3D12Resource* res, uint64_t delayPresents
 void FrameWarpEngine::flushRetiredResources(bool forceAll)
 {
     const uint64_t completedFence = fence_ ? fence_->GetCompletedValue() : fenceValue_;
+    if (d3d12::isDeviceRemovedFence(completedFence))
+    {
+        markDeviceLost("D3D12 device removed (fence sentinel)");
+        if (!forceAll)
+            return;
+    }
     size_t write = 0;
     for (size_t i = 0; i < retiredResources_.size(); ++i)
     {
@@ -220,13 +226,29 @@ void FrameWarpEngine::flushRetiredResources(bool forceAll)
     retiredResources_.resize(write);
 }
 
+void FrameWarpEngine::markDeviceLost(const char* message)
+{
+    if (!deviceLost_)
+        logMessage(LogLevel::Error, message ? message : "D3D12 device lost");
+    deviceLost_ = true;
+    status_.ngxReady = false;
+    status_.pausedReason = WarpPauseReason::NgxUnavailable;
+    status_.statusText = message ? message : "D3D12 device lost";
+    pendingLatSample_.valid = false;
+    for (uint32_t i = 0; i < kPresentSlots; ++i)
+        slots_[i].mvProbePending = false;
+}
+
 bool FrameWarpEngine::waitForGpuFence(uint64_t targetFence, uint32_t timeoutMs)
 {
     if (!fence_ || !fenceEvent_ || targetFence == 0ull)
         return true;
     const UINT64 completed = fence_->GetCompletedValue();
-    if (completed == UINT64_MAX)
+    if (d3d12::isDeviceRemovedFence(completed))
+    {
+        markDeviceLost("D3D12 device removed (fence sentinel)");
         return false;
+    }
     if (completed >= targetFence)
         return true;
     ResetEvent(static_cast<HANDLE>(fenceEvent_));
@@ -467,6 +489,8 @@ bool FrameWarpEngine::ensureTextures(uint32_t width, uint32_t height, uint32_t d
     temporalHudH_ = 0;
     temporalHudFormat_ = 0;
     temporalHudPing_ = 0;
+    prevBackbufferFrameId_ = 0;
+    hasPrevBackbufferFrameId_ = false;
     temporalHud_.reset();
     edgeBlurW_ = 0;
     edgeBlurH_ = 0;
@@ -573,6 +597,8 @@ bool FrameWarpEngine::ensureTemporalHudTextures(uint32_t width, uint32_t height,
     temporalHudH_ = 0;
     temporalHudFormat_ = 0;
     temporalHudPing_ = 0;
+    prevBackbufferFrameId_ = 0;
+    hasPrevBackbufferFrameId_ = false;
     temporalHud_.reset();
 
     const DXGI_FORMAT texFmt = d3d12::makeReadableColorFormat(static_cast<DXGI_FORMAT>(dxgiFormat));
@@ -1108,6 +1134,7 @@ bool FrameWarpEngine::snapshotDepthOnCmdList(ID3D12GraphicsCommandList* cmdList,
     entry.depthW = (srcW != 0u) ? srcW : width;
     entry.depthH = (srcH != 0u) ? srcH : height;
     entry.fromUpscaler = isUpscaler;
+    entry.extracted = !isPacked;
     entry.valid = true;
     if (!isUpscaler)
         lastDepthSlot_ = static_cast<int>(slot);
@@ -1147,7 +1174,17 @@ void FrameWarpEngine::snapshotHudlessOnCmdList(ID3D12GraphicsCommandList* cmdLis
     if (transitionSrc)
         d3d12::pushTransition(cmdList, src, origState, D3D12_RESOURCE_STATE_COPY_SOURCE);
 
-    cmdList->CopyResource(entry.tex, src);
+    D3D12_TEXTURE_COPY_LOCATION dstLoc {};
+    dstLoc.pResource = entry.tex;
+    dstLoc.Type = D3D12_TEXTURE_COPY_TYPE_SUBRESOURCE_INDEX;
+    dstLoc.SubresourceIndex = 0;
+
+    D3D12_TEXTURE_COPY_LOCATION srcLoc {};
+    srcLoc.pResource = src;
+    srcLoc.Type = D3D12_TEXTURE_COPY_TYPE_SUBRESOURCE_INDEX;
+    srcLoc.SubresourceIndex = 0;
+
+    cmdList->CopyTextureRegion(&dstLoc, 0, 0, 0, &srcLoc, nullptr);
 
     if (transitionSrc)
         d3d12::pushTransition(cmdList, src, D3D12_RESOURCE_STATE_COPY_SOURCE, origState);
@@ -1275,6 +1312,8 @@ void FrameWarpEngine::releaseD3D12Resources()
     temporalHudH_ = 0;
     temporalHudFormat_ = 0;
     temporalHudPing_ = 0;
+    prevBackbufferFrameId_ = 0;
+    hasPrevBackbufferFrameId_ = false;
     lastDepthSlot_ = -1;
     lastHudlessSlot_ = -1;
     lastUpscalerDepthSlot_ = -1;
