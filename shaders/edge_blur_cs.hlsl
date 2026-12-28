@@ -68,6 +68,13 @@ float coverSample(float2 uv)
     return CoverTex.SampleLevel(LinearClamp, uv, 0.0f).a;
 }
 
+float perceptualLuma(float3 rgb)
+{
+    // Scale-invariant compressed Rec.709 luminance works consistently across SDR, PQ, and scRGB.
+    const float y = max(0.0f, dot(rgb, float3(0.2126f, 0.7152f, 0.0722f)));
+    return y / (1.0f + y);
+}
+
 [numthreads(8, 8, 1)]
 void main(uint3 dtid : SV_DispatchThreadID)
 {
@@ -94,6 +101,10 @@ void main(uint3 dtid : SV_DispatchThreadID)
             {
                 const float2 centre =
                     clamp((back.xy / back.w * float2(0.5f, -0.5f) + 0.5f) * size, float2(0.5f, 0.5f), size - 0.5f);
+                const float2 centreUv = centre / size;
+                const bool hasRef = (coverSample(centreUv) <= 0.001f && maskSample(centreUv) < 0.05f);
+                const float refLuma = hasRef ? perceptualLuma(PictureTex.SampleLevel(LinearClamp, centreUv, 0.0f).rgb)
+                                             : 0.0f;
                 const float2 delta = centre - at;
                 const float dLen = max(length(delta), 1.0f);
                 const float2 span = delta * min(0.2f * Strength, 32.0f / dLen);
@@ -105,12 +116,19 @@ void main(uint3 dtid : SV_DispatchThreadID)
                     const float2 q = centre + span * ((float(i) + 0.5f) * 0.25f - 1.0f);
                     const bool inBounds = all(q >= float2(0.0f, 0.0f)) && all(q < size);
                     const float2 uv = saturate(q / size);
-                    const float w = (inBounds && coverSample(uv) <= 0.001f && maskSample(uv) < 0.05f) ? 1.0f : 0.0f;
-                    sum += PictureTex.SampleLevel(LinearClamp, uv, 0.0f).rgb * w;
+                    const bool validTap = inBounds && coverSample(uv) <= 0.001f && maskSample(uv) < 0.05f;
+                    const float3 tapCol = PictureTex.SampleLevel(LinearClamp, uv, 0.0f).rgb;
+                    float w = 0.0f;
+                    if (validTap)
+                    {
+                        const float dl = perceptualLuma(tapCol) - refLuma;
+                        w = hasRef ? max(exp(-32.0f * dl * dl), 1e-4f) : 1.0f;
+                    }
+                    sum += tapCol * w;
                     weight += w;
                 }
 
-                [branch] if (weight == 0.0f)
+                [branch] if (weight <= 1e-5f)
                 {
                     const float2 qFallback = clamp(centre + 2.0f * delta / dLen, float2(0.5f, 0.5f), size - 0.5f);
                     const float2 uvFallback = qFallback / size;
@@ -121,7 +139,7 @@ void main(uint3 dtid : SV_DispatchThreadID)
                     }
                 }
 
-                if (weight > 0.0f)
+                if (weight > 1e-5f)
                     result = sum / weight;
             }
         }
