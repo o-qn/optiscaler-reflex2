@@ -4,6 +4,8 @@
 
 #include "reflex2/framewarp_engine.h"
 
+#include <cmath>
+#include <cstddef>
 #include <cstdint>
 #include <d3d12.h>
 
@@ -64,6 +66,80 @@ inline void pushTransition(ID3D12GraphicsCommandList* cmdList, ID3D12Resource* r
                            D3D12_RESOURCE_STATES after)
 {
     pushTransitionSubresource(cmdList, res, D3D12_RESOURCE_BARRIER_ALL_SUBRESOURCES, before, after);
+}
+
+// Lightweight stack-allocated batch for consecutive independent D3D12 barriers.
+// Always call flush(cmdList) before any Dispatch, Copy*, or EvaluateFeature that depends on them,
+// and never queue two transitions for the same (resource, subresource) in one batch.
+template <size_t N = 16> class BarrierBatch
+{
+  public:
+    static_assert(N > 0, "BarrierBatch capacity must be positive");
+
+    void transitionSubresource(ID3D12GraphicsCommandList* cmdList, ID3D12Resource* res, UINT subresource,
+                               D3D12_RESOURCE_STATES before, D3D12_RESOURCE_STATES after)
+    {
+        if (!cmdList || !res || before == after)
+            return;
+        if (count_ == N)
+            flush(cmdList);
+        D3D12_RESOURCE_BARRIER& b = barriers_[count_++];
+        b = {};
+        b.Type = D3D12_RESOURCE_BARRIER_TYPE_TRANSITION;
+        b.Flags = D3D12_RESOURCE_BARRIER_FLAG_NONE;
+        b.Transition.pResource = res;
+        b.Transition.Subresource = subresource;
+        b.Transition.StateBefore = before;
+        b.Transition.StateAfter = after;
+    }
+
+    void transition(ID3D12GraphicsCommandList* cmdList, ID3D12Resource* res, D3D12_RESOURCE_STATES before,
+                    D3D12_RESOURCE_STATES after)
+    {
+        transitionSubresource(cmdList, res, D3D12_RESOURCE_BARRIER_ALL_SUBRESOURCES, before, after);
+    }
+
+    void uav(ID3D12GraphicsCommandList* cmdList, ID3D12Resource* res)
+    {
+        if (!cmdList || !res)
+            return;
+        if (count_ == N)
+            flush(cmdList);
+        D3D12_RESOURCE_BARRIER& b = barriers_[count_++];
+        b = {};
+        b.Type = D3D12_RESOURCE_BARRIER_TYPE_UAV;
+        b.Flags = D3D12_RESOURCE_BARRIER_FLAG_NONE;
+        b.UAV.pResource = res;
+    }
+
+    void flush(ID3D12GraphicsCommandList* cmdList)
+    {
+        if (count_ == 0 || !cmdList)
+        {
+            count_ = 0;
+            return;
+        }
+        cmdList->ResourceBarrier(static_cast<UINT>(count_), barriers_);
+        count_ = 0;
+    }
+
+    size_t pending() const { return count_; }
+    bool empty() const { return count_ == 0; }
+
+  private:
+    D3D12_RESOURCE_BARRIER barriers_[N] {};
+    size_t count_ = 0;
+};
+
+inline bool tryComputeGpuDurationMs(uint64_t startTick, uint64_t endTick, uint64_t freqHz, double& outMs)
+{
+    if (freqHz == 0ull || freqHz == UINT64_MAX || endTick <= startTick)
+        return false;
+    const double ms = (static_cast<double>(endTick - startTick) * 1000.0) / static_cast<double>(freqHz);
+    if (!std::isfinite(ms) || ms < 0.0 || ms > 200.0)
+        return false;
+    outMs = ms;
+    return true;
 }
 
 inline D3D12_HEAP_PROPERTIES makeHeapProps(D3D12_HEAP_TYPE type)
