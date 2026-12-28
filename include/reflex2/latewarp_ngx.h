@@ -63,6 +63,7 @@ struct LatewarpInputs
 
     uint32_t width = 0;
     uint32_t height = 0;
+    uint32_t dxgiFormat = 0;
     uint32_t depthWidth = 0;
     uint32_t depthHeight = 0;
     uint32_t maskWidth = 0;
@@ -94,11 +95,13 @@ class LatewarpSession
     uint32_t lastResult() const { return lastResult_; }
     uint32_t outputWidth() const { return width_; }
     uint32_t outputHeight() const { return height_; }
+    uint32_t outputFormat() const { return format_; }
     const std::string& status() const { return status_; }
 
   private:
     bool checkResult(uint32_t result, const char* what);
     void setSubrect(const char* key, uint32_t w, uint32_t h);
+    void clearParamPointers();
 
     NgxD3D12Callbacks callbacks_ {};
     ID3D12Device* device_ = nullptr;
@@ -107,12 +110,15 @@ class LatewarpSession
 
     uint32_t width_ = 0;
     uint32_t height_ = 0;
+    uint32_t format_ = 0;
     uint32_t frameId_ = 0;
     uint32_t lastResult_ = 0;
     uint32_t consecutiveCreateFailures_ = 0;
+    uint32_t consecutiveEvalFailures_ = 0;
     uint32_t createRetryDelayFrames_ = 0;
     uint32_t lastFailedWidth_ = 0;
     uint32_t lastFailedHeight_ = 0;
+    uint32_t lastFailedFormat_ = 0;
     bool everCreated_ = false;
     bool tried_ = false;
     bool supported_ = false;

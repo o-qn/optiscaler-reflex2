@@ -14,10 +14,15 @@ namespace reflex2
 
 void FrameWarpEngine::processCompletedMvProbes()
 {
-    if (!fence_)
+    if (!fence_ || deviceLost_)
         return;
 
     const uint64_t completed = fence_->GetCompletedValue();
+    if (d3d12::isDeviceRemovedFence(completed))
+    {
+        markDeviceLost("D3D12 device removed (fence sentinel)");
+        return;
+    }
     for (uint32_t i = 0; i < kPresentSlots; ++i)
     {
         FrameSlot& s = slots_[i];
@@ -43,14 +48,14 @@ void FrameWarpEngine::processCompletedMvProbes()
     }
 }
 
-void FrameWarpEngine::dispatchDepthExtractPass(uint32_t presentSlotIdx, int depthSlot)
+bool FrameWarpEngine::dispatchDepthExtractPass(uint32_t presentSlotIdx, int depthSlot)
 {
     if (depthSlot < 0 || !depthExtractPso_ || !depthExtractRootSig_ || !auxHeap_)
-        return;
+        return false;
 
     const DepthSnapshot& d = depthRing_[depthSlot];
-    if (!d.needsExtract || !d.rawTex || !d.tex || d.rawSrvFormat == 0u)
-        return;
+    if (!d.needsExtract || d.extracted || !d.rawTex || !d.tex || d.rawSrvFormat == 0u)
+        return false;
 
     D3D12_CPU_DESCRIPTOR_HANDLE cpu {};
     D3D12_GPU_DESCRIPTOR_HANDLE gpu {};
@@ -72,6 +77,7 @@ void FrameWarpEngine::dispatchDepthExtractPass(uint32_t presentSlotIdx, int dept
     cmdList_->Dispatch((d.width + 7u) / 8u, (d.height + 7u) / 8u, 1u);
     d3d12::pushTransition(cmdList_, d.tex, D3D12_RESOURCE_STATE_UNORDERED_ACCESS,
                           D3D12_RESOURCE_STATE_NON_PIXEL_SHADER_RESOURCE);
+    return true;
 }
 
 bool FrameWarpEngine::dispatchHudCoverPass(uint32_t presentSlotIdx, uint32_t width, uint32_t height,
@@ -107,12 +113,15 @@ bool FrameWarpEngine::dispatchHudCoverPass(uint32_t presentSlotIdx, uint32_t wid
     }
 
     // Fallback for eValidUntilPresent HUD-less tags in 1x mode when no snapshot was taken earlier.
+    // Skip Present-time live copies unless the tracked state is guaranteed safe (COMMON / COPY_SOURCE).
     if (!validHudSlot && taggedHudless_ && hasTaggedHudlessFrameId_ && taggedHudlessFrameId_ == targetFrameId &&
-        taggedHudlessLifecycle_ == d3d12::kResourceLifecycleValidUntilPresent)
+        taggedHudlessLifecycle_ == d3d12::kResourceLifecycleValidUntilPresent &&
+        d3d12::isSafeLiveCopyState(taggedHudlessState_))
     {
         const D3D12_RESOURCE_DESC hlDesc = taggedHudless_->GetDesc();
         const DXGI_FORMAT hlComparableFmt = d3d12::makeReadableColorFormat(hlDesc.Format);
-        if (static_cast<uint32_t>(hlDesc.Width) == width && hlDesc.Height == height && hlComparableFmt == bbFmt)
+        if (hlDesc.Dimension == D3D12_RESOURCE_DIMENSION_TEXTURE2D && hlDesc.SampleDesc.Count == 1 &&
+            static_cast<uint32_t>(hlDesc.Width) == width && hlDesc.Height == height && hlComparableFmt == bbFmt)
         {
             snapshotHudlessOnCmdList(cmdList_, targetFrameId, taggedHudless_, taggedHudlessState_);
             hudSlot = static_cast<int>(targetFrameId % kSnapshotSlots);
@@ -188,7 +197,10 @@ void FrameWarpEngine::dispatchNoWarpMaskPass(uint32_t presentSlotIdx, uint32_t w
 
     const bool steady1x = !hostFgActive && !fgPhase.isGenerated && fgPhase.multiplier == 1u && fgPhase.isSteady;
     if (!steady1x || !config_.autoStaticHud)
+    {
         temporalHud_.reset();
+        hasPrevBackbufferFrameId_ = false;
+    }
 
     FrameSlot& slot = slots_[presentSlotIdx];
     const bool canAutoStaticHud = config_.autoStaticHud && !useHudPairThisFrame && steady1x && temporalHudUpdatePso_ &&
@@ -198,6 +210,11 @@ void FrameWarpEngine::dispatchNoWarpMaskPass(uint32_t presentSlotIdx, uint32_t w
                                   ensureGunMaskTexture(width, height);
     if (canAutoStaticHud)
     {
+        if (!hasPrevBackbufferFrameId_ || targetFrameId < prevBackbufferFrameId_ ||
+            (targetFrameId - prevBackbufferFrameId_) > TemporalHudTracker::kMaxFrameGap)
+        {
+            temporalHud_.reset();
+        }
         float temporalMatPayload[32] {};
         TemporalHudStep hudStep {};
         if (useUniversalPath)
@@ -274,9 +291,9 @@ void FrameWarpEngine::dispatchNoWarpMaskPass(uint32_t presentSlotIdx, uint32_t w
         const bool readableDepth =
             depthMatchesFrame && (depthRing_[depthSlot].format == static_cast<uint32_t>(DXGI_FORMAT_R32_FLOAT) ||
                                   depthRing_[depthSlot].format == static_cast<uint32_t>(DXGI_FORMAT_R16_UNORM));
-        const bool wantGunMask = readableDepth && config_.gunMaskDistanceMeters > 0.01f &&
-                                 std::fabs(sourceCam.viewToClip.m[11] - 1.0f) < 1e-3f &&
-                                 std::fabs(sourceCam.viewToClip.m[14]) > 1e-6f;
+        const bool wantGunMask =
+            readableDepth && config_.gunMaskDistanceMeters > 0.01f && depthInverted == sourceCam.depthInverted &&
+            std::fabs(sourceCam.viewToClip.m[11] - 1.0f) < 1e-3f && std::fabs(sourceCam.viewToClip.m[14]) > 1e-6f;
         const float nearestDepth =
             wantGunMask ? (sourceCam.viewToClip.m[10] + sourceCam.viewToClip.m[14] / config_.gunMaskDistanceMeters)
                         : 0.0f;
@@ -340,8 +357,8 @@ void FrameWarpEngine::dispatchNoWarpMaskPass(uint32_t presentSlotIdx, uint32_t w
         return;
     }
 
-    if (config_.gunMaskDistanceMeters > 0.01f && !hostFgActive && !fgPhase.isGenerated && fgPhase.multiplier == 1u &&
-        depthSlot >= 0 &&
+    if (config_.gunMaskDistanceMeters > 0.01f && depthInverted == sourceCam.depthInverted && !hostFgActive &&
+        !fgPhase.isGenerated && fgPhase.multiplier == 1u && depthSlot >= 0 &&
         (depthRing_[depthSlot].frameId == targetFrameId ||
          (!streamlineDepthFresh && depthSlot == lastUpscalerDepthSlot_)) &&
         gunMaskPso_ && gunMaskRootSig_ && auxHeap_ && std::fabs(sourceCam.viewToClip.m[11] - 1.0f) < 1e-3f &&
@@ -352,6 +369,8 @@ void FrameWarpEngine::dispatchNoWarpMaskPass(uint32_t presentSlotIdx, uint32_t w
              d.format == static_cast<uint32_t>(DXGI_FORMAT_R16_UNORM)) &&
             ensureGunMaskTexture(d.width, d.height))
         {
+            const uint32_t dispatchW = (depthW > 0u && depthW <= d.width) ? depthW : d.width;
+            const uint32_t dispatchH = (depthH > 0u && depthH <= d.height) ? depthH : d.height;
             D3D12_CPU_DESCRIPTOR_HANDLE maskCpu {};
             D3D12_GPU_DESCRIPTOR_HANDLE maskGpu {};
             UINT descInc = 0;
@@ -372,20 +391,20 @@ void FrameWarpEngine::dispatchNoWarpMaskPass(uint32_t presentSlotIdx, uint32_t w
             cmdList_->SetPipelineState(gunMaskPso_);
 
             uint32_t maskConsts[4] {};
-            maskConsts[0] = d.width;
-            maskConsts[1] = d.height;
+            maskConsts[0] = dispatchW;
+            maskConsts[1] = dispatchH;
             std::memcpy(&maskConsts[2], &nearestDepth, sizeof(float));
             const float invFlag = depthInverted ? 1.0f : 0.0f;
             std::memcpy(&maskConsts[3], &invFlag, sizeof(float));
             cmdList_->SetComputeRoot32BitConstants(0, 4, maskConsts, 0);
             cmdList_->SetComputeRootDescriptorTable(1, maskGpu);
-            cmdList_->Dispatch((d.width + 7u) / 8u, (d.height + 7u) / 8u, 1u);
+            cmdList_->Dispatch((dispatchW + 7u) / 8u, (dispatchH + 7u) / 8u, 1u);
 
             d3d12::pushTransition(cmdList_, noWarpMaskTex_, D3D12_RESOURCE_STATE_UNORDERED_ACCESS,
                                   D3D12_RESOURCE_STATE_NON_PIXEL_SHADER_RESOURCE);
             outMask = noWarpMaskTex_;
-            outMaskW = depthW ? depthW : d.width;
-            outMaskH = depthH ? depthH : d.height;
+            outMaskW = dispatchW;
+            outMaskH = dispatchH;
             status_.gunMaskActive = true;
         }
     }
@@ -430,7 +449,7 @@ void FrameWarpEngine::dispatchCharacterMaskPass(uint32_t presentSlotIdx, uint32_
     CameraConstants prevCam {};
     CameraConstants curCam {};
     if (charMvSlot >= 0 && mvRing_[charMvSlot].valid && mvRing_[charMvSlot].tex &&
-        cameraTracker_.findCameraPair(targetFrameId, prevCam, curCam))
+        mvRing_[charMvSlot].frameId == targetFrameId && cameraTracker_.findCameraPair(targetFrameId, prevCam, curCam))
     {
         const Mat4 curW2V = math::buildWorldToView(zeroPos, curCam.right, curCam.up, curCam.fwd);
         const Vec3 prevPosRel = math::vec3Sub(prevCam.pos, curCam.pos);
@@ -530,6 +549,7 @@ bool FrameWarpEngine::dispatchMvProbePass(uint32_t presentSlotIdx, int depthSlot
 
     const MvSnapshot& mvSnap = mvRing_[mvSlot];
     const bool probeHasDepth = (depthSlot == mvSlot) && depthRing_[mvSlot].valid && depthRing_[mvSlot].tex != nullptr &&
+                               depthRing_[mvSlot].frameId == mvSnap.frameId &&
                                (depthRing_[mvSlot].format == static_cast<uint32_t>(DXGI_FORMAT_R32_FLOAT) ||
                                 depthRing_[mvSlot].format == static_cast<uint32_t>(DXGI_FORMAT_R16_UNORM));
     const float hasDepthFlag = probeHasDepth ? 1.0f : 0.0f;

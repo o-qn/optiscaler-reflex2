@@ -11,6 +11,7 @@ namespace
 {
 
 constexpr uint32_t kNgxSuccess = 0x1u;
+constexpr uint32_t kMaxConsecutiveEvalFailures = 3u;
 
 bool ngxSucceeded(uint32_t r) { return (r & 0xF0000000u) != 0xB0000000u && r >= kNgxSuccess; }
 
@@ -47,6 +48,24 @@ void LatewarpSession::setSubrect(const char* key, uint32_t w, uint32_t h)
     callbacks_.setUInt(callbacks_.userContext, params_, name, w);
     std::snprintf(name, sizeof(name), "%s.Subrect.Height", key);
     callbacks_.setUInt(callbacks_.userContext, params_, name, h);
+}
+
+void LatewarpSession::clearParamPointers()
+{
+    if (!params_)
+        return;
+    callbacks_.setResource(callbacks_.userContext, params_, "Latewarp.Backbuffer", nullptr);
+    callbacks_.setResource(callbacks_.userContext, params_, "Latewarp.HudlessColor", nullptr);
+    callbacks_.setResource(callbacks_.userContext, params_, "Latewarp.UIColorAlpha", nullptr);
+    callbacks_.setResource(callbacks_.userContext, params_, "Depth", nullptr);
+    callbacks_.setResource(callbacks_.userContext, params_, "MotionVectors", nullptr);
+    callbacks_.setResource(callbacks_.userContext, params_, "Latewarp.NoWarpMask", nullptr);
+    callbacks_.setResource(callbacks_.userContext, params_, "Output", nullptr);
+    callbacks_.setVoidPtr(callbacks_.userContext, params_, "Latewarp.MatrixBuffer", nullptr);
+    callbacks_.setVoidPtr(callbacks_.userContext, params_, "Latewarp.WorldToViewMatrix", nullptr);
+    callbacks_.setVoidPtr(callbacks_.userContext, params_, "Latewarp.ViewToClipMatrix", nullptr);
+    callbacks_.setVoidPtr(callbacks_.userContext, params_, "Latewarp.PrevRenderedWorldToViewMatrix", nullptr);
+    callbacks_.setVoidPtr(callbacks_.userContext, params_, "Latewarp.PrevRenderedViewToClipMatrix", nullptr);
 }
 
 bool LatewarpSession::init(ID3D12Device* device, const NgxD3D12Callbacks& callbacks, const std::wstring& featureDir,
@@ -111,6 +130,7 @@ void LatewarpSession::releaseFeature()
     }
     width_ = 0;
     height_ = 0;
+    format_ = 0;
 }
 
 void LatewarpSession::shutdown()
@@ -124,9 +144,11 @@ void LatewarpSession::shutdown()
     // Intentionally never shuts down the host's NGX runtime so Streamline / DLSS features stay intact.
     device_ = nullptr;
     consecutiveCreateFailures_ = 0;
+    consecutiveEvalFailures_ = 0;
     createRetryDelayFrames_ = 0;
     lastFailedWidth_ = 0;
     lastFailedHeight_ = 0;
+    lastFailedFormat_ = 0;
     everCreated_ = false;
     supported_ = false;
     tried_ = false;
@@ -145,15 +167,17 @@ bool LatewarpSession::evaluate(ID3D12GraphicsCommandList* cmdList, const Latewar
         return false;
     }
 
-    if (!feature_ || width_ != in.width || height_ != in.height)
+    if (!feature_ || width_ != in.width || height_ != in.height || format_ != in.dxgiFormat)
     {
-        if (!feature_ && createRetryDelayFrames_ > 0u && in.width == lastFailedWidth_ && in.height == lastFailedHeight_)
+        if (!feature_ && createRetryDelayFrames_ > 0u && in.width == lastFailedWidth_ &&
+            in.height == lastFailedHeight_ && in.dxgiFormat == lastFailedFormat_)
         {
             --createRetryDelayFrames_;
             return false;
         }
 
         releaseFeature();
+        clearParamPointers();
         callbacks_.setUInt(callbacks_.userContext, params_, "Latewarp.Output.Width", in.width);
         callbacks_.setUInt(callbacks_.userContext, params_, "Latewarp.Output.Height", in.height);
         const uint32_t createRes =
@@ -175,16 +199,19 @@ bool LatewarpSession::evaluate(ID3D12GraphicsCommandList* cmdList, const Latewar
                 createRetryDelayFrames_ = (backoff > 60u) ? 60u : backoff;
                 lastFailedWidth_ = in.width;
                 lastFailedHeight_ = in.height;
+                lastFailedFormat_ = in.dxgiFormat;
             }
             return false;
         }
         width_ = in.width;
         height_ = in.height;
+        format_ = in.dxgiFormat;
         everCreated_ = true;
-        consecutiveCreateFailures_ = 0;
+        consecutiveEvalFailures_ = 0;
         createRetryDelayFrames_ = 0;
         lastFailedWidth_ = 0;
         lastFailedHeight_ = 0;
+        lastFailedFormat_ = 0;
     }
 
     const bool hasHudPair = (in.backbuffer != nullptr && in.uiColorAlpha != nullptr);
@@ -228,8 +255,35 @@ bool LatewarpSession::evaluate(ID3D12GraphicsCommandList* cmdList, const Latewar
 
     const uint32_t evalRes = callbacks_.evaluateFeature(callbacks_.userContext, cmdList, feature_, params_);
     if (!checkResult(evalRes, "evaluate Latewarp feature"))
+    {
+        if (!isPermanentCapabilityError(evalRes))
+        {
+            ++consecutiveEvalFailures_;
+            if (consecutiveEvalFailures_ >= kMaxConsecutiveEvalFailures)
+            {
+                const uint32_t failW = in.width;
+                const uint32_t failH = in.height;
+                const uint32_t failFmt = in.dxgiFormat;
+                releaseFeature();
+                consecutiveEvalFailures_ = 0;
+                ++consecutiveCreateFailures_;
+                const uint32_t shift = (consecutiveCreateFailures_ > 6u) ? 6u : (consecutiveCreateFailures_ - 1u);
+                const uint32_t backoff = 1u << shift;
+                createRetryDelayFrames_ = (backoff > 60u) ? 60u : backoff;
+                lastFailedWidth_ = failW;
+                lastFailedHeight_ = failH;
+                lastFailedFormat_ = failFmt;
+            }
+        }
+        else
+        {
+            consecutiveEvalFailures_ = 0;
+        }
         return false;
+    }
 
+    consecutiveCreateFailures_ = 0;
+    consecutiveEvalFailures_ = 0;
     status_ = "active";
     return true;
 }
