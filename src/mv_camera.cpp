@@ -17,6 +17,235 @@ constexpr size_t kGridDim = 8u;
 constexpr size_t kGridCount = kGridDim * kGridDim;
 constexpr size_t kMinSamples = 12u;
 
+struct Vec3d
+{
+    double x = 0.0;
+    double y = 0.0;
+    double z = 0.0;
+};
+
+struct Mat3d
+{
+    double m[3][3] {};
+};
+
+struct RayPair
+{
+    Vec3d cur {};
+    Vec3d prev {};
+};
+
+Vec3d vec3dCross(const Vec3d& a, const Vec3d& b)
+{
+    return { a.y * b.z - a.z * b.y, a.z * b.x - a.x * b.z, a.x * b.y - a.y * b.x };
+}
+
+double vec3dDot(const Vec3d& a, const Vec3d& b) { return a.x * b.x + a.y * b.y + a.z * b.z; }
+
+double vec3dLength(const Vec3d& v) { return std::sqrt(vec3dDot(v, v)); }
+
+Vec3d vec3dNormalize(const Vec3d& v)
+{
+    const double len = vec3dLength(v);
+    if (len <= 1e-12)
+        return {};
+    const double inv = 1.0 / len;
+    return { v.x * inv, v.y * inv, v.z * inv };
+}
+
+Vec3d mat3dMulVec(const Mat3d& r, const Vec3d& v)
+{
+    return { r.m[0][0] * v.x + r.m[0][1] * v.y + r.m[0][2] * v.z, r.m[1][0] * v.x + r.m[1][1] * v.y + r.m[1][2] * v.z,
+             r.m[2][0] * v.x + r.m[2][1] * v.y + r.m[2][2] * v.z };
+}
+
+Mat3d mat3dMul(const Mat3d& a, const Mat3d& b)
+{
+    Mat3d out {};
+    for (int i = 0; i < 3; ++i)
+    {
+        for (int j = 0; j < 3; ++j)
+            out.m[i][j] = a.m[i][0] * b.m[0][j] + a.m[i][1] * b.m[1][j] + a.m[i][2] * b.m[2][j];
+    }
+    return out;
+}
+
+Mat3d so3Exp(const Vec3d& omega)
+{
+    const double angle = vec3dLength(omega);
+    if (angle < 1e-12)
+    {
+        Mat3d id {};
+        id.m[0][0] = 1.0;
+        id.m[1][1] = 1.0;
+        id.m[2][2] = 1.0;
+        return id;
+    }
+
+    const Vec3d k = { omega.x / angle, omega.y / angle, omega.z / angle };
+    const double s = std::sin(angle);
+    const double c = std::cos(angle);
+    const double oneMinusC = 1.0 - c;
+
+    const double kk[3][3] = {
+        { -k.z * k.z - k.y * k.y, k.x * k.y, k.x * k.z },
+        { k.y * k.x, -k.z * k.z - k.x * k.x, k.y * k.z },
+        { k.z * k.x, k.z * k.y, -k.y * k.y - k.x * k.x },
+    };
+    const double sk[3][3] = {
+        { 0.0, -k.z, k.y },
+        { k.z, 0.0, -k.x },
+        { -k.y, k.x, 0.0 },
+    };
+
+    Mat3d r {};
+    for (int i = 0; i < 3; ++i)
+    {
+        for (int j = 0; j < 3; ++j)
+            r.m[i][j] = ((i == j) ? 1.0 : 0.0) + s * sk[i][j] + oneMinusC * kk[i][j];
+    }
+    return r;
+}
+
+Mat3d orthonormalizeRows(const Mat3d& r)
+{
+    Vec3d row0 = vec3dNormalize({ r.m[0][0], r.m[0][1], r.m[0][2] });
+    Vec3d row1 = { r.m[1][0], r.m[1][1], r.m[1][2] };
+    const double d01 = vec3dDot(row0, row1);
+    row1 = vec3dNormalize({ row1.x - d01 * row0.x, row1.y - d01 * row0.y, row1.z - d01 * row0.z });
+    const Vec3d row2 = vec3dCross(row0, row1);
+
+    Mat3d out {};
+    out.m[0][0] = row0.x;
+    out.m[0][1] = row0.y;
+    out.m[0][2] = row0.z;
+    out.m[1][0] = row1.x;
+    out.m[1][1] = row1.y;
+    out.m[1][2] = row1.z;
+    out.m[2][0] = row2.x;
+    out.m[2][1] = row2.y;
+    out.m[2][2] = row2.z;
+    return out;
+}
+
+bool solve3x3(const double a[3][3], const double b[3], double x[3])
+{
+    double aug[3][4] {};
+    for (int i = 0; i < 3; ++i)
+    {
+        for (int j = 0; j < 3; ++j)
+            aug[i][j] = a[i][j];
+        aug[i][3] = b[i];
+    }
+
+    for (int col = 0; col < 3; ++col)
+    {
+        int pivot = col;
+        double maxAbs = std::fabs(aug[col][col]);
+        for (int row = col + 1; row < 3; ++row)
+        {
+            const double cand = std::fabs(aug[row][col]);
+            if (cand > maxAbs)
+            {
+                maxAbs = cand;
+                pivot = row;
+            }
+        }
+        if (maxAbs < 1e-12)
+            return false;
+
+        if (pivot != col)
+        {
+            for (int j = col; j < 4; ++j)
+                std::swap(aug[col][j], aug[pivot][j]);
+        }
+
+        const double invPivot = 1.0 / aug[col][col];
+        for (int j = col; j < 4; ++j)
+            aug[col][j] *= invPivot;
+
+        for (int row = 0; row < 3; ++row)
+        {
+            if (row == col)
+                continue;
+            const double factor = aug[row][col];
+            for (int j = col; j < 4; ++j)
+                aug[row][j] -= factor * aug[col][j];
+        }
+    }
+
+    x[0] = aug[0][3];
+    x[1] = aug[1][3];
+    x[2] = aug[2][3];
+    return std::isfinite(x[0]) && std::isfinite(x[1]) && std::isfinite(x[2]);
+}
+
+double rayAngularErrorRad(const Vec3d& a, const Vec3d& b)
+{
+    return std::atan2(vec3dLength(vec3dCross(a, b)), vec3dDot(a, b));
+}
+
+double rotationAngleDeg(const Mat3d& r)
+{
+    const Vec3d skew = { r.m[2][1] - r.m[1][2], r.m[0][2] - r.m[2][0], r.m[1][0] - r.m[0][1] };
+    const double trace = r.m[0][0] + r.m[1][1] + r.m[2][2];
+    const double angleRad = std::atan2(vec3dLength(skew), trace - 1.0);
+    return math::radToDeg(static_cast<float>(angleRad));
+}
+
+void refineSo3Step(const RayPair* rays, size_t rayCount, Mat3d& rot, double cauchySigmaRad, double maxAcceptRad)
+{
+    double h[3][3] {};
+    double g[3] {};
+    const double invSigma2 = (cauchySigmaRad > 0.0) ? (1.0 / (cauchySigmaRad * cauchySigmaRad)) : 0.0;
+
+    for (size_t i = 0; i < rayCount; ++i)
+    {
+        const Vec3d pred = mat3dMulVec(rot, rays[i].cur);
+        const double errRad = rayAngularErrorRad(pred, rays[i].prev);
+        if (maxAcceptRad > 0.0 && errRad > maxAcceptRad)
+            continue;
+
+        const double w = (invSigma2 > 0.0) ? (1.0 / (1.0 + errRad * errRad * invSigma2)) : 1.0;
+
+        // Left-multiplicative SO(3) tangent update: pred' = pred + delta x pred.
+        // J_i^T J_i = I - pred * pred^T, J_i^T (prev - pred) = pred x prev.
+        h[0][0] += w * (1.0 - pred.x * pred.x);
+        h[0][1] += w * (-pred.x * pred.y);
+        h[0][2] += w * (-pred.x * pred.z);
+        h[1][1] += w * (1.0 - pred.y * pred.y);
+        h[1][2] += w * (-pred.y * pred.z);
+        h[2][2] += w * (1.0 - pred.z * pred.z);
+
+        const Vec3d crossErr = vec3dCross(pred, rays[i].prev);
+        g[0] += w * crossErr.x;
+        g[1] += w * crossErr.y;
+        g[2] += w * crossErr.z;
+    }
+
+    h[1][0] = h[0][1];
+    h[2][0] = h[0][2];
+    h[2][1] = h[1][2];
+    h[0][0] += 1e-6;
+    h[1][1] += 1e-6;
+    h[2][2] += 1e-6;
+
+    double delta[3] {};
+    if (!solve3x3(h, g, delta))
+        return;
+
+    const double stepNorm = std::sqrt(delta[0] * delta[0] + delta[1] * delta[1] + delta[2] * delta[2]);
+    if (stepNorm > 0.5)
+    {
+        const double clampScale = 0.5 / stepNorm;
+        delta[0] *= clampScale;
+        delta[1] *= clampScale;
+        delta[2] *= clampScale;
+    }
+
+    rot = orthonormalizeRows(mat3dMul(so3Exp({ delta[0], delta[1], delta[2] }), rot));
+}
+
 float computeMedian(float* values, size_t count)
 {
     std::sort(values, values + count);
@@ -90,9 +319,10 @@ MvRotationEstimate estimateRotationFromMvGrid(const MvProbeSample samples[64], u
     const float invW = 2.0f / static_cast<float>(mvWidth);
     const float invH = 2.0f / static_cast<float>(mvHeight);
 
+    std::array<RayPair, kGridCount> rays {};
     std::array<float, kGridCount> yawSamples {};
     std::array<float, kGridCount> pitchSamples {};
-    size_t angleCount = 0;
+    size_t rayCount = 0;
 
     for (size_t i = 0; i < keepCount; ++i)
     {
@@ -105,44 +335,99 @@ MvRotationEstimate estimateRotationFromMvGrid(const MvProbeSample samples[64], u
         if (std::fabs(prevNdcX) > 2.5f || std::fabs(prevNdcY) > 2.5f)
             continue;
 
-        const float curX = ndcX / fx;
-        const float curY = ndcY / fy;
-        const float prevX = prevNdcX / fx;
-        const float prevY = prevNdcY / fy;
+        const double curX = static_cast<double>(ndcX) / static_cast<double>(fx);
+        const double curY = static_cast<double>(ndcY) / static_cast<double>(fy);
+        const double prevX = static_cast<double>(prevNdcX) / static_cast<double>(fx);
+        const double prevY = static_cast<double>(prevNdcY) / static_cast<double>(fy);
 
-        const float dYaw = math::radToDeg(std::atan2(prevX, 1.0f) - std::atan2(curX, 1.0f));
-        const float dPitch = math::radToDeg(std::atan2(prevY, 1.0f) - std::atan2(curY, 1.0f));
+        const float dYaw = math::radToDeg(static_cast<float>(std::atan2(prevX, 1.0) - std::atan2(curX, 1.0)));
+        const float dPitch = math::radToDeg(static_cast<float>(std::atan2(prevY, 1.0) - std::atan2(curY, 1.0)));
         if (!std::isfinite(dYaw) || !std::isfinite(dPitch))
             continue;
 
-        yawSamples[angleCount] = dYaw;
-        pitchSamples[angleCount] = dPitch;
-        ++angleCount;
+        rays[rayCount].cur = vec3dNormalize({ curX, curY, 1.0 });
+        rays[rayCount].prev = vec3dNormalize({ prevX, prevY, 1.0 });
+        yawSamples[rayCount] = dYaw;
+        pitchSamples[rayCount] = dPitch;
+        ++rayCount;
     }
 
-    if (angleCount < kMinSamples)
+    if (rayCount < kMinSamples)
         return result;
 
-    std::array<float, kGridCount> yawSorted = yawSamples;
-    std::array<float, kGridCount> pitchSorted = pitchSamples;
-    const float medYaw = computeMedian(yawSorted.data(), angleCount);
-    const float medPitch = computeMedian(pitchSorted.data(), angleCount);
+    // Seed SO(3) rotation from componentwise median 1D angles, then refine jointly in 3D via IRLS Gauss-Newton.
+    const float medYaw = computeMedian(yawSamples.data(), rayCount);
+    const float medPitch = computeMedian(pitchSamples.data(), rayCount);
 
-    const float yawTol = std::max(0.15f, 0.25f * std::fabs(medYaw));
-    const float pitchTol = std::max(0.15f, 0.25f * std::fabs(medPitch));
+    Vec3 initR {}, initU {}, initF {};
+    math::rotateCameraBasis({ 1.0f, 0.0f, 0.0f }, { 0.0f, 1.0f, 0.0f }, { 0.0f, 0.0f, 1.0f }, math::degToRad(-medYaw),
+                            math::degToRad(-medPitch), initR, initU, initF);
+    Mat3d rot {};
+    rot.m[0][0] = initR.x;
+    rot.m[0][1] = initR.y;
+    rot.m[0][2] = initR.z;
+    rot.m[1][0] = initU.x;
+    rot.m[1][1] = initU.y;
+    rot.m[1][2] = initU.z;
+    rot.m[2][0] = initF.x;
+    rot.m[2][1] = initF.y;
+    rot.m[2][2] = initF.z;
+
+    refineSo3Step(rays.data(), rayCount, rot, math::degToRad(1.2f), 0.0);
+    refineSo3Step(rays.data(), rayCount, rot, math::degToRad(0.35f), 0.0);
+    refineSo3Step(rays.data(), rayCount, rot, math::degToRad(0.20f), 0.0);
+
+    // Score 3D angular reprojection residuals with a tight tolerance so translational parallax is rejected.
+    const double rotDeg = rotationAngleDeg(rot);
+    const double tolRad = math::degToRad(std::max(0.15f, 0.05f * static_cast<float>(rotDeg)));
     size_t inliers = 0;
-    for (size_t i = 0; i < angleCount; ++i)
+    for (size_t i = 0; i < rayCount; ++i)
     {
-        if (std::fabs(yawSamples[i] - medYaw) <= yawTol && std::fabs(pitchSamples[i] - medPitch) <= pitchTol)
+        const Vec3d pred = mat3dMulVec(rot, rays[i].cur);
+        if (rayAngularErrorRad(pred, rays[i].prev) <= tolRad)
             ++inliers;
     }
 
-    if (inliers * 100u < angleCount * 55u)
+    if (inliers * 100u < rayCount * 55u)
         return result;
 
-    result.yawDeg = medYaw;
-    result.pitchDeg = medPitch;
-    result.usedSamples = static_cast<uint32_t>(inliers);
+    // One unweighted polish pass strictly over inliers to eliminate residual outlier bias.
+    if (inliers >= 3u)
+        refineSo3Step(rays.data(), rayCount, rot, 0.0, tolRad);
+
+    const double finalRotDeg = rotationAngleDeg(rot);
+    const double finalTolRad = math::degToRad(std::max(0.15f, 0.05f * static_cast<float>(finalRotDeg)));
+    size_t finalInliers = 0;
+    for (size_t i = 0; i < rayCount; ++i)
+    {
+        const Vec3d pred = mat3dMulVec(rot, rays[i].cur);
+        if (rayAngularErrorRad(pred, rays[i].prev) <= finalTolRad)
+            ++finalInliers;
+    }
+
+    if (finalInliers * 100u < rayCount * 55u)
+        return result;
+
+    const Vec3 prevR { static_cast<float>(rot.m[0][0]), static_cast<float>(rot.m[0][1]),
+                       static_cast<float>(rot.m[0][2]) };
+    const Vec3 prevU { static_cast<float>(rot.m[1][0]), static_cast<float>(rot.m[1][1]),
+                       static_cast<float>(rot.m[1][2]) };
+    const Vec3 prevF { static_cast<float>(rot.m[2][0]), static_cast<float>(rot.m[2][1]),
+                       static_cast<float>(rot.m[2][2]) };
+    const Vec3 worldUp { 0.0f, 1.0f, 0.0f };
+    float yawRad = 0.0f;
+    float pitchRad = 0.0f;
+    math::extractCameraDeltaAngles(prevR, prevU, prevF, { 1.0f, 0.0f, 0.0f }, { 0.0f, 1.0f, 0.0f },
+                                   { 0.0f, 0.0f, 1.0f }, yawRad, pitchRad, &worldUp);
+
+    const float yawDeg = math::radToDeg(yawRad);
+    const float pitchDeg = math::radToDeg(pitchRad);
+    if (!std::isfinite(yawDeg) || !std::isfinite(pitchDeg))
+        return result;
+
+    result.yawDeg = yawDeg;
+    result.pitchDeg = pitchDeg;
+    result.usedSamples = static_cast<uint32_t>(finalInliers);
     result.valid = true;
     return result;
 }
