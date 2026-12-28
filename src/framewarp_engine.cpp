@@ -79,10 +79,8 @@ void FrameWarpEngine::shutdown()
     hasPrevCalibCam_ = false;
     prevCalibTimestampUs_ = 0;
     hasSeenStreamlineCam_ = false;
-    lastStreamlineCamPresent_ = 0;
     lastStreamlineCamUs_ = 0;
     hasSeenStreamlineDepth_ = false;
-    lastStreamlineDepthPresent_ = 0;
     lastStreamlineDepthUs_ = 0;
     lastUpscalerDepthUs_ = 0;
     latestUpscalerCam_ = CameraConstants {};
@@ -349,7 +347,6 @@ void FrameWarpEngine::onStreamlineConstants(const CameraConstants& cam)
 
     std::scoped_lock lock(stateMutex_);
     hasSeenStreamlineCam_ = true;
-    lastStreamlineCamPresent_ = presentCount_;
     lastStreamlineCamUs_ = stamped.timestampUs;
     if (hasPrevCalibCam_ && stamped.frameId == prevCalibCam_.frameId + 1u)
     {
@@ -465,9 +462,11 @@ void FrameWarpEngine::onUpscalerInputs(const UpscalerFrameInputs& in, ID3D12Grap
 
     const uint64_t nowUs = RawMouseInput::nowUs();
     const bool streamlineCamFresh = isTimestampFreshUs(hasSeenStreamlineCam_, lastStreamlineCamUs_, nowUs);
+    const bool streamlineMarkersFresh = isTimestampFreshUs(hasPresentingFrameId_, lastPresentStartUs_, nowUs);
     const bool streamlineDepthFresh = isTimestampFreshUs(hasSeenStreamlineDepth_, lastStreamlineDepthUs_, nowUs);
-    const bool needCameraAndMv = (config_.cameraSource == CameraSourceMode::Universal) ||
-                                 (config_.cameraSource == CameraSourceMode::Auto && !streamlineCamFresh);
+    const bool needCameraAndMv =
+        (config_.cameraSource == CameraSourceMode::Universal) ||
+        (config_.cameraSource == CameraSourceMode::Auto && !(streamlineCamFresh && streamlineMarkersFresh));
     const bool needDepth = (config_.cameraSource == CameraSourceMode::Universal) || !streamlineDepthFresh;
     const bool needMvOnly = !needCameraAndMv && config_.thirdPersonCharMask;
     if (!needCameraAndMv && !needDepth && !needMvOnly)
@@ -620,7 +619,6 @@ void FrameWarpEngine::onStreamlineResources(ID3D12Resource* depth, uint32_t dept
     if (depth)
     {
         hasSeenStreamlineDepth_ = true;
-        lastStreamlineDepthPresent_ = presentCount_;
         lastStreamlineDepthUs_ = RawMouseInput::nowUs();
         setTaggedResource(taggedDepth_, depth);
         taggedDepthW_ = depthW;
@@ -834,10 +832,11 @@ bool FrameWarpEngine::onBeforePresent(ID3D12CommandQueue* queue, ID3D12Resource*
     const bool upscalerDepthFresh = isTimestampFreshUs(lastUpscalerDepthSlot_ >= 0, lastUpscalerDepthUs_, presentNowUs);
     status_.hasPresentMarkers = streamlineMarkersFresh;
 
-    const bool useUniversalPath = (config_.cameraSource == CameraSourceMode::Universal) ||
-                                  (config_.cameraSource == CameraSourceMode::Auto &&
-                                   !shouldPreferStreamlineAuto(streamlineCamFresh, streamlineMarkersFresh,
-                                                               streamlineDepthFresh, latestUpscalerCam_.valid));
+    const bool useUniversalPath =
+        (config_.cameraSource == CameraSourceMode::Universal) ||
+        (config_.cameraSource == CameraSourceMode::Auto &&
+         !shouldPreferStreamlineAuto(streamlineCamFresh, streamlineMarkersFresh,
+                                     streamlineDepthFresh || upscalerDepthFresh, latestUpscalerCam_.valid));
     status_.usingUniversalCamera = useUniversalPath;
     status_.hasCamera = useUniversalPath ? latestUpscalerCam_.valid : streamlineCamFresh;
     status_.hasDepth = useUniversalPath ? upscalerDepthFresh

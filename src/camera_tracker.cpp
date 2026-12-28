@@ -345,6 +345,7 @@ void CameraTracker::updateAxis(AxisCalib& axis, int32_t counts, float angleDeg)
         const bool laggedCoast = (angleDeg * axis.easingResidualDeg) > 0.0f &&
                                  std::fabs(angleDeg) <= std::fabs(axis.easingResidualDeg) * 1.35f + 0.35f;
 
+        bool trustCut = false;
         if (err <= withinTight)
             axis.trust = std::min(kTrustMax, axis.trust + 1);
         else if ((sameSign && err <= withinLoose) || easeIn || laggedCoast)
@@ -360,9 +361,14 @@ void CameraTracker::updateAxis(AxisCalib& axis, int32_t counts, float angleDeg)
             --axis.trust;
         }
         else
+        {
             axis.trust = std::max(0, axis.trust - kTrustCut);
+            axis.easingResidualDeg = 0.0f;
+            trustCut = true;
+        }
 
-        axis.easingResidualDeg = std::clamp(axis.easingResidualDeg + (told - angleDeg), -12.0f, 12.0f);
+        if (!trustCut)
+            axis.easingResidualDeg = std::clamp(axis.easingResidualDeg + (told - angleDeg), -12.0f, 12.0f);
     }
 
     const int32_t absCounts = std::abs(counts);

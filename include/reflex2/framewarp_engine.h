@@ -279,10 +279,8 @@ class FrameWarpEngine
     bool hasPrevCalibCam_ = false;
     uint64_t prevCalibTimestampUs_ = 0;
     bool hasSeenStreamlineCam_ = false;
-    uint64_t lastStreamlineCamPresent_ = 0;
     uint64_t lastStreamlineCamUs_ = 0;
     bool hasSeenStreamlineDepth_ = false;
-    uint64_t lastStreamlineDepthPresent_ = 0;
     uint64_t lastStreamlineDepthUs_ = 0;
     uint64_t lastUpscalerDepthUs_ = 0;
 
