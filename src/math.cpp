@@ -167,6 +167,16 @@ Vec3 computeOrbitEyeOffset(const Vec3& sourceFwd, const Vec3& targetFwd, float o
     return vec3Scale(vec3Sub(vec3Normalize(sourceFwd), vec3Normalize(targetFwd)), orbitMeters);
 }
 
+float edgeBudgetAngleDeg(float halfFovTangent, float edgeFraction)
+{
+    if (!std::isfinite(halfFovTangent) || !std::isfinite(edgeFraction) || halfFovTangent <= 1e-4f ||
+        edgeFraction <= 0.0f)
+        return 0.0f;
+
+    const float angleRad = edgeFraction * 2.0f * halfFovTangent / (1.0f + halfFovTangent * halfFovTangent);
+    return radToDeg(angleRad);
+}
+
 namespace
 {
 

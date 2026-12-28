@@ -1164,12 +1164,43 @@ bool FrameWarpEngine::onBeforePresent(ID3D12CommandQueue* queue, ID3D12Resource*
     float reversalScale = 1.0f;
     computeAnchorDelta(presentNowUs, anchorDx, anchorDy, &finalEndUs, &reversalScale);
 
+    const auto buildEffectiveConfig = [&](uint32_t padPxForCap, uint32_t widthForCap,
+                                          bool mirrorPadActive) -> WarpConfig
+    {
+        WarpConfig eff = config_;
+        const bool fgActive = (fgPhase.multiplier > 1u) || hostFgActive;
+        if (fgActive)
+        {
+            const float tanX =
+                (std::isfinite(sourceCam.viewToClip.m[0]) && std::fabs(sourceCam.viewToClip.m[0]) > 1e-4f)
+                    ? (1.0f / std::fabs(sourceCam.viewToClip.m[0]))
+                    : (std::tan(sourceCam.fovYRad * 0.5f) * sourceCam.aspectRatio);
+            const float tanY =
+                (std::isfinite(sourceCam.viewToClip.m[5]) && std::fabs(sourceCam.viewToClip.m[5]) > 1e-4f)
+                    ? (1.0f / std::fabs(sourceCam.viewToClip.m[5]))
+                    : std::tan(sourceCam.fovYRad * 0.5f);
+            const float padBonus =
+                (mirrorPadActive && widthForCap > 0u)
+                    ? (std::min) (0.06f, static_cast<float>(padPxForCap) / static_cast<float>(widthForCap))
+                    : 0.0f;
+            const float edgeFraction = 0.06f + 0.5f * std::clamp(config_.overscanZoomIn, 0.0f, 0.25f) + padBonus;
+            const float fgEdgeCapDeg =
+                (std::min) (math::edgeBudgetAngleDeg(tanX, edgeFraction), math::edgeBudgetAngleDeg(tanY, edgeFraction));
+            if (fgEdgeCapDeg > 0.5f)
+                eff.maxAngleDeg = (std::min) (eff.maxAngleDeg, fgEdgeCapDeg);
+        }
+        return eff;
+    };
+
+    const WarpConfig preEffectiveCfg = buildEffectiveConfig(0u, 0u, false);
+
     CameraConstants targetCam {};
     float yawDeltaDeg = 0.0f;
     float pitchDeltaDeg = 0.0f;
     WarpPauseReason pauseReason = WarpPauseReason::None;
-    if (!cameraTracker_.computeTargetCameraFromAnchor(sourceCam, anchorCam, anchorDx, anchorDy, config_, targetCam,
-                                                      yawDeltaDeg, pitchDeltaDeg, pauseReason, reversalScale))
+    if (!cameraTracker_.computeTargetCameraFromAnchor(sourceCam, anchorCam, anchorDx, anchorDy, preEffectiveCfg,
+                                                      targetCam, yawDeltaDeg, pitchDeltaDeg, pauseReason,
+                                                      reversalScale))
     {
         if (pauseReason == WarpPauseReason::CameraStillDuringMouse)
         {
@@ -1333,12 +1364,25 @@ bool FrameWarpEngine::onBeforePresent(ID3D12CommandQueue* queue, ID3D12Resource*
 
     // Refresh pending mouse delta right before submitting EvaluateFeature, using the same
     // anchor baseline and floorSeq/floorUs so generated and real frames stay locked together.
+    const WarpConfig postEffectiveCfg = buildEffectiveConfig(padPx, width, useMirrorPad);
+    const float orbitMeters = (config_.thirdPersonCharMask && status_.charMaskActive)
+                                  ? ((config_.thirdPersonPivotMeters > 0.35f)
+                                         ? config_.thirdPersonPivotMeters
+                                         : ((!useUniversalPath && cameraTracker_.pivotSampleCount() >= 5u &&
+                                             cameraTracker_.estimatedPivotDistance() > 0.35f)
+                                                ? cameraTracker_.estimatedPivotDistance()
+                                                : 0.0f))
+                                  : 0.0f;
     computeAnchorDelta(RawMouseInput::nowUs(), anchorDx, anchorDy, &finalEndUs, &reversalScale);
-    if (cameraTracker_.computeTargetCameraFromAnchor(sourceCam, anchorCam, anchorDx, anchorDy, config_, targetCam,
-                                                     yawDeltaDeg, pitchDeltaDeg, pauseReason, reversalScale))
+    const bool refreshedTarget =
+        cameraTracker_.computeTargetCameraFromAnchor(sourceCam, anchorCam, anchorDx, anchorDy, postEffectiveCfg,
+                                                     targetCam, yawDeltaDeg, pitchDeltaDeg, pauseReason, reversalScale);
+    if (refreshedTarget || orbitMeters > 0.0f)
     {
-        centeredTargetW2V = math::buildWorldToView(zeroPos, targetCam.right, targetCam.up, targetCam.fwd);
-        targetProj = math::applyProjectionZoom(targetCam.viewToClip, config_.overscanZoomIn, config_.debugZoomOut);
+        const Vec3 orbitEyeOffset = math::computeOrbitEyeOffset(sourceCam.fwd, targetCam.fwd, orbitMeters);
+        centeredTargetW2V = math::buildWorldToView(orbitEyeOffset, targetCam.right, targetCam.up, targetCam.fwd);
+        if (refreshedTarget)
+            targetProj = math::applyProjectionZoom(targetCam.viewToClip, config_.overscanZoomIn, config_.debugZoomOut);
     }
     targetProjForWarp = targetProj;
     if (useMirrorPad)
