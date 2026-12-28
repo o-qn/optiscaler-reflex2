@@ -84,6 +84,11 @@ class CameraTracker
         float perCount = 0.0f; // signed degrees per mouse count
         bool known = false;
         int trust = 0;
+        float easingResidualDeg = 0.0f;
+        int32_t stretchCounts = 0;
+        int32_t stretchTravel = 0;
+        float stretchAngleDeg = 0.0f;
+        uint32_t stretchFrames = 0;
     };
 
     struct SimStartEntry

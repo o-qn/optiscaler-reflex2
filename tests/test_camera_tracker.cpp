@@ -3,6 +3,7 @@
 
 #include <cmath>
 #include <cstdio>
+#include <limits>
 
 using namespace reflex2;
 
@@ -558,7 +559,23 @@ bool testPitchedYawCalibrationAndAnchor()
         return false;
     }
 
-    // 2. Anchor warp at +60 deg pitch: anchor yaw 0, renderedFrom yaw 2, mouse +50 counts -> 6 deg target.
+    // 2. Anchor warp at +60 deg pitch: calibrate pitch as well (generated frames require both axes trusted),
+    //    then verify anchor yaw 0, renderedFrom yaw 2, mouse +50 counts -> 6 deg target.
+    prev = makeCam(frame++, yaw, 60.0f);
+    for (int i = 0; i < 10; ++i)
+    {
+        // Oscillate pitch around 60 deg so all samples stay well away from the zenith clamp.
+        const int32_t stepDy = (i % 2 == 0) ? -20 : 20;
+        const float stepPitch = 60.0f + ((i % 2 == 0) ? (20.0f * kTrueSens) : 0.0f);
+        CameraConstants cur = makeCam(frame++, yaw, stepPitch);
+        yTracker.updateCalibration(prev, cur, 0, stepDy);
+        prev = cur;
+    }
+    if (!yTracker.isPitchTrusted())
+    {
+        std::fprintf(stderr, "Y-up +60 deg pitch calibration failed: trusted=%d\n", yTracker.isPitchTrusted() ? 1 : 0);
+        return false;
+    }
     WarpConfig cfg {};
     cfg.autoSensitivity = true;
     cfg.latencyReduction = 1.0f;
@@ -667,6 +684,513 @@ bool testUniversalMenuPauseRecovery()
     return true;
 }
 
+bool testGeneratedFrameCalibrationGuard()
+{
+    constexpr float kSens = 0.05f;
+    CameraTracker tracker;
+    WarpConfig cfg {};
+    cfg.autoSensitivity = true;
+    cfg.latencyReduction = 1.0f;
+
+    const CameraConstants sourceCam = makeCam(10, 0.0f, 0.0f);
+    const CameraConstants anchorCam = makeCam(11, 2.0f, 0.0f);
+    CameraConstants target {};
+    float yawDeg = 0.0f;
+    float pitchDeg = 0.0f;
+    WarpPauseReason pause = WarpPauseReason::None;
+
+    // Neither axis trusted -> generated frame must be rejected with CalibratingSensitivity.
+    if (tracker.computeTargetCameraFromAnchor(sourceCam, anchorCam, 10, 0, cfg, target, yawDeg, pitchDeg, pause) ||
+        pause != WarpPauseReason::CalibratingSensitivity)
+    {
+        std::fprintf(stderr, "Expected CalibratingSensitivity with both axes untrusted (pause=%d)\n",
+                     static_cast<int>(pause));
+        return false;
+    }
+
+    // Calibrate only yaw (horizontal panning like TLOU2) -> pitch still untrusted, generated frame must remain blocked.
+    float yaw = 0.0f;
+    uint32_t frameId = 20;
+    CameraConstants prev = makeCam(frameId++, yaw, 0.0f);
+    for (int i = 0; i < 12; ++i)
+    {
+        const int32_t dx = 20;
+        yaw += static_cast<float>(dx) * kSens;
+        CameraConstants cur = makeCam(frameId++, yaw, 0.0f);
+        tracker.updateCalibration(prev, cur, dx, 0);
+        prev = cur;
+    }
+    if (!tracker.isYawTrusted() || tracker.isPitchTrusted())
+    {
+        std::fprintf(stderr, "Expected yaw trusted and pitch untrusted (yaw=%d pitch=%d)\n",
+                     tracker.isYawTrusted() ? 1 : 0, tracker.isPitchTrusted() ? 1 : 0);
+        return false;
+    }
+    if (tracker.computeTargetCameraFromAnchor(sourceCam, anchorCam, 10, 0, cfg, target, yawDeg, pitchDeg, pause) ||
+        pause != WarpPauseReason::CalibratingSensitivity)
+    {
+        std::fprintf(stderr, "Expected CalibratingSensitivity with pitch still untrusted (pause=%d)\n",
+                     static_cast<int>(pause));
+        return false;
+    }
+
+    // Base frame (source == anchor) is still allowed at CameraTracker level when not FG-gated.
+    if (!tracker.computeTargetCameraFromAnchor(anchorCam, anchorCam, 10, 0, cfg, target, yawDeg, pitchDeg, pause) ||
+        pause != WarpPauseReason::None)
+    {
+        std::fprintf(stderr, "Expected base frame allowed when yaw trusted (pause=%d)\n", static_cast<int>(pause));
+        return false;
+    }
+
+    // Manual sensitivity bypasses calibration guard on generated frames.
+    WarpConfig manualCfg = cfg;
+    manualCfg.autoSensitivity = false;
+    if (!tracker.computeTargetCameraFromAnchor(sourceCam, anchorCam, 10, 0, manualCfg, target, yawDeg, pitchDeg,
+                                               pause) ||
+        pause != WarpPauseReason::None)
+    {
+        std::fprintf(stderr, "Expected generated frame allowed with autoSensitivity=false (pause=%d)\n",
+                     static_cast<int>(pause));
+        return false;
+    }
+
+    // Now calibrate pitch -> both axes trusted, generated frame must be allowed.
+    float pitch = 0.0f;
+    prev = makeCam(frameId++, yaw, pitch);
+    for (int i = 0; i < 12; ++i)
+    {
+        const int32_t dy = -20;
+        pitch += static_cast<float>(-dy) * kSens;
+        CameraConstants cur = makeCam(frameId++, yaw, pitch);
+        tracker.updateCalibration(prev, cur, 0, dy);
+        prev = cur;
+    }
+    if (!tracker.isYawTrusted() || !tracker.isPitchTrusted())
+    {
+        std::fprintf(stderr, "Expected both axes trusted (yaw=%d pitch=%d)\n", tracker.isYawTrusted() ? 1 : 0,
+                     tracker.isPitchTrusted() ? 1 : 0);
+        return false;
+    }
+    if (!tracker.computeTargetCameraFromAnchor(sourceCam, anchorCam, 10, 0, cfg, target, yawDeg, pitchDeg, pause) ||
+        pause != WarpPauseReason::None)
+    {
+        std::fprintf(stderr, "Expected generated frame allowed once both axes trusted (pause=%d)\n",
+                     static_cast<int>(pause));
+        return false;
+    }
+    return true;
+}
+
+bool testFgGateFreshnessAutoAndSkipBuckets()
+{
+    // All-or-nothing FG gate
+    if (evaluateFgWarpGate(false, true, false, false, false) != WarpPauseReason::None)
+    {
+        std::fprintf(stderr, "Non-FG should not be blocked by FG gate\n");
+        return false;
+    }
+    if (evaluateFgWarpGate(true, true, true, true, false) != WarpPauseReason::NoLiveMouse)
+    {
+        std::fprintf(stderr, "FG without live mouse must return NoLiveMouse\n");
+        return false;
+    }
+    if (evaluateFgWarpGate(true, true, true, false, true) != WarpPauseReason::CalibratingSensitivity ||
+        evaluateFgWarpGate(true, true, false, true, true) != WarpPauseReason::CalibratingSensitivity)
+    {
+        std::fprintf(stderr, "FG with autoSensitivity and untrusted axis must return CalibratingSensitivity\n");
+        return false;
+    }
+    if (evaluateFgWarpGate(true, false, false, false, true) != WarpPauseReason::None ||
+        evaluateFgWarpGate(true, true, true, true, true) != WarpPauseReason::None)
+    {
+        std::fprintf(stderr, "FG gate should allow when calibrated or manual sensitivity with live mouse\n");
+        return false;
+    }
+
+    // Time-based freshness window (500 ms default)
+    if (isTimestampFreshUs(false, 1000000ull, 1000000ull))
+    {
+        std::fprintf(stderr, "Unseen timestamp must not be fresh\n");
+        return false;
+    }
+    if (!isTimestampFreshUs(true, 1000000ull, 1500000ull))
+    {
+        std::fprintf(stderr, "Exact boundary 500ms timestamp should be fresh\n");
+        return false;
+    }
+    if (isTimestampFreshUs(true, 1000000ull, 1500001ull))
+    {
+        std::fprintf(stderr, "500ms+1us timestamp must be expired\n");
+        return false;
+    }
+    if (isTimestampFreshUs(true, 2000000ull, 1000000ull))
+    {
+        std::fprintf(stderr, "Future timestamp must not be fresh\n");
+        return false;
+    }
+
+    // Auto camera source selection
+    if (!shouldPreferStreamlineAuto(true, true, true, true) || shouldPreferStreamlineAuto(true, false, true, true) ||
+        shouldPreferStreamlineAuto(true, true, false, true) || shouldPreferStreamlineAuto(false, true, true, true) ||
+        !shouldPreferStreamlineAuto(true, false, false, false))
+    {
+        std::fprintf(stderr, "shouldPreferStreamlineAuto truth table mismatch\n");
+        return false;
+    }
+
+    // Skip bucket accounting invariant
+    WarpStatus st {};
+    recordWarpSkip(st, WarpPauseReason::Disabled, WarpSkipBucket::Disabled);
+    recordWarpSkip(st, WarpPauseReason::NoPresentMarkers, WarpSkipBucket::NoMarker);
+    recordWarpSkip(st, WarpPauseReason::NoDepthBuffer, WarpSkipBucket::NoDepth);
+    recordWarpSkip(st, WarpPauseReason::CalibratingSensitivity, WarpSkipBucket::Calibrating);
+    recordWarpSkip(st, WarpPauseReason::NoLiveMouse, WarpSkipBucket::NoLiveMouse);
+    recordWarpSkip(st, WarpPauseReason::CameraStillDuringMouse, WarpSkipBucket::Still);
+    recordWarpSkip(st, WarpPauseReason::NoCameraConstants, WarpSkipBucket::Overflow);
+    recordWarpSkip(st, WarpPauseReason::NoCameraConstants, WarpSkipBucket::Camera);
+    recordWarpSkip(st, WarpPauseReason::None, WarpSkipBucket::Fence);
+    recordWarpSkip(st, WarpPauseReason::InvalidMatrix, WarpSkipBucket::Other);
+
+    if (st.skippedFrames != 10ull || totalBucketedSkips(st) != st.skippedFrames)
+    {
+        std::fprintf(stderr, "Skip bucket invariant failed: skipped=%llu sum=%llu\n",
+                     static_cast<unsigned long long>(st.skippedFrames),
+                     static_cast<unsigned long long>(totalBucketedSkips(st)));
+        return false;
+    }
+    if (std::string(warpPauseReasonName(WarpPauseReason::NoPresentMarkers)) != "NoPresentMarkers" ||
+        std::string(warpPauseReasonName(WarpPauseReason::NoDepthBuffer)) != "NoDepthBuffer" ||
+        std::string(warpPauseReasonName(WarpPauseReason::CalibratingSensitivity)) != "CalibratingSensitivity" ||
+        std::string(warpPauseReasonName(WarpPauseReason::NoLiveMouse)) != "NoLiveMouse")
+    {
+        std::fprintf(stderr, "warpPauseReasonName returned unexpected name\n");
+        return false;
+    }
+    return true;
+}
+
+bool testEasedThirdPersonStartStopReversal()
+{
+    CameraTracker tracker;
+    constexpr float kSens = 0.12f;
+    float desiredYaw = 0.0f;
+    float desiredPitch = 0.0f;
+    float camYaw = 0.0f;
+    float camPitch = 0.0f;
+
+    const auto step = [&](int32_t dx, int32_t dy)
+    {
+        desiredYaw += static_cast<float>(dx) * kSens;
+        desiredPitch += static_cast<float>(-dy) * kSens;
+        const float nextYaw = camYaw + 0.55f * (desiredYaw - camYaw);
+        const float nextPitch = camPitch + 0.55f * (desiredPitch - camPitch);
+        tracker.updateCalibrationFromAngles(nextYaw - camYaw, nextPitch - camPitch, dx, dy, dx, dy, 16667ull);
+        camYaw = nextYaw;
+        camPitch = nextPitch;
+    };
+
+    // Warm up / calibrate both axes with steady diagonal turns.
+    for (int i = 0; i < 20; ++i)
+        step(25, -20);
+
+    if (!tracker.isYawTrusted() || !tracker.isPitchTrusted())
+    {
+        std::fprintf(stderr, "eased 3rd-person test: expected both axes locked after warmup (yaw=%d pitch=%d)\n",
+                     tracker.isYawTrusted() ? 1 : 0, tracker.isPitchTrusted() ? 1 : 0);
+        return false;
+    }
+
+    // Exercise ease-in starts, fast sweeps, sudden stops (3 frames coast-down), and rapid reversals.
+    int drops = 0;
+    const auto check = [&]()
+    {
+        if (!tracker.isYawTrusted() || !tracker.isPitchTrusted())
+            ++drops;
+    };
+
+    for (int cycle = 0; cycle < 4; ++cycle)
+    {
+        for (int i = 0; i < 5; ++i)
+        {
+            step(30, -15);
+            check();
+        }
+        for (int i = 0; i < 3; ++i)
+        {
+            step(0, 0);
+            check();
+        }
+        for (int i = 0; i < 5; ++i)
+        {
+            step(-35, 18);
+            check();
+        }
+        for (int i = 0; i < 3; ++i)
+        {
+            step(0, 0);
+            check();
+        }
+    }
+
+    if (drops != 0)
+    {
+        std::fprintf(stderr, "eased 3rd-person test: expected 0 trust drops across start/stop/reversal, got %d\n",
+                     drops);
+        return false;
+    }
+
+    // Genuine uncommanded cutscene (+5 deg/frame with 0 mouse input for 6 frames) must still drop trust.
+    for (int i = 0; i < 6; ++i)
+        tracker.updateCalibrationFromAngles(5.0f, 0.0f, 0, 0, 0, 0, 16667ull);
+    if (tracker.isYawTrusted())
+    {
+        std::fprintf(stderr, "eased 3rd-person test: expected uncommanded cutscene turn to drop yaw trust\n");
+        return false;
+    }
+    return true;
+}
+
+bool testMismatchResetsEasingResidual()
+{
+    CameraTracker tracker;
+    constexpr float kSens = 0.12f;
+    float yaw = 0.0f;
+    uint32_t frame = 1;
+    CameraConstants prev = makeCam(frame++, yaw, 0.0f);
+
+    // Calibrate and push yaw trust well above kTrustOn (trust -> 8 after 14 steady samples).
+    for (int i = 0; i < 14; ++i)
+    {
+        yaw += 25.0f * kSens;
+        CameraConstants cur = makeCam(frame++, yaw, 0.0f);
+        tracker.updateCalibration(prev, cur, 25, 0);
+        prev = cur;
+    }
+    if (!tracker.isYawTrusted())
+    {
+        std::fprintf(stderr, "mismatch residual test: expected yaw trusted after warmup\n");
+        return false;
+    }
+
+    // Build positive lag residual (+2.0 deg): told=3.0 deg, observed=+1.0 deg (trust -> 7).
+    yaw += 1.0f;
+    CameraConstants lagged = makeCam(frame++, yaw, 0.0f);
+    tracker.updateCalibration(prev, lagged, 25, 0);
+    prev = lagged;
+
+    // Wrong-sign mismatch cuts trust by kTrustCut (7 -> 4, still trusted) and must reset residual to 0.
+    yaw -= 3.0f;
+    CameraConstants mismatch = makeCam(frame++, yaw, 0.0f);
+    tracker.updateCalibration(prev, mismatch, 25, 0);
+    prev = mismatch;
+    if (!tracker.isYawTrusted())
+    {
+        std::fprintf(stderr, "mismatch residual test: expected yaw still trusted after single kTrustCut (7 -> 4)\n");
+        return false;
+    }
+
+    // Uncommanded +3.0 deg turn must NOT be absorbed by stale easing residual (trust -> 1, untrusted).
+    yaw += 3.0f;
+    CameraConstants coast = makeCam(frame++, yaw, 0.0f);
+    tracker.updateCalibration(prev, coast, 0, 0);
+    if (tracker.isYawTrusted())
+    {
+        std::fprintf(stderr, "mismatch residual test: uncommanded coast survived after wrong-sign mismatch\n");
+        return false;
+    }
+    return true;
+}
+
+bool testStretchResetOnUncommandedTurnAndTrustCut()
+{
+    // 1. Uncommanded counts==0 turn during active stretch must reset stretch rather than poison sensitivity.
+    {
+        CameraTracker tracker;
+        uint32_t frame = 1;
+        float yaw = 0.0f;
+        CameraConstants prev = makeCam(frame++, yaw, 0.0f);
+
+        for (int cycle = 0; cycle < 6; ++cycle)
+        {
+            for (int i = 0; i < 3; ++i)
+            {
+                yaw += 0.1f;
+                CameraConstants cur = makeCam(frame++, yaw, 0.0f);
+                tracker.updateCalibration(prev, cur, 5, 0);
+                prev = cur;
+            }
+            yaw += 12.0f;
+            CameraConstants snap = makeCam(frame++, yaw, 0.0f);
+            tracker.updateCalibration(prev, snap, 0, 0);
+            prev = snap;
+            for (int i = 0; i < 3; ++i)
+            {
+                yaw += 0.1f;
+                CameraConstants cur = makeCam(frame++, yaw, 0.0f);
+                tracker.updateCalibration(prev, cur, 5, 0);
+                prev = cur;
+            }
+        }
+        if (tracker.measuredYawDegPerCount() > 0.05f || tracker.isYawTrusted())
+        {
+            std::fprintf(stderr, "stretch uncommanded turn test: poisoned sensitivity=%.5f trusted=%d\n",
+                         tracker.measuredYawDegPerCount(), tracker.isYawTrusted() ? 1 : 0);
+            return false;
+        }
+    }
+
+    // 2. Wrong-sign mismatch (trustCut) during active stretch must reset stretch and not poison window.
+    {
+        CameraTracker tracker;
+        uint32_t frame = 1;
+        float yaw = 0.0f;
+        CameraConstants prev = makeCam(frame++, yaw, 0.0f);
+
+        for (int i = 0; i < 6; ++i)
+        {
+            yaw += 3.0f;
+            CameraConstants cur = makeCam(frame++, yaw, 0.0f);
+            tracker.updateCalibration(prev, cur, 25, 0);
+            prev = cur;
+        }
+        if (std::fabs(tracker.measuredYawDegPerCount() - 0.12f) > 0.005f)
+        {
+            std::fprintf(stderr, "stretch trustCut test: warmup failed (got %.5f)\n", tracker.measuredYawDegPerCount());
+            return false;
+        }
+
+        for (int cycle = 0; cycle < 9; ++cycle)
+        {
+            for (int i = 0; i < 3; ++i)
+            {
+                yaw += 0.6f;
+                CameraConstants cur = makeCam(frame++, yaw, 0.0f);
+                tracker.updateCalibration(prev, cur, 5, 0);
+                prev = cur;
+            }
+            yaw -= 5.0f;
+            CameraConstants bad = makeCam(frame++, yaw, 0.0f);
+            tracker.updateCalibration(prev, bad, 5, 0);
+            prev = bad;
+            for (int i = 0; i < 2; ++i)
+            {
+                yaw += 0.6f;
+                CameraConstants cur = makeCam(frame++, yaw, 0.0f);
+                tracker.updateCalibration(prev, cur, 5, 0);
+                prev = cur;
+            }
+        }
+        if (std::fabs(tracker.measuredYawDegPerCount() - 0.12f) > 0.01f)
+        {
+            std::fprintf(stderr, "stretch trustCut test: sensitivity poisoned to %.5f (expected ~0.12)\n",
+                         tracker.measuredYawDegPerCount());
+            return false;
+        }
+    }
+    return true;
+}
+
+bool testCoastOvershootAndPoleClampResidual()
+{
+    // 1. Coast overshoot must clamp easingResidualDeg to 0 instead of flipping sign.
+    {
+        CameraTracker tracker;
+        uint32_t frame = 1;
+        float yaw = 0.0f;
+        CameraConstants prev = makeCam(frame++, yaw, 0.0f);
+
+        // 6 frames lock known=true (trust=0), 4 more push trust to 4.
+        for (int i = 0; i < 10; ++i)
+        {
+            yaw += 3.0f;
+            CameraConstants cur = makeCam(frame++, yaw, 0.0f);
+            tracker.updateCalibration(prev, cur, 25, 0);
+            prev = cur;
+        }
+        // Build +4.0 deg lag residual while keeping trust at kTrustOn (3).
+        for (int i = 0; i < 2; ++i)
+        {
+            yaw += 1.0f;
+            CameraConstants cur = makeCam(frame++, yaw, 0.0f);
+            tracker.updateCalibration(prev, cur, 25, 0);
+            prev = cur;
+        }
+        if (!tracker.isYawTrusted())
+        {
+            std::fprintf(stderr, "coast overshoot test: expected yaw trusted before coast\n");
+            return false;
+        }
+        // Coast overshoots +4.0 residual by +1.5 (still <= 4.0*1.35+0.35 = 5.75).
+        yaw += 5.5f;
+        CameraConstants coast = makeCam(frame++, yaw, 0.0f);
+        tracker.updateCalibration(prev, coast, 0, 0);
+        prev = coast;
+        // Opposite-direction snap (-2.0 deg) must NOT be absorbed by a flipped negative residual.
+        yaw -= 2.0f;
+        CameraConstants opposite = makeCam(frame++, yaw, 0.0f);
+        tracker.updateCalibration(prev, opposite, 0, 0);
+        if (tracker.isYawTrusted())
+        {
+            std::fprintf(stderr, "coast overshoot test: opposite snap absorbed by flipped residual\n");
+            return false;
+        }
+    }
+
+    // 2. Pole-clamped stalled pitch axis (angleDeg ~ 0) must not wind up easingResidualDeg to +-12 deg.
+    {
+        CameraTracker tracker;
+        uint32_t frame = 1;
+        float yaw = 0.0f;
+        float pitch = -40.0f;
+        CameraConstants prev = makeCam(frame++, yaw, pitch);
+
+        for (int i = 0; i < 10; ++i)
+        {
+            pitch += 2.4f;
+            CameraConstants cur = makeCam(frame++, yaw, pitch);
+            tracker.updateCalibration(prev, cur, 0, -20);
+            prev = cur;
+        }
+        if (!tracker.isPitchTrusted())
+        {
+            std::fprintf(stderr, "pole clamp test: expected pitch trusted after warmup\n");
+            return false;
+        }
+        // Yaw moves normally (bypassing still guard) while pitch stays clamped with small mouse deltas.
+        for (int i = 0; i < 60; ++i)
+        {
+            yaw += 3.0f;
+            CameraConstants cur = makeCam(frame++, yaw, pitch);
+            tracker.updateCalibration(prev, cur, 25, -2);
+            prev = cur;
+        }
+        if (!tracker.isPitchTrusted())
+        {
+            std::fprintf(stderr, "pole clamp test: expected pitch still trusted at clamp\n");
+            return false;
+        }
+        // One +15 deg snap (would pass 12*1.35+0.35 = 16.55 if wound up) + three +1.0 deg turns
+        // must drop trust from kTrustMax (12) -> 9 -> 6 -> 3 -> 0.
+        pitch += 15.0f;
+        CameraConstants snap = makeCam(frame++, yaw, pitch);
+        tracker.updateCalibration(prev, snap, 0, 0);
+        prev = snap;
+        for (int i = 0; i < 3; ++i)
+        {
+            pitch += 1.0f;
+            CameraConstants cur = makeCam(frame++, yaw, pitch);
+            tracker.updateCalibration(prev, cur, 0, 0);
+            prev = cur;
+        }
+        if (tracker.isPitchTrusted())
+        {
+            std::fprintf(stderr, "pole clamp test: +15 deg snap was absorbed by wound-up residual\n");
+            return false;
+        }
+    }
+    return true;
+}
+
 } // namespace
 
 int main()
@@ -692,6 +1216,18 @@ int main()
     if (!testPitchedYawCalibrationAndAnchor())
         return 1;
     if (!testUniversalMenuPauseRecovery())
+        return 1;
+    if (!testGeneratedFrameCalibrationGuard())
+        return 1;
+    if (!testFgGateFreshnessAutoAndSkipBuckets())
+        return 1;
+    if (!testEasedThirdPersonStartStopReversal())
+        return 1;
+    if (!testMismatchResetsEasingResidual())
+        return 1;
+    if (!testStretchResetOnUncommandedTurnAndTrustCut())
+        return 1;
+    if (!testCoastOvershootAndPoleClampResidual())
         return 1;
     std::printf("test_camera_tracker: all tests passed\n");
     return 0;

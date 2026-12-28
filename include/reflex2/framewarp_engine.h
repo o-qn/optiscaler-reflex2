@@ -143,6 +143,7 @@ class FrameWarpEngine
         uint32_t depthW = 0;
         uint32_t depthH = 0;
         bool needsExtract = false;
+        bool fromUpscaler = false;
         bool valid = false;
     };
 
@@ -202,8 +203,8 @@ class FrameWarpEngine
     bool ensureHudlessSnapshot(uint32_t slot, uint32_t width, uint32_t height, uint32_t rawFormat);
     bool ensureMvSnapshot(uint32_t slot, uint32_t width, uint32_t height, uint32_t readableFormat);
     bool ensureMvProbeTexture();
-    void snapshotDepthOnCmdList(ID3D12GraphicsCommandList* cmdList, uint32_t frameId, ID3D12Resource* src,
-                                uint32_t srcW, uint32_t srcH, uint32_t srcState);
+    bool snapshotDepthOnCmdList(ID3D12GraphicsCommandList* cmdList, uint32_t frameId, ID3D12Resource* src,
+                                uint32_t srcW, uint32_t srcH, uint32_t srcState, bool isUpscaler = false);
     void snapshotHudlessOnCmdList(ID3D12GraphicsCommandList* cmdList, uint32_t frameId, ID3D12Resource* src,
                                   uint32_t srcState);
     void snapshotMvOnCmdList(ID3D12GraphicsCommandList* cmdList, const UpscalerFrameInputs& in, uint32_t slot,
@@ -279,9 +280,10 @@ class FrameWarpEngine
     bool hasPrevCalibCam_ = false;
     uint64_t prevCalibTimestampUs_ = 0;
     bool hasSeenStreamlineCam_ = false;
-    uint64_t lastStreamlineCamPresent_ = 0;
+    uint64_t lastStreamlineCamUs_ = 0;
     bool hasSeenStreamlineDepth_ = false;
-    uint64_t lastStreamlineDepthPresent_ = 0;
+    uint64_t lastStreamlineDepthUs_ = 0;
+    uint64_t lastUpscalerDepthUs_ = 0;
 
     CameraConstants latestUpscalerCam_ {};
     bool hasUpscalerAnchor_ = false;
@@ -318,6 +320,7 @@ class FrameWarpEngine
 
     uint32_t presentingFrameId_ = 0;
     bool hasPresentingFrameId_ = false;
+    uint64_t lastPresentStartUs_ = 0;
     uint64_t presentCount_ = 0;
 
     ID3D12Resource* taggedDepth_ = nullptr;
@@ -436,7 +439,7 @@ class FrameWarpEngine
     bool loggedMsaaDepth_ = false;
     bool loggedMsaaHudless_ = false;
     bool loggedMsaaMv_ = false;
-    bool initialized_ = false;
+    std::atomic<bool> initialized_ { false };
 };
 
 } // namespace reflex2
