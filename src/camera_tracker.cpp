@@ -259,7 +259,42 @@ void CameraTracker::updateAxis(AxisCalib& axis, int32_t counts, float angleDeg)
 {
     if (counts == 0)
     {
-        if (axis.stretchFrames > 0u && axis.stretchCounts != 0 &&
+        // Camera turned without mouse input (cutscene, vehicle, gamepad): allow bounded
+        // ease-out coasting explained by recent lag residual before slashing trust.
+        bool coastExplained = false;
+        if (std::fabs(angleDeg) > 0.6f)
+        {
+            coastExplained = axis.known && (angleDeg * axis.easingResidualDeg) > 0.0f &&
+                             std::fabs(angleDeg) <= std::fabs(axis.easingResidualDeg) * 1.35f + 0.35f;
+            if (coastExplained)
+            {
+                if ((axis.easingResidualDeg > 0.0f && angleDeg >= axis.easingResidualDeg) ||
+                    (axis.easingResidualDeg < 0.0f && angleDeg <= axis.easingResidualDeg))
+                {
+                    axis.easingResidualDeg = 0.0f;
+                }
+                else
+                {
+                    axis.easingResidualDeg -= angleDeg;
+                    if (std::fabs(axis.easingResidualDeg) < 0.05f)
+                        axis.easingResidualDeg = 0.0f;
+                }
+            }
+            else
+            {
+                axis.easingResidualDeg = 0.0f;
+                axis.trust = std::max(0, axis.trust - kTrustCut);
+            }
+        }
+        else
+        {
+            coastExplained = true;
+            axis.easingResidualDeg *= 0.5f;
+            if (std::fabs(axis.easingResidualDeg) < 0.05f)
+                axis.easingResidualDeg = 0.0f;
+        }
+
+        if (coastExplained && axis.stretchFrames > 0u && axis.stretchCounts != 0 &&
             (axis.stretchAngleDeg == 0.0f || (angleDeg * axis.stretchAngleDeg) > 0.0f))
         {
             axis.stretchAngleDeg += angleDeg;
@@ -271,34 +306,10 @@ void CameraTracker::updateAxis(AxisCalib& axis, int32_t counts, float angleDeg)
         {
             resetStretch(axis);
         }
-
-        // Camera turned without mouse input (cutscene, vehicle, gamepad): allow bounded
-        // ease-out coasting explained by recent lag residual before slashing trust.
-        if (std::fabs(angleDeg) > 0.6f)
-        {
-            const bool explainedByCoast = axis.known && (angleDeg * axis.easingResidualDeg) > 0.0f &&
-                                          std::fabs(angleDeg) <= std::fabs(axis.easingResidualDeg) * 1.35f + 0.35f;
-            if (explainedByCoast)
-            {
-                axis.easingResidualDeg = std::clamp(axis.easingResidualDeg - angleDeg, -12.0f, 12.0f);
-                if (std::fabs(axis.easingResidualDeg) < 0.05f)
-                    axis.easingResidualDeg = 0.0f;
-            }
-            else
-            {
-                axis.easingResidualDeg = 0.0f;
-                axis.trust = std::max(0, axis.trust - kTrustCut);
-            }
-        }
-        else
-        {
-            axis.easingResidualDeg *= 0.5f;
-            if (std::fabs(axis.easingResidualDeg) < 0.05f)
-                axis.easingResidualDeg = 0.0f;
-        }
         return;
     }
 
+    bool trustCut = false;
     if (axis.known)
     {
         const float told = axis.perCount * static_cast<float>(counts);
@@ -314,7 +325,6 @@ void CameraTracker::updateAxis(AxisCalib& axis, int32_t counts, float angleDeg)
         const bool laggedCoast = (angleDeg * axis.easingResidualDeg) > 0.0f &&
                                  std::fabs(angleDeg) <= std::fabs(axis.easingResidualDeg) * 1.35f + 0.35f;
 
-        bool trustCut = false;
         if (err <= withinTight)
             axis.trust = std::min(kTrustMax, axis.trust + 1);
         else if ((sameSign && err <= withinLoose) || easeIn || laggedCoast)
@@ -333,29 +343,44 @@ void CameraTracker::updateAxis(AxisCalib& axis, int32_t counts, float angleDeg)
         {
             axis.trust = std::max(0, axis.trust - kTrustCut);
             axis.easingResidualDeg = 0.0f;
+            resetStretch(axis);
             trustCut = true;
         }
 
         if (!trustCut)
-            axis.easingResidualDeg = std::clamp(axis.easingResidualDeg + (told - angleDeg), -12.0f, 12.0f);
+        {
+            if (std::fabs(angleDeg) < 0.05f)
+            {
+                axis.easingResidualDeg *= 0.5f;
+                if (std::fabs(axis.easingResidualDeg) < 0.05f)
+                    axis.easingResidualDeg = 0.0f;
+            }
+            else
+            {
+                axis.easingResidualDeg = std::clamp(axis.easingResidualDeg + (told - angleDeg), -12.0f, 12.0f);
+            }
+        }
     }
 
     const int32_t absCounts = std::abs(counts);
     if (absCounts >= 6 && absCounts <= 4000 && std::fabs(angleDeg) >= kMinCalibrationAngleDeg)
         pushCalibrationSample(axis, angleDeg / static_cast<float>(counts));
 
-    if (axis.stretchCounts != 0 && ((axis.stretchCounts > 0) != (counts > 0)))
-        resetStretch(axis);
-    axis.stretchCounts += counts;
-    axis.stretchTravel += absCounts;
-    axis.stretchAngleDeg += angleDeg;
-    ++axis.stretchFrames;
-
-    if (axis.stretchFrames >= 6u && std::abs(axis.stretchCounts) >= 30 &&
-        std::abs(axis.stretchCounts) * 10 >= axis.stretchTravel * 8 && std::fabs(axis.stretchAngleDeg) >= 0.25f)
+    if (!trustCut)
     {
-        pushCalibrationSample(axis, axis.stretchAngleDeg / static_cast<float>(axis.stretchCounts));
-        resetStretch(axis);
+        if (axis.stretchCounts != 0 && ((axis.stretchCounts > 0) != (counts > 0)))
+            resetStretch(axis);
+        axis.stretchCounts += counts;
+        axis.stretchTravel += absCounts;
+        axis.stretchAngleDeg += angleDeg;
+        ++axis.stretchFrames;
+
+        if (axis.stretchFrames >= 6u && std::abs(axis.stretchCounts) >= 30 &&
+            std::abs(axis.stretchCounts) * 10 >= axis.stretchTravel * 8 && std::fabs(axis.stretchAngleDeg) >= 0.25f)
+        {
+            pushCalibrationSample(axis, axis.stretchAngleDeg / static_cast<float>(axis.stretchCounts));
+            resetStretch(axis);
+        }
     }
 }
 
@@ -399,7 +424,7 @@ void CameraTracker::updateCalibration(const CameraConstants& prevCam, const Came
     const Vec3 curFwd = math::vec3Normalize(curCam.fwd);
 
     const float fwdProj = math::vec3Dot(curFwd, prevFwd);
-    if (fwdProj <= 0.25f)
+    if (!std::isfinite(fwdProj) || fwdProj <= 0.25f)
         return; // Huge camera cut/teleported view: ignore for calibration.
 
     Vec3 hint {};
@@ -418,6 +443,8 @@ void CameraTracker::updateCalibration(const CameraConstants& prevCam, const Came
                                    pitchRad, hasHint ? &hint : nullptr);
     const float yawDeg = math::radToDeg(yawRad);
     const float pitchDeg = math::radToDeg(pitchRad);
+    if (!std::isfinite(yawDeg) || !std::isfinite(pitchDeg))
+        return;
 
     const float absDx = static_cast<float>(std::abs(mouseDx));
     const float absDy = static_cast<float>(std::abs(mouseDy));

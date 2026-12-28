@@ -12,6 +12,7 @@
 
 #include <algorithm>
 #include <cmath>
+#include <cstdint>
 #include <cstring>
 
 namespace reflex2
@@ -632,8 +633,14 @@ void FrameWarpEngine::flushRetiredResources(bool forceAll)
 
 bool FrameWarpEngine::waitForGpuFence(uint64_t targetFence, uint32_t timeoutMs)
 {
-    if (!fence_ || !fenceEvent_ || targetFence == 0ull || fence_->GetCompletedValue() >= targetFence)
+    if (!fence_ || !fenceEvent_ || targetFence == 0ull)
         return true;
+    const UINT64 completed = fence_->GetCompletedValue();
+    if (completed == UINT64_MAX)
+        return false;
+    if (completed >= targetFence)
+        return true;
+    ResetEvent(static_cast<HANDLE>(fenceEvent_));
     if (FAILED(fence_->SetEventOnCompletion(targetFence, static_cast<HANDLE>(fenceEvent_))))
         return false;
     return WaitForSingleObject(static_cast<HANDLE>(fenceEvent_), timeoutMs) == WAIT_OBJECT_0;
@@ -1208,6 +1215,8 @@ void FrameWarpEngine::snapshotDepthOnCmdList(ID3D12GraphicsCommandList* cmdList,
     DXGI_FORMAT rawFmt = DXGI_FORMAT_UNKNOWN;
     DXGI_FORMAT rawSrvFmt = DXGI_FORMAT_UNKNOWN;
     const bool isPacked = classifyPackedDepthStencil(desc.Format, rawFmt, rawSrvFmt);
+    if (isPacked && (!depthExtractPso_ || !depthExtractRootSig_ || !auxHeap_))
+        return;
     D3D12_RESOURCE_FLAGS snapFlags = D3D12_RESOURCE_FLAG_NONE;
     const DXGI_FORMAT readableFmt =
         isPacked ? DXGI_FORMAT_R32_FLOAT : toReadableDepthFormat(desc.Format, desc.Flags, snapFlags);
@@ -1510,14 +1519,22 @@ bool FrameWarpEngine::onBeforePresent(ID3D12CommandQueue* queue, ID3D12Resource*
     uint32_t depthH = 0;
     bool usingLiveDepth = false;
 
+    const auto isDepthSlotUsable = [this](int slotIdx) -> bool
+    {
+        if (slotIdx < 0)
+            return false;
+        const DepthSnapshot& d = depthRing_[slotIdx];
+        return d.valid && d.tex && (!d.needsExtract || (depthExtractPso_ && depthExtractRootSig_ && auxHeap_));
+    };
+
     const uint32_t snapSlot = targetFrameId % kSnapshotSlots;
     if (streamlineDepthFresh)
     {
-        if (depthRing_[snapSlot].valid && depthRing_[snapSlot].frameId == targetFrameId && depthRing_[snapSlot].tex)
+        if (isDepthSlotUsable(static_cast<int>(snapSlot)) && depthRing_[snapSlot].frameId == targetFrameId)
         {
             depthSlot = static_cast<int>(snapSlot);
         }
-        else if (lastDepthSlot_ >= 0 && depthRing_[lastDepthSlot_].valid && depthRing_[lastDepthSlot_].tex)
+        else if (isDepthSlotUsable(lastDepthSlot_))
         {
             depthSlot = lastDepthSlot_;
         }
@@ -1746,7 +1763,7 @@ bool FrameWarpEngine::onBeforePresent(ID3D12CommandQueue* queue, ID3D12Resource*
     const DXGI_FORMAT bbComparableFmt = makeReadableColorFormat(bbDesc.Format);
     if (width == 0 || height == 0 || !ensureTextures(width, height, static_cast<uint32_t>(bbDesc.Format)))
     {
-        recordWarpSkip(status_, status_.pausedReason, WarpSkipBucket::Other);
+        recordWarpSkip(status_, WarpPauseReason::None, WarpSkipBucket::Other);
         return false;
     }
 
@@ -1756,7 +1773,7 @@ bool FrameWarpEngine::onBeforePresent(ID3D12CommandQueue* queue, ID3D12Resource*
     const bool needWait = (fenceValue_ > 0 && fence_->GetCompletedValue() < fenceValue_);
     if (needWait && !waitForGpuFence(fenceValue_, 100u))
     {
-        recordWarpSkip(status_, status_.pausedReason, WarpSkipBucket::Fence);
+        recordWarpSkip(status_, WarpPauseReason::None, WarpSkipBucket::Fence);
         return false;
     }
 
@@ -1807,7 +1824,7 @@ bool FrameWarpEngine::onBeforePresent(ID3D12CommandQueue* queue, ID3D12Resource*
 
     if (FAILED(slot.alloc->Reset()) || FAILED(cmdList_->Reset(slot.alloc, nullptr)))
     {
-        recordWarpSkip(status_, status_.pausedReason, WarpSkipBucket::Other);
+        recordWarpSkip(status_, WarpPauseReason::None, WarpSkipBucket::Other);
         return false;
     }
 
@@ -2138,7 +2155,7 @@ bool FrameWarpEngine::onBeforePresent(ID3D12CommandQueue* queue, ID3D12Resource*
 
     if (FAILED(cmdList_->Close()))
     {
-        recordWarpSkip(status_, status_.pausedReason, WarpSkipBucket::Other);
+        recordWarpSkip(status_, WarpPauseReason::None, WarpSkipBucket::Other);
         return false;
     }
 
