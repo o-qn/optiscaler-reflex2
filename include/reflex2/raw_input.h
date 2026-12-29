@@ -125,15 +125,17 @@ class MouseDeltaRing
         outLeadY = cs.leadY;
     }
 
-    void consumedTravelSnapshot(uint64_t& outSeq, int64_t& outX, int64_t& outY, uint64_t& outTravelX,
-                                uint64_t& outTravelY) const
+    void consumedTravelAndLeadSnapshot(uint64_t& outSeq, int64_t& outTotalX, int64_t& outTotalY, uint64_t& outTravelX,
+                                       uint64_t& outTravelY, int64_t& outLeadX, int64_t& outLeadY) const
     {
         const ConsumedSnapshot cs = readConsumedState();
+        outLeadX = cs.leadX;
+        outLeadY = cs.leadY;
         if (cs.seq == 0)
         {
             outSeq = 0;
-            outX = 0;
-            outY = 0;
+            outTotalX = 0;
+            outTotalY = 0;
             outTravelX = 0;
             outTravelY = 0;
             return;
@@ -143,18 +145,26 @@ class MouseDeltaRing
         if (tryReadSlot(cs.seq, sample))
         {
             outSeq = cs.seq;
-            outX = sample.totalX;
-            outY = sample.totalY;
+            outTotalX = sample.totalX;
+            outTotalY = sample.totalY;
             outTravelX = sample.travelX;
             outTravelY = sample.travelY;
             return;
         }
 
         outSeq = cs.fallbackSeq;
-        outX = cs.totalX;
-        outY = cs.totalY;
+        outTotalX = cs.totalX;
+        outTotalY = cs.totalY;
         outTravelX = cs.travelX;
         outTravelY = cs.travelY;
+    }
+
+    void consumedTravelSnapshot(uint64_t& outSeq, int64_t& outX, int64_t& outY, uint64_t& outTravelX,
+                                uint64_t& outTravelY) const
+    {
+        int64_t leadX = 0;
+        int64_t leadY = 0;
+        consumedTravelAndLeadSnapshot(outSeq, outX, outY, outTravelX, outTravelY, leadX, leadY);
     }
 
     void currentTotalsAndTravel(int64_t& outX, int64_t& outY, uint64_t& outTravelX, uint64_t& outTravelY) const
