@@ -240,6 +240,30 @@ inline DXGI_FORMAT toReadableDepthFormat(DXGI_FORMAT fmt, D3D12_RESOURCE_FLAGS s
 
 inline bool isDeviceRemovedFence(UINT64 value) { return value == UINT64_MAX; }
 
+inline bool isDirectCommandList(ID3D12GraphicsCommandList* cmdList)
+{
+    return cmdList != nullptr && cmdList->GetType() == D3D12_COMMAND_LIST_TYPE_DIRECT;
+}
+
+inline bool isKnownResourceState(uint32_t state) { return state != UINT32_MAX; }
+
+inline bool hasGraphicsOnlyResourceState(uint32_t state)
+{
+    constexpr uint32_t kGraphicsOnlyStates = D3D12_RESOURCE_STATE_DEPTH_WRITE | D3D12_RESOURCE_STATE_DEPTH_READ |
+                                             D3D12_RESOURCE_STATE_PIXEL_SHADER_RESOURCE |
+                                             D3D12_RESOURCE_STATE_RENDER_TARGET | D3D12_RESOURCE_STATE_STREAM_OUT;
+    return state != UINT32_MAX && (state & kGraphicsOnlyStates) != 0u;
+}
+
+inline bool resolveDepthInverted(bool rawDepthInverted, DepthInversionOverride overrideMode)
+{
+    if (overrideMode == DepthInversionOverride::ForceNormal)
+        return false;
+    if (overrideMode == DepthInversionOverride::ForceInverted)
+        return true;
+    return rawDepthInverted;
+}
+
 inline bool shouldTransitionToCopySource(uint32_t state)
 {
     return state != UINT32_MAX && state != 0u && (state & D3D12_RESOURCE_STATE_COPY_SOURCE) == 0u;
@@ -269,9 +293,10 @@ inline bool isUsableLiveDepthResource(ID3D12Resource* res)
     DXGI_FORMAT rawSrvFmt = DXGI_FORMAT_UNKNOWN;
     if (classifyPackedDepthStencil(desc.Format, rawFmt, rawSrvFmt))
         return false;
+    // Reject typed depth-only formats (D32_FLOAT / D16_UNORM): D3D12 cannot create SRVs on them
+    // without a *_TYPELESS resource format; only SRV-compatible formats are safe for live reads.
     return desc.Format == DXGI_FORMAT_R32_FLOAT || desc.Format == DXGI_FORMAT_R32_TYPELESS ||
-           desc.Format == DXGI_FORMAT_D32_FLOAT || desc.Format == DXGI_FORMAT_R16_UNORM ||
-           desc.Format == DXGI_FORMAT_R16_TYPELESS || desc.Format == DXGI_FORMAT_D16_UNORM;
+           desc.Format == DXGI_FORMAT_R16_UNORM || desc.Format == DXGI_FORMAT_R16_TYPELESS;
 }
 
 inline float hudColorModeForFormat(DXGI_FORMAT fmt)
