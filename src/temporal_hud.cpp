@@ -82,10 +82,10 @@ TemporalHudStep TemporalHudTracker::prepareFrame(uint32_t frameId, const CameraC
     }
 
     const Vec3 zeroPos { 0.0f, 0.0f, 0.0f };
-    const Vec3 curViewFwd = (curCam.viewToClip.m[11] < -0.5f) ? math::vec3Scale(curCam.fwd, -1.0f) : curCam.fwd;
-    const Vec3 prevViewFwd = (prevCam_.viewToClip.m[11] < -0.5f) ? math::vec3Scale(prevCam_.fwd, -1.0f) : prevCam_.fwd;
-    const Mat4 centeredCurW2V = math::buildWorldToView(zeroPos, curCam.right, curCam.up, curViewFwd);
-    const Mat4 centeredPrevW2V = math::buildWorldToView(zeroPos, prevCam_.right, prevCam_.up, prevViewFwd);
+    const Mat4 centeredCurW2V = math::buildWorldToView(zeroPos, curCam.right, curCam.up, curCam.fwd,
+                                                       math::isRightHandedViewToClip(curCam.viewToClip));
+    const Mat4 centeredPrevW2V = math::buildWorldToView(zeroPos, prevCam_.right, prevCam_.up, prevCam_.fwd,
+                                                        math::isRightHandedViewToClip(prevCam_.viewToClip));
 
     if (!outMatrix32 || !math::buildLatewarpMatrixBuffer(outMatrix32, centeredCurW2V, curCam.viewToClip,
                                                          centeredPrevW2V, prevCam_.viewToClip))
@@ -153,11 +153,9 @@ TemporalHudStep TemporalHudTracker::prepareFrameFromAngles(uint32_t frameId, con
     math::rotateCameraBasis(curCam.right, curCam.up, curCam.fwd, math::degToRad(-deltaYawDeg),
                             math::degToRad(-deltaPitchDeg), prevRight, prevUp, prevFwd);
     const Vec3 zeroPos { 0.0f, 0.0f, 0.0f };
-    const bool rhView = (curCam.viewToClip.m[11] < -0.5f);
-    const Vec3 curViewFwd = rhView ? math::vec3Scale(curCam.fwd, -1.0f) : curCam.fwd;
-    const Vec3 prevViewFwd = rhView ? math::vec3Scale(prevFwd, -1.0f) : prevFwd;
-    const Mat4 centeredCurW2V = math::buildWorldToView(zeroPos, curCam.right, curCam.up, curViewFwd);
-    const Mat4 centeredPrevW2V = math::buildWorldToView(zeroPos, prevRight, prevUp, prevViewFwd);
+    const bool rhView = math::isRightHandedViewToClip(curCam.viewToClip);
+    const Mat4 centeredCurW2V = math::buildWorldToView(zeroPos, curCam.right, curCam.up, curCam.fwd, rhView);
+    const Mat4 centeredPrevW2V = math::buildWorldToView(zeroPos, prevRight, prevUp, prevFwd, rhView);
 
     if (!outMatrix32 || !math::buildLatewarpMatrixBuffer(outMatrix32, centeredCurW2V, curCam.viewToClip,
                                                          centeredPrevW2V, curCam.viewToClip))

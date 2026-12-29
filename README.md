@@ -42,6 +42,7 @@ include/reflex2/
   math.h                         Row-major 4x4 math, world-up helpers, mirror-pad layout, MatrixBuffer builder
   camera_tracker.h               Camera history, frame-pair lookup, pitched calibration, pivot & pause detection
   draw_ahead.h                   Header-only Draw Ahead velocity & braking predictor
+  engine_policy.h                Header-only snapshot freshness, legacy tag, universal ring, and pivot policies
   fg_cadence.h                   Frame Generation cadence and spaced-present phase tracker
   temporal_hud.h                 Temporal static-HUD reprojection matrix & update gating
   mv_camera.h                    8x8 motion-vector camera rotation estimator
@@ -55,8 +56,9 @@ shaders/                         12 SM5.0 HLSL compute shaders:
                                    fg_unhud_cs, gun_mask_cs, hud_diff_cs, mirror_pad_r_cs,
                                    mirror_pad_rgba_cs, mv_camera_probe_cs, temporal_hud_mask_cs,
                                    temporal_hud_update_cs
-tests/                           8 standalone C++20 unit tests (math, camera_tracker, raw_input,
-                                 fg_cadence, temporal_hud, mv_camera, draw_ahead, latewarp_ngx)
+tests/                           9 standalone C++20 unit tests (math, camera_tracker, raw_input,
+                                 fg_cadence, temporal_hud, mv_camera, draw_ahead, latewarp_ngx,
+                                 engine_policy)
 ```
 
 ## Building and running tests
@@ -81,6 +83,7 @@ g++ -std=c++20 -Wall -Wextra -Werror -Iinclude src/math.cpp src/temporal_hud.cpp
 g++ -std=c++20 -Wall -Wextra -Werror -Iinclude src/math.cpp src/mv_camera.cpp tests/test_mv_camera.cpp -o build/test_mv_camera && ./build/test_mv_camera
 g++ -std=c++20 -Wall -Wextra -Werror -Iinclude tests/test_draw_ahead.cpp -o build/test_draw_ahead && ./build/test_draw_ahead
 g++ -std=c++20 -Wall -Wextra -Werror -Iinclude src/latewarp_ngx_d3d12.cpp tests/test_latewarp_ngx.cpp -o build/test_latewarp_ngx && ./build/test_latewarp_ngx
+g++ -std=c++20 -Wall -Wextra -Werror -Iinclude src/math.cpp src/temporal_hud.cpp tests/test_engine_policy.cpp -o build/test_engine_policy && ./build/test_engine_policy
 ```
 
 ## Host integration guide
