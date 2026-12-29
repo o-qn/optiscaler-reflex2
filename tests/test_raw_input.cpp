@@ -527,6 +527,157 @@ bool testConcurrentProducerReaders()
     return true;
 }
 
+bool testConsumedTravelAndLeadSnapshot()
+{
+    MouseDeltaRing ring;
+    uint64_t seq = 99;
+    int64_t totX = 99;
+    int64_t totY = 99;
+    uint64_t trvX = 99;
+    uint64_t trvY = 99;
+    int64_t leadX = 99;
+    int64_t leadY = 99;
+
+    // Initial state must be zeroed across all 7 outputs.
+    ring.consumedTravelAndLeadSnapshot(seq, totX, totY, trvX, trvY, leadX, leadY);
+    if (seq != 0 || totX != 0 || totY != 0 || trvX != 0 || trvY != 0 || leadX != 0 || leadY != 0)
+    {
+        std::fprintf(stderr, "initial consumedTravelAndLeadSnapshot should be zero\n");
+        return false;
+    }
+
+    // markConsumed(0, lead) updates lead while totals/travel stay 0.
+    ring.markConsumed(0, 11, -7);
+    ring.consumedTravelAndLeadSnapshot(seq, totX, totY, trvX, trvY, leadX, leadY);
+    if (seq != 0 || totX != 0 || totY != 0 || trvX != 0 || trvY != 0 || leadX != 11 || leadY != -7)
+    {
+        std::fprintf(stderr, "seq=0 lead update mismatch in consumedTravelAndLeadSnapshot\n");
+        return false;
+    }
+
+    const uint64_t s1 = ring.push(10, -4, 1000);
+    const uint64_t s2 = ring.push(-6, 4, 2000);
+    ring.markConsumed(s2, 5, -2);
+    ring.consumedTravelAndLeadSnapshot(seq, totX, totY, trvX, trvY, leadX, leadY);
+    if (seq != s2 || totX != 4 || totY != 0 || trvX != 16 || trvY != 8 || leadX != 5 || leadY != -2)
+    {
+        std::fprintf(stderr, "consumedTravelAndLeadSnapshot active mismatch\n");
+        return false;
+    }
+
+    // Same-sequence Draw Ahead settle updates lead atomically while keeping totals/travel.
+    ring.markConsumed(s2, 0, 0);
+    ring.consumedTravelAndLeadSnapshot(seq, totX, totY, trvX, trvY, leadX, leadY);
+    if (seq != s2 || totX != 4 || totY != 0 || trvX != 16 || trvY != 8 || leadX != 0 || leadY != 0)
+    {
+        std::fprintf(stderr, "consumedTravelAndLeadSnapshot settle mismatch\n");
+        return false;
+    }
+
+    // Evict s2 from the ring and verify fallback totals + travel + lead remain consistent.
+    ring.markConsumed(s2, -13, 9);
+    constexpr size_t kExtra = MouseDeltaRing::kCapacity + 64u;
+    for (size_t i = 0; i < kExtra; ++i)
+        ring.push(1, 1, 3000ull + static_cast<uint64_t>(i) * 100ull);
+
+    ring.consumedTravelAndLeadSnapshot(seq, totX, totY, trvX, trvY, leadX, leadY);
+    if (seq != s2 || totX != 4 || totY != 0 || trvX != 16 || trvY != 8 || leadX != -13 || leadY != 9)
+    {
+        std::fprintf(stderr, "consumedTravelAndLeadSnapshot evicted fallback mismatch\n");
+        return false;
+    }
+    (void) s1;
+    return true;
+}
+
+bool testConcurrentTravelAndLeadAtomicity()
+{
+    MouseDeltaRing ring;
+    std::atomic<bool> done { false };
+    std::atomic<bool> failed { false };
+    constexpr uint64_t kTotalPushes = 40000ull;
+    constexpr int64_t kInvariantBase = 1000000LL;
+
+    // Writer advances physical totalX by +1 / totalY by -2 and shifts leadX / leadY
+    // inversely so totalX + leadX == kInvariantBase and totalY + leadY == -kInvariantBase
+    // holds at EVERY committed state. Any torn read between totalX and leadX breaks this!
+    std::thread writer(
+        [&]()
+        {
+            for (uint64_t i = 1ull; i <= kTotalPushes; ++i)
+            {
+                const uint64_t seq = ring.push(1, -2, i * 100ull);
+                const int64_t totalX = static_cast<int64_t>(seq);
+                const int64_t totalY = -2LL * totalX;
+                ring.markConsumed(seq, kInvariantBase - totalX, -kInvariantBase - totalY);
+            }
+            done.store(true, std::memory_order_release);
+        });
+
+    auto readerWork = [&]()
+    {
+        uint64_t prevSeq = 0;
+        while (!done.load(std::memory_order_acquire))
+        {
+            uint64_t seq = 0;
+            int64_t totX = 0;
+            int64_t totY = 0;
+            uint64_t trvX = 0;
+            uint64_t trvY = 0;
+            int64_t leadX = 0;
+            int64_t leadY = 0;
+            ring.consumedTravelAndLeadSnapshot(seq, totX, totY, trvX, trvY, leadX, leadY);
+
+            if (seq < prevSeq)
+                failed.store(true, std::memory_order_release);
+            if (seq == 0)
+            {
+                if (totX != 0 || totY != 0 || trvX != 0 || trvY != 0 || leadX != 0 || leadY != 0)
+                    failed.store(true, std::memory_order_release);
+            }
+            else
+            {
+                if (totX != static_cast<int64_t>(seq) || totY != -2LL * totX || trvX != seq || trvY != 2ull * seq ||
+                    (totX + leadX) != kInvariantBase || (totY + leadY) != -kInvariantBase)
+                {
+                    failed.store(true, std::memory_order_release);
+                }
+            }
+            prevSeq = seq;
+        }
+    };
+
+    std::thread reader1(readerWork);
+    std::thread reader2(readerWork);
+    std::thread reader3(readerWork);
+    writer.join();
+    reader1.join();
+    reader2.join();
+    reader3.join();
+
+    if (failed.load(std::memory_order_acquire))
+    {
+        std::fprintf(stderr, "concurrent consumedTravelAndLeadSnapshot tore total/lead state\n");
+        return false;
+    }
+
+    uint64_t finalSeq = 0;
+    int64_t finalX = 0;
+    int64_t finalY = 0;
+    uint64_t finalTx = 0;
+    uint64_t finalTy = 0;
+    int64_t finalLeadX = 0;
+    int64_t finalLeadY = 0;
+    ring.consumedTravelAndLeadSnapshot(finalSeq, finalX, finalY, finalTx, finalTy, finalLeadX, finalLeadY);
+    if (finalSeq != kTotalPushes || finalX != static_cast<int64_t>(kTotalPushes) ||
+        (finalX + finalLeadX) != kInvariantBase || (finalY + finalLeadY) != -kInvariantBase)
+    {
+        std::fprintf(stderr, "final consumedTravelAndLeadSnapshot mismatch\n");
+        return false;
+    }
+    return true;
+}
+
 bool testRawMouseInputLifecycle()
 {
     RawMouseInput input;
@@ -573,6 +724,10 @@ int main()
     if (!testConcurrentMarkConsumedAndReaders())
         return 1;
     if (!testConcurrentProducerReaders())
+        return 1;
+    if (!testConsumedTravelAndLeadSnapshot())
+        return 1;
+    if (!testConcurrentTravelAndLeadAtomicity())
         return 1;
     if (!testRawMouseInputLifecycle())
         return 1;

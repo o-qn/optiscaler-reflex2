@@ -16,6 +16,12 @@ namespace
 constexpr size_t kGridDim = 8u;
 constexpr size_t kGridCount = kGridDim * kGridDim;
 constexpr size_t kMinSamples = 12u;
+constexpr float kFarPlaneEps = 1e-6f;
+constexpr float kSkyboxZeroMvPx = 0.01f;
+constexpr double kMinTranslationCheckRotDeg = 0.15;
+constexpr double kMinTranslationRmsDeg = 0.010;
+constexpr double kTranslationWinsRmsRatio = 0.65;
+constexpr double kMinStratumInvZRatio = 1.35;
 
 struct Vec3d
 {
@@ -29,10 +35,15 @@ struct Mat3d
     double m[3][3] {};
 };
 
-struct RayPair
+struct RaySample
 {
     Vec3d cur {};
     Vec3d prev {};
+    double curX = 0.0;
+    double curY = 0.0;
+    double prevX = 0.0;
+    double prevY = 0.0;
+    double invZ = 0.0;
 };
 
 Vec3d vec3dCross(const Vec3d& a, const Vec3d& b)
@@ -193,7 +204,7 @@ double rotationAngleDeg(const Mat3d& r)
     return math::radToDeg(static_cast<float>(angleRad));
 }
 
-void refineSo3Step(const RayPair* rays, size_t rayCount, Mat3d& rot, double cauchySigmaRad, double maxAcceptRad)
+void refineSo3Step(const RaySample* rays, size_t rayCount, Mat3d& rot, double cauchySigmaRad, double maxAcceptRad)
 {
     double h[3][3] {};
     double g[3] {};
@@ -254,6 +265,14 @@ float computeMedian(float* values, size_t count)
     return 0.5f * (values[count / 2u - 1u] + values[count / 2u]);
 }
 
+double computeMedianDouble(double* values, size_t count)
+{
+    std::sort(values, values + count);
+    if ((count & 1u) != 0u)
+        return values[count / 2u];
+    return 0.5 * (values[count / 2u - 1u] + values[count / 2u]);
+}
+
 struct Candidate
 {
     float u = 0.0f;
@@ -262,6 +281,125 @@ struct Candidate
     float mvPxY = 0.0f;
     float depth = 0.0f;
 };
+
+bool isFarPlaneDepth(float depth, bool depthInverted)
+{
+    return depthInverted ? (depth <= kFarPlaneEps) : (depth >= 1.0f - kFarPlaneEps);
+}
+
+bool isUnwrittenSkybox(const Candidate& c, bool depthInverted)
+{
+    return isFarPlaneDepth(c.depth, depthInverted) && std::fabs(c.mvPxX) <= kSkyboxZeroMvPx &&
+           std::fabs(c.mvPxY) <= kSkyboxZeroMvPx;
+}
+
+double depthToInvZProxy(float depth, bool depthInverted)
+{
+    const double raw = depthInverted ? static_cast<double>(depth) : (1.0 - static_cast<double>(depth));
+    return (raw > 0.0) ? raw : 0.0;
+}
+
+bool buildRaySample(const Candidate& c, float fx, float fy, float invW, float invH, bool depthInverted, bool hasDepth,
+                    RaySample& outSample, float* outDYaw = nullptr, float* outDPitch = nullptr)
+{
+    const float ndcX = c.u * 2.0f - 1.0f;
+    const float ndcY = 1.0f - c.v * 2.0f;
+    const float prevNdcX = ndcX + c.mvPxX * invW;
+    const float prevNdcY = ndcY - c.mvPxY * invH;
+
+    if (std::fabs(prevNdcX) > 2.5f || std::fabs(prevNdcY) > 2.5f)
+        return false;
+
+    const double curX = static_cast<double>(ndcX) / static_cast<double>(fx);
+    const double curY = static_cast<double>(ndcY) / static_cast<double>(fy);
+    const double prevX = static_cast<double>(prevNdcX) / static_cast<double>(fx);
+    const double prevY = static_cast<double>(prevNdcY) / static_cast<double>(fy);
+
+    const float dYaw = math::radToDeg(static_cast<float>(std::atan2(prevX, 1.0) - std::atan2(curX, 1.0)));
+    const float dPitch = math::radToDeg(static_cast<float>(std::atan2(prevY, 1.0) - std::atan2(curY, 1.0)));
+    if (!std::isfinite(dYaw) || !std::isfinite(dPitch))
+        return false;
+
+    outSample.cur = vec3dNormalize({ curX, curY, 1.0 });
+    outSample.prev = vec3dNormalize({ prevX, prevY, 1.0 });
+    outSample.curX = curX;
+    outSample.curY = curY;
+    outSample.prevX = prevX;
+    outSample.prevY = prevY;
+    outSample.invZ = hasDepth ? depthToInvZProxy(c.depth, depthInverted) : 1.0;
+    if (outDYaw)
+        *outDYaw = dYaw;
+    if (outDPitch)
+        *outDPitch = dPitch;
+    return true;
+}
+
+struct TranslationFit
+{
+    double t[3] {};
+    double rmsErrRad = 0.0;
+    bool valid = false;
+};
+
+TranslationFit fitPureTranslation(const RaySample* samples, const double* scales, size_t count)
+{
+    TranslationFit fit {};
+    if (count < 3u)
+        return fit;
+
+    double h[3][3] {};
+    double g[3] {};
+    for (size_t i = 0; i < count; ++i)
+    {
+        const RaySample& s = samples[i];
+        const double sc = scales ? scales[i] : 1.0;
+        const double w = 1.0 / (1.0 + s.curX * s.curX + s.curY * s.curY);
+
+        // Linearized projection constraints for prev_dir = (curX - sc*tx, curY - sc*ty, 1 - sc*tz):
+        //   sc * tx - sc * prevX * tz = curX - prevX
+        //   sc * ty - sc * prevY * tz = curY - prevY
+        const double r1[3] = { sc, 0.0, -sc * s.prevX };
+        const double b1 = s.curX - s.prevX;
+        const double r2[3] = { 0.0, sc, -sc * s.prevY };
+        const double b2 = s.curY - s.prevY;
+
+        for (int r = 0; r < 3; ++r)
+        {
+            g[r] += w * (r1[r] * b1 + r2[r] * b2);
+            for (int c = r; c < 3; ++c)
+                h[r][c] += w * (r1[r] * r1[c] + r2[r] * r2[c]);
+        }
+    }
+
+    h[1][0] = h[0][1];
+    h[2][0] = h[0][2];
+    h[2][1] = h[1][2];
+    h[0][0] += 1e-9;
+    h[1][1] += 1e-9;
+    h[2][2] += 1e-9;
+
+    if (!solve3x3(h, g, fit.t))
+        return fit;
+
+    double sumSq = 0.0;
+    for (size_t i = 0; i < count; ++i)
+    {
+        const RaySample& s = samples[i];
+        const double sc = scales ? scales[i] : 1.0;
+        const double dz = 1.0 - sc * fit.t[2];
+        if (!std::isfinite(dz) || dz <= 0.1)
+            return fit;
+        const Vec3d pred = vec3dNormalize({ s.curX - sc * fit.t[0], s.curY - sc * fit.t[1], dz });
+        const double err = rayAngularErrorRad(pred, s.prev);
+        if (!std::isfinite(err))
+            return fit;
+        sumSq += err * err;
+    }
+
+    fit.rmsErrRad = std::sqrt(sumSq / static_cast<double>(count));
+    fit.valid = std::isfinite(fit.rmsErrRad);
+    return fit;
+}
 
 } // namespace
 
@@ -307,6 +445,18 @@ MvRotationEstimate estimateRotationFromMvGrid(const MvProbeSample samples[64], u
     size_t keepCount = count;
     if (hasDepth)
     {
+        // Exclude unwritten far-plane skybox pixels whose MVs were cleared to (0, 0).
+        // Skyboxes that write real rotation MVs are retained (highest parallax immunity).
+        size_t filteredCount = 0;
+        for (size_t i = 0; i < count; ++i)
+        {
+            if (!isUnwrittenSkybox(candidates[i], depthInverted))
+                candidates[filteredCount++] = candidates[i];
+        }
+        count = filteredCount;
+        if (count < kMinSamples)
+            return result;
+
         std::sort(candidates.begin(), candidates.begin() + static_cast<ptrdiff_t>(count),
                   [depthInverted](const Candidate& a, const Candidate& b)
                   { return depthInverted ? (a.depth < b.depth) : (a.depth > b.depth); });
@@ -319,34 +469,20 @@ MvRotationEstimate estimateRotationFromMvGrid(const MvProbeSample samples[64], u
     const float invW = 2.0f / static_cast<float>(mvWidth);
     const float invH = 2.0f / static_cast<float>(mvHeight);
 
-    std::array<RayPair, kGridCount> rays {};
+    std::array<RaySample, kGridCount> rays {};
     std::array<float, kGridCount> yawSamples {};
     std::array<float, kGridCount> pitchSamples {};
     size_t rayCount = 0;
 
     for (size_t i = 0; i < keepCount; ++i)
     {
-        const Candidate& c = candidates[i];
-        const float ndcX = c.u * 2.0f - 1.0f;
-        const float ndcY = 1.0f - c.v * 2.0f;
-        const float prevNdcX = ndcX + c.mvPxX * invW;
-        const float prevNdcY = ndcY - c.mvPxY * invH;
-
-        if (std::fabs(prevNdcX) > 2.5f || std::fabs(prevNdcY) > 2.5f)
+        RaySample rs {};
+        float dYaw = 0.0f;
+        float dPitch = 0.0f;
+        if (!buildRaySample(candidates[i], fx, fy, invW, invH, depthInverted, hasDepth, rs, &dYaw, &dPitch))
             continue;
 
-        const double curX = static_cast<double>(ndcX) / static_cast<double>(fx);
-        const double curY = static_cast<double>(ndcY) / static_cast<double>(fy);
-        const double prevX = static_cast<double>(prevNdcX) / static_cast<double>(fx);
-        const double prevY = static_cast<double>(prevNdcY) / static_cast<double>(fy);
-
-        const float dYaw = math::radToDeg(static_cast<float>(std::atan2(prevX, 1.0) - std::atan2(curX, 1.0)));
-        const float dPitch = math::radToDeg(static_cast<float>(std::atan2(prevY, 1.0) - std::atan2(curY, 1.0)));
-        if (!std::isfinite(dYaw) || !std::isfinite(dPitch))
-            continue;
-
-        rays[rayCount].cur = vec3dNormalize({ curX, curY, 1.0 });
-        rays[rayCount].prev = vec3dNormalize({ prevX, prevY, 1.0 });
+        rays[rayCount] = rs;
         yawSamples[rayCount] = dYaw;
         pitchSamples[rayCount] = dPitch;
         ++rayCount;
@@ -407,6 +543,127 @@ MvRotationEstimate estimateRotationFromMvGrid(const MvProbeSample samples[64], u
 
     if (finalInliers * 100u < rayCount * 55u)
         return result;
+
+    // Reject pure camera translation (e.g. indoor close-wall lateral strafing) when a 3-DOF
+    // translation model explains the rotation inliers significantly better than SO(3) rotation,
+    // or when nearer background depth strata scale linearly with 1/depth (parallax).
+    if (finalRotDeg > kMinTranslationCheckRotDeg)
+    {
+        std::array<RaySample, kGridCount> inlierSamples {};
+        std::array<double, kGridCount> inlierInvZ {};
+        size_t inlierCount = 0;
+        double sumSqRot = 0.0;
+
+        for (size_t i = 0; i < rayCount; ++i)
+        {
+            const Vec3d pred = mat3dMulVec(rot, rays[i].cur);
+            const double err = rayAngularErrorRad(pred, rays[i].prev);
+            if (err <= finalTolRad)
+            {
+                inlierSamples[inlierCount] = rays[i];
+                inlierInvZ[inlierCount] = rays[i].invZ;
+                sumSqRot += err * err;
+                ++inlierCount;
+            }
+        }
+
+        if (inlierCount >= 3u)
+        {
+            const double rmsRotRad = std::sqrt(sumSqRot / static_cast<double>(inlierCount));
+            const TranslationFit transConst = fitPureTranslation(inlierSamples.data(), nullptr, inlierCount);
+
+            TranslationFit transDepth {};
+            double medInvZFar = 0.0;
+            if (hasDepth)
+            {
+                medInvZFar = computeMedianDouble(inlierInvZ.data(), inlierCount);
+                if (medInvZFar > 1e-6)
+                {
+                    std::array<double, kGridCount> invZScales {};
+                    for (size_t i = 0; i < inlierCount; ++i)
+                        invZScales[i] = inlierSamples[i].invZ / medInvZFar;
+                    transDepth = fitPureTranslation(inlierSamples.data(), invZScales.data(), inlierCount);
+                }
+            }
+
+            double bestTransRmsRad = 1e9;
+            if (transConst.valid)
+                bestTransRmsRad = std::min(bestTransRmsRad, transConst.rmsErrRad);
+            if (transDepth.valid)
+                bestTransRmsRad = std::min(bestTransRmsRad, transDepth.rmsErrRad);
+
+            const double minRmsRad = math::degToRad(static_cast<float>(kMinTranslationRmsDeg));
+            if (rmsRotRad > minRmsRad && bestTransRmsRad < kTranslationWinsRmsRatio * rmsRotRad)
+                return result;
+
+            // Cross-stratum depth-parallax check over the next nearer depth band [50%..75%]
+            // (skipping the nearest 25% where held weapons or 3P characters sit).
+            if (hasDepth && transDepth.valid && medInvZFar > 1e-6 && count > keepCount)
+            {
+                const size_t midEnd = std::min(count, keepCount + std::max<size_t>(6u, keepCount / 2u));
+                std::array<RaySample, kGridCount> midSamples {};
+                std::array<double, kGridCount> midInvZ {};
+                size_t midCount = 0;
+
+                for (size_t i = keepCount; i < midEnd; ++i)
+                {
+                    RaySample rs {};
+                    if (buildRaySample(candidates[i], fx, fy, invW, invH, depthInverted, hasDepth, rs))
+                    {
+                        midSamples[midCount] = rs;
+                        midInvZ[midCount] = rs.invZ;
+                        ++midCount;
+                    }
+                }
+
+                if (midCount >= 6u)
+                {
+                    const double medInvZMid = computeMedianDouble(midInvZ.data(), midCount);
+                    if (medInvZMid >= kMinStratumInvZRatio * medInvZFar)
+                    {
+                        std::array<double, kGridCount> midErrR {};
+                        std::array<double, kGridCount> midErrT {};
+                        size_t midValidT = 0;
+                        size_t midInliersR = 0;
+                        size_t midInliersT = 0;
+
+                        for (size_t i = 0; i < midCount; ++i)
+                        {
+                            const double eR =
+                                rayAngularErrorRad(mat3dMulVec(rot, midSamples[i].cur), midSamples[i].prev);
+                            midErrR[i] = eR;
+                            if (eR <= finalTolRad)
+                                ++midInliersR;
+
+                            const double sc = midSamples[i].invZ / medInvZFar;
+                            const double dz = 1.0 - sc * transDepth.t[2];
+                            if (dz > 0.1)
+                            {
+                                const Vec3d predT = vec3dNormalize({ midSamples[i].curX - sc * transDepth.t[0],
+                                                                     midSamples[i].curY - sc * transDepth.t[1], dz });
+                                const double eT = rayAngularErrorRad(predT, midSamples[i].prev);
+                                if (std::isfinite(eT))
+                                {
+                                    midErrT[midValidT++] = eT;
+                                    if (eT <= finalTolRad)
+                                        ++midInliersT;
+                                }
+                            }
+                        }
+
+                        if (midValidT * 100u >= midCount * 55u && midInliersT * 100u >= midCount * 55u &&
+                            midInliersT > midInliersR)
+                        {
+                            const double medErrR = computeMedianDouble(midErrR.data(), midCount);
+                            const double medErrT = computeMedianDouble(midErrT.data(), midValidT);
+                            if (medErrR > finalTolRad && medErrT < 0.5 * medErrR)
+                                return result;
+                        }
+                    }
+                }
+            }
+        }
+    }
 
     const Vec3 prevR { static_cast<float>(rot.m[0][0]), static_cast<float>(rot.m[0][1]),
                        static_cast<float>(rot.m[0][2]) };
