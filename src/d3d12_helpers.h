@@ -247,8 +247,13 @@ inline bool shouldTransitionToCopySource(uint32_t state)
 
 inline bool isSafeLiveCopyState(uint32_t state)
 {
-    return state == D3D12_RESOURCE_STATE_COMMON ||
-           (state != UINT32_MAX && (state & D3D12_RESOURCE_STATE_COPY_SOURCE) != 0u);
+    if (state == UINT32_MAX)
+        return false;
+    if (state == D3D12_RESOURCE_STATE_COMMON || (state & D3D12_RESOURCE_STATE_COPY_SOURCE) != 0u)
+        return true;
+    constexpr uint32_t kSafeSrvReadMask =
+        D3D12_RESOURCE_STATE_NON_PIXEL_SHADER_RESOURCE | D3D12_RESOURCE_STATE_PIXEL_SHADER_RESOURCE;
+    return (state & kSafeSrvReadMask) != 0u && (state & ~kSafeSrvReadMask) == 0u;
 }
 
 inline bool isUsableLiveDepthResource(ID3D12Resource* res)

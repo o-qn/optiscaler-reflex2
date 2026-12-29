@@ -113,7 +113,7 @@ bool FrameWarpEngine::dispatchHudCoverPass(uint32_t presentSlotIdx, uint32_t wid
     }
 
     // Fallback for eValidUntilPresent HUD-less tags in 1x mode when no snapshot was taken earlier.
-    // Skip Present-time live copies unless the tracked state is guaranteed safe (COMMON / COPY_SOURCE).
+    // Skip Present-time live copies unless the tracked state is guaranteed safe (COMMON / COPY_SOURCE / read-only SRV).
     if (!validHudSlot && taggedHudless_ && hasTaggedHudlessFrameId_ && taggedHudlessFrameId_ == targetFrameId &&
         taggedHudlessLifecycle_ == d3d12::kResourceLifecycleValidUntilPresent &&
         d3d12::isSafeLiveCopyState(taggedHudlessState_))
