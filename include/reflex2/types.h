@@ -6,6 +6,11 @@
 namespace reflex2
 {
 
+inline constexpr uint32_t kVersionMajor = 0u;
+inline constexpr uint32_t kVersionMinor = 7u;
+inline constexpr uint32_t kVersionPatch = 0u;
+inline constexpr const char* kVersionString = "0.7.0";
+
 enum class LogLevel : uint8_t
 {
     Info = 0,
@@ -147,6 +152,8 @@ struct WarpStatus
     uint32_t outputWidth = 0;
     uint32_t outputHeight = 0;
     uint32_t detectedFgMultiplier = 1;
+    float fgEffectiveMultiplier = 1.0f;
+    float fgWarpScale = 1.0f;
     float fgBaseMs = 0.0f;
     float fgSpanMs = 0.0f;
     float lastEarlierMs = 0.0f;

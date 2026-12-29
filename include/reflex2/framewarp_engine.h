@@ -2,6 +2,7 @@
 
 #include "reflex2/camera_tracker.h"
 #include "reflex2/draw_ahead.h"
+#include "reflex2/engine_policy.h"
 #include "reflex2/fg_cadence.h"
 #include "reflex2/latewarp_ngx.h"
 #include "reflex2/mv_camera.h"
@@ -148,6 +149,8 @@ class FrameWarpEngine
         uint32_t frameId = 0;
         uint32_t depthW = 0;
         uint32_t depthH = 0;
+        uint64_t timestampUs = 0;
+        uint64_t inFlightFenceValue = 0;
         bool needsExtract = false;
         bool extracted = false;
         bool valid = false;
@@ -160,6 +163,8 @@ class FrameWarpEngine
         uint32_t height = 0;
         uint32_t format = 0;
         uint32_t frameId = 0;
+        uint64_t timestampUs = 0;
+        uint64_t inFlightFenceValue = 0;
         bool valid = false;
     };
 
@@ -182,6 +187,8 @@ class FrameWarpEngine
         int32_t deltaArrivedX = 0;
         int32_t deltaArrivedY = 0;
         uint64_t dtUs = 0;
+        uint64_t timestampUs = 0;
+        uint64_t inFlightFenceValue = 0;
         bool valid = false;
         bool probed = false;
     };
@@ -226,13 +233,16 @@ class FrameWarpEngine
                              int32_t dConsumedX, int32_t dConsumedY, int32_t dArrivedX, int32_t dArrivedY,
                              uint64_t dtUs);
     bool waitForGpuFence(uint64_t targetFence, uint32_t timeoutMs);
+    bool isSnapshotSlotInFlight(uint64_t slotFenceValue) const;
     void markDeviceLost(const char* message);
     void completePendingLatencySample(bool waitedOnPreviousFence);
+    void logFgWarpScaleIfChanged(uint64_t nowUs, float warpScale, float trustScale, float capScale, float ageScale,
+                                 float effMult);
     bool dispatchDepthExtractPass(uint32_t presentSlotIdx, int depthSlot, bool depthFromUpscaler);
     bool dispatchHudCoverPass(uint32_t presentSlotIdx, uint32_t width, uint32_t height, uint32_t bbComparableFmt,
                               uint32_t targetFrameId, uint32_t snapSlot, bool hostFgActive,
                               const FgPresentPhase& fgPhase, ID3D12Resource*& outColourForWarp,
-                              bool& inOutUiMaskInSrvState);
+                              bool& inOutUiMaskInSrvState, int& outUsedHudlessSlot);
     void dispatchNoWarpMaskPass(uint32_t presentSlotIdx, uint32_t width, uint32_t height, uint32_t bbFormat,
                                 uint32_t bbComparableFmt, uint32_t targetFrameId, int depthSlot, bool depthFromUpscaler,
                                 uint32_t depthW, uint32_t depthH, bool depthInverted, bool streamlineDepthFresh,
@@ -244,7 +254,7 @@ class FrameWarpEngine
                                    bool depthFromUpscaler, int mvSlot, ID3D12Resource* depthTex, uint32_t depthW,
                                    uint32_t depthH, bool hostFgActive, const FgPresentPhase& fgPhase,
                                    const CameraConstants& sourceCam, ID3D12Resource*& inOutMask, uint32_t& inOutMaskW,
-                                   uint32_t& inOutMaskH);
+                                   uint32_t& inOutMaskH, int& outUsedMvSlot);
     bool dispatchMvProbePass(uint32_t presentSlotIdx, int depthSlot, bool depthFromUpscaler, int mvSlot,
                              bool useUniversalPath);
     void submitMvProbeOnly(ID3D12CommandQueue* queue, int depthSlot, bool depthFromUpscaler, int mvSlot);
@@ -267,6 +277,7 @@ class FrameWarpEngine
     CameraTracker cameraTracker_;
     TemporalHudTracker temporalHud_;
     FgCadenceTracker fgCadence_;
+    FgWarpGateSmoother fgWarpGate_;
     RawMouseInput rawInput_;
     LatewarpSession latewarp_;
 
@@ -294,6 +305,17 @@ class FrameWarpEngine
     DrawAheadHand drawAheadHand_ {};
     int64_t drawAheadLeadX_ = 0;
     int64_t drawAheadLeadY_ = 0;
+    float drawAheadReachEmaSec_ = 0.0f;
+
+    struct SimLeadEntry
+    {
+        uint32_t frameId = 0;
+        int64_t leadX = 0;
+        int64_t leadY = 0;
+        bool valid = false;
+    };
+    mutable std::mutex simLeadMutex_;
+    SimLeadEntry simLeadRing_[CameraTracker::kSimStartRingSize] {};
 
     CameraConstants prevCalibCam_ {};
     bool hasPrevCalibCam_ = false;
@@ -304,9 +326,8 @@ class FrameWarpEngine
     uint64_t lastStreamlineDepthUs_ = 0;
     uint64_t lastUpscalerDepthUs_ = 0;
 
-    CameraConstants latestUpscalerCam_ {};
-    bool hasUpscalerAnchor_ = false;
-    uint64_t upscalerAnchorUs_ = 0;
+    UpscalerFrameState upscalerFrameRing_[kSnapshotSlots] {};
+    int lastUpscalerFrameSlot_ = -1;
     struct ExternalMouseAnchor
     {
         bool valid = false;
@@ -316,17 +337,14 @@ class FrameWarpEngine
         uint64_t seq = 0;
         uint64_t travelX = 0;
         uint64_t travelY = 0;
+        int64_t leadX = 0;
+        int64_t leadY = 0;
         int64_t arrivedX = 0;
         int64_t arrivedY = 0;
     };
     mutable std::mutex externalMouseMutex_;
     ExternalMouseAnchor externalMouse_ {};
     uint64_t lastConsumedExternalMouseUs_ = 0;
-    int64_t upscalerAnchorMouseX_ = 0;
-    int64_t upscalerAnchorMouseY_ = 0;
-    uint64_t upscalerAnchorMouseSeq_ = 0;
-    uint64_t upscalerAnchorTravelX_ = 0;
-    uint64_t upscalerAnchorTravelY_ = 0;
     int64_t prevUpscalerConsumedX_ = 0;
     int64_t prevUpscalerConsumedY_ = 0;
     int64_t prevUpscalerArrivedX_ = 0;
@@ -348,7 +366,11 @@ class FrameWarpEngine
     uint32_t taggedDepthState_ = 0;
     uint32_t taggedDepthLifecycle_ = 0;
     uint32_t taggedDepthFrameId_ = 0;
+    uint64_t taggedDepthUs_ = 0;
     bool hasTaggedDepthFrameId_ = false;
+    bool taggedDepthPending_ = false;
+    bool taggedDepthPersistent_ = false;
+    bool taggedDepthLiveUsable_ = false;
     ID3D12Resource* taggedHudless_ = nullptr;
     uint32_t taggedHudlessW_ = 0;
     uint32_t taggedHudlessH_ = 0;
@@ -356,6 +378,8 @@ class FrameWarpEngine
     uint32_t taggedHudlessLifecycle_ = 0;
     uint32_t taggedHudlessFrameId_ = 0;
     bool hasTaggedHudlessFrameId_ = false;
+    bool taggedHudlessPending_ = false;
+    bool taggedHudlessPersistent_ = false;
 
     DepthSnapshot depthRing_[kSnapshotSlots] {};
     // Lazily allocated only when onUpscalerInputs() captures depth (zero extra VRAM for pure Streamline games).
@@ -444,6 +468,7 @@ class FrameWarpEngine
     uint32_t temporalHudPing_ = 0;
     uint32_t prevBackbufferFrameId_ = 0;
     bool hasPrevBackbufferFrameId_ = false;
+    bool prevTemporalUniversal_ = false;
     float turnLatencyEmaMs_ = 0.0f;
     float nativeLatencyEmaMs_ = 0.0f;
     struct PendingLatencySample
@@ -468,6 +493,11 @@ class FrameWarpEngine
     bool loggedMsaaDepth_ = false;
     bool loggedMsaaHudless_ = false;
     bool loggedMsaaMv_ = false;
+    bool loggedInFlightDepthSkip_ = false;
+    bool loggedInFlightHudlessSkip_ = false;
+    bool loggedInFlightMvSkip_ = false;
+    float lastLoggedFgWarpScale_ = -1.0f;
+    uint64_t lastFgGateLogUs_ = 0;
     bool deviceLost_ = false;
     std::atomic<bool> initialized_ { false };
 };

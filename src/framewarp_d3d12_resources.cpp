@@ -261,6 +261,14 @@ bool FrameWarpEngine::waitForGpuFence(uint64_t targetFence, uint32_t timeoutMs)
     return WaitForSingleObject(static_cast<HANDLE>(fenceEvent_), timeoutMs) == WAIT_OBJECT_0;
 }
 
+bool FrameWarpEngine::isSnapshotSlotInFlight(uint64_t slotFenceValue) const
+{
+    if (slotFenceValue == 0ull || !fence_)
+        return false;
+    const UINT64 completed = fence_->GetCompletedValue();
+    return reflex2::isSnapshotSlotInFlight(slotFenceValue, completed, d3d12::isDeviceRemovedFence(completed));
+}
+
 bool FrameWarpEngine::ensureCommandObjects()
 {
     const D3D12_HEAP_PROPERTIES uploadHeap = d3d12::makeHeapProps(D3D12_HEAP_TYPE_UPLOAD);
@@ -1045,6 +1053,15 @@ void FrameWarpEngine::snapshotMvOnCmdList(ID3D12GraphicsCommandList* cmdList, co
     const DXGI_FORMAT readableFmt = d3d12::makeReadableColorFormat(desc.Format);
     const uint32_t width = static_cast<uint32_t>(desc.Width);
     const uint32_t height = desc.Height;
+    if (isSnapshotSlotInFlight(mvRing_[slot].inFlightFenceValue))
+    {
+        if (!loggedInFlightMvSkip_)
+        {
+            loggedInFlightMvSkip_ = true;
+            logMessage(LogLevel::Warn, "skipping motion-vector snapshot while previous occupant is in flight on GPU");
+        }
+        return;
+    }
     if (!ensureMvSnapshot(slot, width, height, static_cast<uint32_t>(readableFmt)))
         return;
 
@@ -1093,6 +1110,7 @@ void FrameWarpEngine::snapshotMvOnCmdList(ID3D12GraphicsCommandList* cmdList, co
     entry.deltaArrivedX = dArrivedX;
     entry.deltaArrivedY = dArrivedY;
     entry.dtUs = dtUs;
+    entry.timestampUs = RawMouseInput::nowUs();
     entry.valid = true;
     entry.probed = false;
 }
@@ -1141,6 +1159,16 @@ bool FrameWarpEngine::snapshotDepthOnCmdList(ID3D12GraphicsCommandList* cmdList,
     const uint32_t width = static_cast<uint32_t>(desc.Width);
     const uint32_t height = desc.Height;
     const uint32_t slot = frameId % kSnapshotSlots;
+
+    if (isSnapshotSlotInFlight(depthSnapshotAt(static_cast<int>(slot), isUpscaler).inFlightFenceValue))
+    {
+        if (!loggedInFlightDepthSkip_)
+        {
+            loggedInFlightDepthSkip_ = true;
+            logMessage(LogLevel::Warn, "skipping depth snapshot while previous occupant is in flight on GPU");
+        }
+        return false;
+    }
 
     if (!ensureDepthSnapshot(slot, width, height, static_cast<uint32_t>(readableFmt), static_cast<uint32_t>(snapFlags),
                              isPacked, static_cast<uint32_t>(rawFmt), static_cast<uint32_t>(rawSrvFmt), isUpscaler))
@@ -1204,6 +1232,7 @@ bool FrameWarpEngine::snapshotDepthOnCmdList(ID3D12GraphicsCommandList* cmdList,
     entry.frameId = frameId;
     entry.depthW = (srcW != 0u && srcW <= width) ? srcW : width;
     entry.depthH = (srcH != 0u && srcH <= height) ? srcH : height;
+    entry.timestampUs = RawMouseInput::nowUs();
     entry.extracted = !isPacked;
     entry.valid = true;
     if (!isUpscaler)
@@ -1248,6 +1277,16 @@ void FrameWarpEngine::snapshotHudlessOnCmdList(ID3D12GraphicsCommandList* cmdLis
     const uint32_t height = desc.Height;
     const uint32_t slot = frameId % kSnapshotSlots;
 
+    if (isSnapshotSlotInFlight(hudlessRing_[slot].inFlightFenceValue))
+    {
+        if (!loggedInFlightHudlessSkip_)
+        {
+            loggedInFlightHudlessSkip_ = true;
+            logMessage(LogLevel::Warn, "skipping HUD-less snapshot while previous occupant is in flight on GPU");
+        }
+        return;
+    }
+
     if (!ensureHudlessSnapshot(slot, width, height, static_cast<uint32_t>(desc.Format)))
         return;
 
@@ -1278,6 +1317,7 @@ void FrameWarpEngine::snapshotHudlessOnCmdList(ID3D12GraphicsCommandList* cmdLis
                           D3D12_RESOURCE_STATE_NON_PIXEL_SHADER_RESOURCE);
 
     entry.frameId = frameId;
+    entry.timestampUs = RawMouseInput::nowUs();
     entry.valid = true;
     lastHudlessSlot_ = static_cast<int>(slot);
 }
@@ -1414,6 +1454,7 @@ void FrameWarpEngine::releaseD3D12Resources()
     temporalHudPing_ = 0;
     prevBackbufferFrameId_ = 0;
     hasPrevBackbufferFrameId_ = false;
+    prevTemporalUniversal_ = false;
     lastDepthSlot_ = -1;
     lastHudlessSlot_ = -1;
     lastUpscalerDepthSlot_ = -1;

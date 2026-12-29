@@ -83,14 +83,17 @@ bool FrameWarpEngine::dispatchDepthExtractPass(uint32_t presentSlotIdx, int dept
 bool FrameWarpEngine::dispatchHudCoverPass(uint32_t presentSlotIdx, uint32_t width, uint32_t height,
                                            uint32_t bbComparableFmt, uint32_t targetFrameId, uint32_t snapSlot,
                                            bool hostFgActive, const FgPresentPhase& fgPhase,
-                                           ID3D12Resource*& outColourForWarp, bool& inOutUiMaskInSrvState)
+                                           ID3D12Resource*& outColourForWarp, bool& inOutUiMaskInSrvState,
+                                           int& outUsedHudlessSlot)
 {
     outColourForWarp = colourCopy_;
-    if (hasTaggedHudlessFrameId_ && targetFrameId > taggedHudlessFrameId_ &&
-        (targetFrameId - taggedHudlessFrameId_) > 8u)
+    outUsedHudlessSlot = -1;
+    if (shouldExpireTaggedHudless(taggedHudlessPersistent_, hasTaggedHudlessFrameId_, taggedHudlessFrameId_,
+                                  targetFrameId))
     {
         setTaggedResource(taggedHudless_, nullptr);
         hasTaggedHudlessFrameId_ = false;
+        taggedHudlessPending_ = false;
     }
 
     if (!config_.useHudless || hostFgActive || fgPhase.multiplier != 1u || !fgPhase.isSteady || fgPhase.isGenerated ||
@@ -114,7 +117,9 @@ bool FrameWarpEngine::dispatchHudCoverPass(uint32_t presentSlotIdx, uint32_t wid
 
     // Fallback for eValidUntilPresent HUD-less tags in 1x mode when no snapshot was taken earlier.
     // Skip Present-time live copies unless the tracked state is guaranteed safe (COMMON / COPY_SOURCE / read-only SRV).
-    if (!validHudSlot && taggedHudless_ && hasTaggedHudlessFrameId_ && taggedHudlessFrameId_ == targetFrameId &&
+    const bool hudlessTagMatches =
+        taggedHudlessPersistent_ || (hasTaggedHudlessFrameId_ && taggedHudlessFrameId_ == targetFrameId);
+    if (!validHudSlot && taggedHudless_ && hudlessTagMatches &&
         taggedHudlessLifecycle_ == d3d12::kResourceLifecycleValidUntilPresent &&
         d3d12::isSafeLiveCopyState(taggedHudlessState_))
     {
@@ -125,7 +130,8 @@ bool FrameWarpEngine::dispatchHudCoverPass(uint32_t presentSlotIdx, uint32_t wid
         {
             snapshotHudlessOnCmdList(cmdList_, targetFrameId, taggedHudless_, taggedHudlessState_);
             hudSlot = static_cast<int>(targetFrameId % kSnapshotSlots);
-            validHudSlot = hudlessRing_[hudSlot].valid && hudlessRing_[hudSlot].tex != nullptr;
+            validHudSlot = hudlessRing_[hudSlot].valid && hudlessRing_[hudSlot].frameId == targetFrameId &&
+                           hudlessRing_[hudSlot].tex != nullptr;
         }
     }
 
@@ -177,6 +183,7 @@ bool FrameWarpEngine::dispatchHudCoverPass(uint32_t presentSlotIdx, uint32_t wid
                           D3D12_RESOURCE_STATE_NON_PIXEL_SHADER_RESOURCE);
     inOutUiMaskInSrvState = true;
     outColourForWarp = hl.tex;
+    outUsedHudlessSlot = hudSlot;
     return true;
 }
 
@@ -215,6 +222,13 @@ void FrameWarpEngine::dispatchNoWarpMaskPass(uint32_t presentSlotIdx, uint32_t w
     {
         // In Universal mode the consumed mouse delta only covers 1 frame, so any frame gap > 1
         // means prevBackbuffer_ is >1 frame old and cannot be reprojected with a 1-frame delta.
+        // Also reset when switching between Streamline and Universal frameId namespaces.
+        if (useUniversalPath != prevTemporalUniversal_)
+        {
+            temporalHud_.reset();
+            hasPrevBackbufferFrameId_ = false;
+            prevTemporalUniversal_ = useUniversalPath;
+        }
         const uint32_t maxFrameGap = useUniversalPath ? 1u : TemporalHudTracker::kMaxFrameGap;
         if (!hasPrevBackbufferFrameId_ || targetFrameId < prevBackbufferFrameId_ ||
             (targetFrameId - prevBackbufferFrameId_) > maxFrameGap)
@@ -233,6 +247,12 @@ void FrameWarpEngine::dispatchNoWarpMaskPass(uint32_t presentSlotIdx, uint32_t w
                 deltaX = mvRing_[mvSnapSlot].deltaConsumedX;
                 deltaY = mvRing_[mvSnapSlot].deltaConsumedY;
             }
+            else if (upscalerFrameRing_[mvSnapSlot].valid &&
+                     upscalerFrameRing_[mvSnapSlot].cam.frameId == targetFrameId)
+            {
+                deltaX = upscalerFrameRing_[mvSnapSlot].deltaConsumedX;
+                deltaY = upscalerFrameRing_[mvSnapSlot].deltaConsumedY;
+            }
 
             float predYaw = 0.0f;
             float predPitch = 0.0f;
@@ -247,10 +267,11 @@ void FrameWarpEngine::dispatchNoWarpMaskPass(uint32_t presentSlotIdx, uint32_t w
                     predPitch = static_cast<float>(deltaY) * pitchPerCount;
                 }
             }
-            else if (cameraTracker_.isYawTrusted() && cameraTracker_.isPitchTrusted())
+            else if (cameraTracker_.isYawTrustedForFov(sourceCam.fovYRad) &&
+                     cameraTracker_.isPitchTrustedForFov(sourceCam.fovYRad))
             {
-                predYaw = static_cast<float>(deltaX) * cameraTracker_.signedYawDegPerCount();
-                predPitch = static_cast<float>(deltaY) * cameraTracker_.signedPitchDegPerCount();
+                predYaw = static_cast<float>(deltaX) * cameraTracker_.signedYawDegPerCountForFov(sourceCam.fovYRad);
+                predPitch = static_cast<float>(deltaY) * cameraTracker_.signedPitchDegPerCountForFov(sourceCam.fovYRad);
             }
             hudStep =
                 temporalHud_.prepareFrameFromAngles(targetFrameId, sourceCam, predYaw, predPitch, temporalMatPayload);
@@ -442,8 +463,10 @@ void FrameWarpEngine::dispatchCharacterMaskPass(uint32_t presentSlotIdx, uint32_
                                                 bool depthFromUpscaler, int mvSlot, ID3D12Resource* depthTex,
                                                 uint32_t depthW, uint32_t depthH, bool hostFgActive,
                                                 const FgPresentPhase& fgPhase, const CameraConstants& sourceCam,
-                                                ID3D12Resource*& inOutMask, uint32_t& inOutMaskW, uint32_t& inOutMaskH)
+                                                ID3D12Resource*& inOutMask, uint32_t& inOutMaskW, uint32_t& inOutMaskH,
+                                                int& outUsedMvSlot)
 {
+    outUsedMvSlot = -1;
     if (!config_.thirdPersonCharMask)
     {
         retireCharacterMaskTexture();
@@ -499,11 +522,11 @@ void FrameWarpEngine::dispatchCharacterMaskPass(uint32_t presentSlotIdx, uint32_
     CameraConstants curCam {};
     if (charMvSlot >= 0 && cameraTracker_.findCameraPair(targetFrameId, prevCam, curCam))
     {
-        const Vec3 curViewFwd = (curCam.viewToClip.m[11] < -0.5f) ? math::vec3Scale(curCam.fwd, -1.0f) : curCam.fwd;
-        const Vec3 prevViewFwd = (prevCam.viewToClip.m[11] < -0.5f) ? math::vec3Scale(prevCam.fwd, -1.0f) : prevCam.fwd;
-        const Mat4 curW2V = math::buildWorldToView(zeroPos, curCam.right, curCam.up, curViewFwd);
+        const Mat4 curW2V = math::buildWorldToView(zeroPos, curCam.right, curCam.up, curCam.fwd,
+                                                   math::isRightHandedViewToClip(curCam.viewToClip));
         const Vec3 prevPosRel = math::vec3Sub(prevCam.pos, curCam.pos);
-        const Mat4 prevW2V = math::buildWorldToView(prevPosRel, prevCam.right, prevCam.up, prevViewFwd);
+        const Mat4 prevW2V = math::buildWorldToView(prevPosRel, prevCam.right, prevCam.up, prevCam.fwd,
+                                                    math::isRightHandedViewToClip(prevCam.viewToClip));
         const Mat4 vpCur = math::mat4Mul(curW2V, curCam.viewToClip);
         const Mat4 vpPrev = math::mat4Mul(prevW2V, prevCam.viewToClip);
         Mat4 invVpCur {};
@@ -511,6 +534,7 @@ void FrameWarpEngine::dispatchCharacterMaskPass(uint32_t presentSlotIdx, uint32_
         {
             toPrevClip = math::mat4Mul(invVpCur, vpPrev);
             hasMvForCharMask = true;
+            outUsedMvSlot = charMvSlot;
         }
     }
     std::memcpy(slot.charMaskCbMap, toPrevClip.m, sizeof(toPrevClip.m));
@@ -662,7 +686,7 @@ bool FrameWarpEngine::dispatchMvProbePass(uint32_t presentSlotIdx, int depthSlot
     slot.mvProbeH = mvSnap.mvH;
     slot.mvProbeFovYRad = mvSnap.fovYRad;
     slot.mvProbeAspect = mvSnap.aspect;
-    slot.mvProbeDepthInverted = mvSnap.depthInverted;
+    slot.mvProbeDepthInverted = d3d12::resolveDepthInverted(mvSnap.depthInverted, config_.depthInvertedOverride);
     slot.mvProbeHasDepth = probeHasDepth;
     slot.mvProbeDeltaConsumedX = mvSnap.deltaConsumedX;
     slot.mvProbeDeltaConsumedY = mvSnap.deltaConsumedY;
