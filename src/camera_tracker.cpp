@@ -635,6 +635,11 @@ void CameraTracker::updatePivot(const CameraConstants& prevCam, const CameraCons
         return;
     }
 
+    {
+        std::scoped_lock lock(mutex_);
+        pivotStationaryFrames_ = 0;
+    }
+
     float dist = 0.0f;
     float lat = 0.0f;
     bool hasLat = false;
@@ -687,7 +692,6 @@ void CameraTracker::updatePivot(const CameraConstants& prevCam, const CameraCons
     }
 
     std::scoped_lock lock(mutex_);
-    pivotStationaryFrames_ = 0;
     pivotWindow_[pivotNext_] = dist;
     pivotNext_ = (pivotNext_ + 1) % kPivotWindowSize;
     pivotCount_ = std::min(kPivotWindowSize, pivotCount_ + 1);
@@ -707,10 +711,39 @@ void CameraTracker::updatePivot(const CameraConstants& prevCam, const CameraCons
         const float q1 = sorted[pivotCount_ / 4];
         const float q3 = sorted[(pivotCount_ * 3) / 4];
         const float iqr = q3 - q1;
-        if (iqr <= std::max(0.25f, 0.25f * med))
+        std::array<float, 5> recent {};
+        for (size_t k = 0; k < recent.size(); ++k)
+            recent[k] = pivotWindow_[(pivotNext_ + kPivotWindowSize - recent.size() + k) % kPivotWindowSize];
+        std::array<float, 5> recentSorted = recent;
+        std::sort(recentSorted.begin(), recentSorted.end());
+        const float recentMed = recentSorted[2];
+        const float recentIqr = recentSorted[3] - recentSorted[1];
+        const bool recentTight = (recentIqr <= std::max(0.25f, 0.25f * recentMed));
+
+        if (pivotCount_ > recent.size() && recentTight && std::fabs(recentMed - med) > std::max(0.25f, 0.20f * med))
+        {
+            pivotWindow_.fill(0.0f);
+            std::copy(recent.begin(), recent.end(), pivotWindow_.begin());
+            pivotNext_ = recent.size();
+            pivotCount_ = recent.size();
+            pivotMeters_ = recentMed;
+        }
+        else if (iqr <= std::max(0.25f, 0.25f * med))
+        {
             pivotMeters_ = med;
+        }
+        else if (recentTight)
+        {
+            pivotWindow_.fill(0.0f);
+            std::copy(recent.begin(), recent.end(), pivotWindow_.begin());
+            pivotNext_ = recent.size();
+            pivotCount_ = recent.size();
+            pivotMeters_ = recentMed;
+        }
         else
+        {
             pivotMeters_ = 0.0f;
+        }
     }
 
     if (pivotMeters_ <= 0.0f)
@@ -726,10 +759,43 @@ void CameraTracker::updatePivot(const CameraConstants& prevCam, const CameraCons
         const float latQ1 = latSorted[pivotLateralCount_ / 4];
         const float latQ3 = latSorted[(pivotLateralCount_ * 3) / 4];
         const float latIqr = latQ3 - latQ1;
-        if (latIqr <= std::max(0.15f, 0.25f * std::fabs(latMed)))
+        std::array<float, 5> recentLat {};
+        for (size_t k = 0; k < recentLat.size(); ++k)
+        {
+            recentLat[k] =
+                pivotLateralWindow_[(pivotLateralNext_ + kPivotWindowSize - recentLat.size() + k) % kPivotWindowSize];
+        }
+        std::array<float, 5> recentLatSorted = recentLat;
+        std::sort(recentLatSorted.begin(), recentLatSorted.end());
+        const float recentLatMed = recentLatSorted[2];
+        const float recentLatIqr = recentLatSorted[3] - recentLatSorted[1];
+        const bool recentLatTight = (recentLatIqr <= std::max(0.15f, 0.25f * std::fabs(recentLatMed)));
+
+        if (pivotLateralCount_ > recentLat.size() && recentLatTight &&
+            std::fabs(recentLatMed - latMed) > std::max(0.15f, 0.20f * std::fabs(latMed)))
+        {
+            pivotLateralWindow_.fill(0.0f);
+            std::copy(recentLat.begin(), recentLat.end(), pivotLateralWindow_.begin());
+            pivotLateralNext_ = recentLat.size();
+            pivotLateralCount_ = recentLat.size();
+            pivotLateralMeters_ = recentLatMed;
+        }
+        else if (latIqr <= std::max(0.15f, 0.25f * std::fabs(latMed)))
+        {
             pivotLateralMeters_ = latMed;
+        }
+        else if (recentLatTight)
+        {
+            pivotLateralWindow_.fill(0.0f);
+            std::copy(recentLat.begin(), recentLat.end(), pivotLateralWindow_.begin());
+            pivotLateralNext_ = recentLat.size();
+            pivotLateralCount_ = recentLat.size();
+            pivotLateralMeters_ = recentLatMed;
+        }
         else
+        {
             pivotLateralMeters_ = 0.0f;
+        }
     }
 }
 

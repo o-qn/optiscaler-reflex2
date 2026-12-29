@@ -1754,6 +1754,140 @@ bool testOffAxisPivotRecoveryAndFallback()
     return true;
 }
 
+bool testPivotConsecutiveStationaryAndDynamicBoom()
+{
+    auto makeOrbitCam = [](uint32_t frameId, float yawDeg, float pitchDeg, float dist, float lat)
+    {
+        CameraConstants c = makeCam(frameId, yawDeg, pitchDeg);
+        c.pos = { -c.fwd.x * dist - c.right.x * lat, -c.fwd.y * dist - c.right.y * lat,
+                  -c.fwd.z * dist - c.right.z * lat };
+        return c;
+    };
+
+    // 1. Non-consecutive stationary turns interspersed with rejected translating turns must not wipe pivot.
+    {
+        CameraTracker tracker;
+        constexpr float kTruePivot = 3.6f;
+        CameraConstants prev {};
+        uint32_t frame = 10;
+        for (int i = 0; i < 10; ++i)
+        {
+            CameraConstants cur = makeOrbitCam(frame++, static_cast<float>(i) * 3.0f, 0.0f, kTruePivot, 0.0f);
+            if (i > 0)
+                tracker.updateCalibration(prev, cur, 25, 0);
+            prev = cur;
+        }
+        if (std::fabs(tracker.estimatedPivotDistance() - kTruePivot) > 0.15f)
+        {
+            std::fprintf(stderr, "pivot consecutive test: warmup failed (dist=%.3f)\n",
+                         tracker.estimatedPivotDistance());
+            return false;
+        }
+
+        // 3 stationary-turn frames (dP2 == 0).
+        const Vec3 fixedPos = prev.pos;
+        float yaw = 30.0f;
+        for (int i = 0; i < 3; ++i)
+        {
+            yaw += 3.0f;
+            CameraConstants cur = makeCam(frame++, yaw, 0.0f);
+            cur.pos = fixedPos;
+            tracker.updateCalibration(prev, cur, 25, 0);
+            prev = cur;
+        }
+        // 2 translating/walking turns rejected by residual (dP2 > 1e-6f) -> resets consecutive counter.
+        for (int i = 0; i < 2; ++i)
+        {
+            yaw += 3.0f;
+            CameraConstants cur = makeCam(frame++, yaw, 0.0f);
+            cur.pos = { fixedPos.x, fixedPos.y, fixedPos.z + 0.12f * static_cast<float>(i + 1) };
+            tracker.updateCalibration(prev, cur, 25, 0);
+            prev = cur;
+        }
+        // 3 more stationary-turn frames (dP2 == 0) -> still below 5 consecutive.
+        const Vec3 postWalkPos = prev.pos;
+        for (int i = 0; i < 3; ++i)
+        {
+            yaw += 3.0f;
+            CameraConstants cur = makeCam(frame++, yaw, 0.0f);
+            cur.pos = postWalkPos;
+            tracker.updateCalibration(prev, cur, 25, 0);
+            prev = cur;
+        }
+        if (std::fabs(tracker.estimatedPivotDistance() - kTruePivot) > 0.2f)
+        {
+            std::fprintf(stderr, "pivot consecutive test: non-consecutive stationary frames wiped pivot (dist=%.3f)\n",
+                         tracker.estimatedPivotDistance());
+            return false;
+        }
+
+        // 5 consecutive stationary-turn frames must reset pivot cleanly.
+        for (int i = 0; i < 5; ++i)
+        {
+            yaw += 3.0f;
+            CameraConstants cur = makeCam(frame++, yaw, 0.0f);
+            cur.pos = postWalkPos;
+            tracker.updateCalibration(prev, cur, 25, 0);
+            prev = cur;
+        }
+        if (tracker.pivotSampleCount() != 0 || tracker.estimatedPivotDistance() != 0.0f)
+        {
+            std::fprintf(stderr,
+                         "pivot consecutive test: 5 consecutive stationary frames failed to reset (n=%u d=%.3f)\n",
+                         tracker.pivotSampleCount(), tracker.estimatedPivotDistance());
+            return false;
+        }
+    }
+
+    // 2. Dynamic boom transition & shoulder swap: (D=5.5, S=+0.6) -> (D=3.8, S=-0.55).
+    {
+        CameraTracker tracker;
+        uint32_t frame = 100;
+        float yaw = 0.0f;
+        CameraConstants prev = makeOrbitCam(frame++, yaw, 0.0f, 5.5f, 0.6f);
+        for (int i = 0; i < 12; ++i)
+        {
+            yaw += 3.0f;
+            CameraConstants cur = makeOrbitCam(frame++, yaw, 0.0f, 5.5f, 0.6f);
+            tracker.updateCalibration(prev, cur, 25, 0);
+            prev = cur;
+        }
+        if (std::fabs(tracker.estimatedPivotDistance() - 5.5f) > 0.15f ||
+            std::fabs(tracker.estimatedPivotLateralOffset() - 0.6f) > 0.15f)
+        {
+            std::fprintf(stderr, "dynamic boom test: initial lock failed (D=%.3f S=%.3f)\n",
+                         tracker.estimatedPivotDistance(), tracker.estimatedPivotLateralOffset());
+            return false;
+        }
+
+        // Feed 6 new pairs at (D=3.8, S=-0.55); once 5 new frames arrive, pivot must stay non-zero and snap.
+        for (int i = 0; i < 6; ++i)
+        {
+            const float y0 = yaw;
+            const float y1 = yaw + 3.0f;
+            yaw = y1;
+            const uint32_t f0 = frame++;
+            const uint32_t f1 = frame++;
+            tracker.updateCalibration(makeOrbitCam(f0, y0, 0.0f, 3.8f, -0.55f),
+                                      makeOrbitCam(f1, y1, 0.0f, 3.8f, -0.55f), 25, 0);
+            if (i >= 4 && tracker.estimatedPivotDistance() <= 0.0f)
+            {
+                std::fprintf(stderr, "dynamic boom test: pivot dropped to 0 at new sample %d\n", i + 1);
+                return false;
+            }
+        }
+        if (std::fabs(tracker.estimatedPivotDistance() - 3.8f) > 0.2f ||
+            std::fabs(tracker.estimatedPivotLateralOffset() - (-0.55f)) > 0.15f)
+        {
+            std::fprintf(stderr, "dynamic boom test: did not converge (D=%.3f S=%.3f expected 3.8, -0.55)\n",
+                         tracker.estimatedPivotDistance(), tracker.estimatedPivotLateralOffset());
+            return false;
+        }
+    }
+
+    return true;
+}
+
 } // namespace
 
 int main()
@@ -1801,6 +1935,8 @@ int main()
     if (!testFovBucketSwitchRetentionAndLru())
         return 1;
     if (!testOffAxisPivotRecoveryAndFallback())
+        return 1;
+    if (!testPivotConsecutiveStationaryAndDynamicBoom())
         return 1;
     std::printf("test_camera_tracker: all tests passed\n");
     return 0;
