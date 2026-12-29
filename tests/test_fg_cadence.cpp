@@ -488,6 +488,373 @@ bool testHighFpsSubDtFloor()
     return true;
 }
 
+bool testFractionalCadence35Fps120Hz()
+{
+    // 1. 35 base FPS @ 120Hz cap -> alternating 3, 4, 3, 4 presents/frame at constant 8.333ms spacing.
+    {
+        FgCadenceTracker tracker;
+        uint64_t ts = 10000;
+        constexpr uint64_t kSubDtUs = 8333;
+        uint32_t overflowsAfterWarmup = 0;
+        uint64_t maxEarlierAfterWarmup = 0;
+        bool sawSteady = false;
+
+        for (uint32_t f = 1; f <= 12; ++f)
+        {
+            const uint32_t count = (f % 2 == 1) ? 3u : 4u;
+            float prevPhase = 0.0f;
+            for (uint32_t k = 0; k < count; ++k)
+            {
+                const FgPresentPhase p = tracker.observePresent(f, ts, FgTimingMode::Auto, true);
+                ts += kSubDtUs;
+                if (f >= 4)
+                {
+                    if (p.multiplier != 4u)
+                    {
+                        std::fprintf(stderr, "fractional 3,4 stuck at mult=%u on frame %u\n", p.multiplier, f);
+                        return false;
+                    }
+                    if (p.overflow)
+                        ++overflowsAfterWarmup;
+                    if (p.phaseT <= prevPhase - 1e-4f || p.phaseT <= 0.0f || p.phaseT > 1.0f)
+                    {
+                        std::fprintf(stderr, "fractional 3,4 non-monotonic phaseT=%.3f (prev=%.3f) at f=%u k=%u\n",
+                                     p.phaseT, prevPhase, f, k);
+                        return false;
+                    }
+                    if (p.isSteady)
+                        sawSteady = true;
+                    if (p.targetEarlierUs > maxEarlierAfterWarmup)
+                        maxEarlierAfterWarmup = p.targetEarlierUs;
+                }
+                prevPhase = p.phaseT;
+            }
+        }
+        if (overflowsAfterWarmup != 0 || !sawSteady || !tracker.isFractionalCadence() ||
+            std::fabs(tracker.effectiveMultiplier() - 3.5f) > 0.25f || maxEarlierAfterWarmup > 2500ull)
+        {
+            std::fprintf(stderr, "fractional 3,4 cadence failed: ov=%u steady=%d frac=%d eff=%.2f maxEarlier=%llu\n",
+                         overflowsAfterWarmup, sawSteady ? 1 : 0, tracker.isFractionalCadence() ? 1 : 0,
+                         tracker.effectiveMultiplier(), static_cast<unsigned long long>(maxEarlierAfterWarmup));
+            return false;
+        }
+    }
+
+    // 2. 48 base FPS @ 120Hz cap -> alternating 2, 3, 2, 3 presents/frame, then settles to fixed 3x.
+    {
+        FgCadenceTracker tracker;
+        uint64_t ts = 10000;
+        constexpr uint64_t kSubDtUs = 8333;
+        for (uint32_t f = 1; f <= 8; ++f)
+        {
+            const uint32_t count = (f % 2 == 1) ? 2u : 3u;
+            for (uint32_t k = 0; k < count; ++k)
+            {
+                const FgPresentPhase p = tracker.observePresent(f, ts, FgTimingMode::Auto, true);
+                ts += kSubDtUs;
+                if (f >= 4 && (p.overflow || p.multiplier != 3u))
+                {
+                    std::fprintf(stderr, "fractional 2,3 failed at f=%u k=%u: mult=%u ov=%d\n", f, k, p.multiplier,
+                                 p.overflow ? 1 : 0);
+                    return false;
+                }
+            }
+        }
+        if (!tracker.isFractionalCadence())
+        {
+            std::fprintf(stderr, "expected fractionalMode=true during 2,3 alternation\n");
+            return false;
+        }
+        // Settle to fixed 3x for 5 frames -> should exit fractional mode cleanly.
+        for (uint32_t f = 9; f <= 13; ++f)
+        {
+            for (uint32_t k = 0; k < 3u; ++k)
+            {
+                tracker.observePresent(f, ts, FgTimingMode::Auto, true);
+                ts += kSubDtUs;
+            }
+        }
+        if (tracker.isFractionalCadence() || tracker.confirmedMultiplier() != 3u)
+        {
+            std::fprintf(stderr, "expected clean exit from fractional mode to fixed 3x (frac=%d mult=%u)\n",
+                         tracker.isFractionalCadence() ? 1 : 0, tracker.confirmedMultiplier());
+            return false;
+        }
+    }
+    return true;
+}
+
+bool testDynamicMultiplierStepChangeNoSpanSpike()
+{
+    // 1. Startup at 30 base FPS @ 4x Spaced in Auto mode: must NOT spike targetEarlierUs by 18-25ms on lock.
+    {
+        FgCadenceTracker tracker;
+        uint64_t ts = 10000;
+        constexpr uint64_t kSubDtUs = 8333;
+        for (uint32_t f = 1; f <= 6; ++f)
+        {
+            for (uint32_t k = 0; k < 4u; ++k)
+            {
+                const FgPresentPhase p = tracker.observePresent(f, ts, FgTimingMode::Auto, true);
+                ts += kSubDtUs;
+                if (p.multiplier >= 2u && p.targetEarlierUs > 1500ull)
+                {
+                    std::fprintf(stderr, "startup 30@4x Auto spiked targetEarlierUs=%llu at f=%u k=%u\n",
+                                 static_cast<unsigned long long>(p.targetEarlierUs), f, k);
+                    return false;
+                }
+            }
+        }
+        if (tracker.confirmedMultiplier() != 4u)
+        {
+            std::fprintf(stderr, "startup 30@4x failed to lock 4x (mult=%u)\n", tracker.confirmedMultiplier());
+            return false;
+        }
+    }
+
+    // 2. Step change 40 base @ 3x -> 30 base @ 4x -> 40 base @ 3x at fixed 120Hz (dt = 8333us).
+    {
+        FgCadenceTracker tracker;
+        uint64_t ts = 10000;
+        constexpr uint64_t kSubDtUs = 8333;
+
+        // Warm up steady 40@3x.
+        for (uint32_t f = 1; f <= 8; ++f)
+        {
+            for (uint32_t k = 0; k < 3u; ++k)
+            {
+                tracker.observePresent(f, ts, FgTimingMode::Auto, true);
+                ts += kSubDtUs;
+            }
+        }
+        if (tracker.confirmedMultiplier() != 3u)
+        {
+            std::fprintf(stderr, "step change warmup failed to lock 3x\n");
+            return false;
+        }
+
+        // Switch to 30@4x for 6 frames: must lock 4x by frame 11 (2 frames after transition) with 0 overflows & no
+        // spike.
+        uint32_t upOverflows = 0;
+        for (uint32_t f = 9; f <= 14; ++f)
+        {
+            for (uint32_t k = 0; k < 4u; ++k)
+            {
+                const FgPresentPhase p = tracker.observePresent(f, ts, FgTimingMode::Auto, true);
+                ts += kSubDtUs;
+                if (p.overflow)
+                    ++upOverflows;
+                if (p.targetEarlierUs > 1500ull)
+                {
+                    std::fprintf(stderr, "3x->4x switch spiked targetEarlierUs=%llu at f=%u k=%u\n",
+                                 static_cast<unsigned long long>(p.targetEarlierUs), f, k);
+                    return false;
+                }
+                if (f >= 11 && (p.multiplier != 4u || p.frameOffset != 0 || p.subIndex != k))
+                {
+                    std::fprintf(stderr, "3x->4x switch did not converge cleanly by f=%u k=%u (m=%u off=%d sub=%u)\n",
+                                 f, k, p.multiplier, p.frameOffset, p.subIndex);
+                    return false;
+                }
+            }
+        }
+        if (upOverflows != 0u)
+        {
+            std::fprintf(stderr, "3x->4x switch suffered %u overflow skips\n", upOverflows);
+            return false;
+        }
+
+        // Switch back 30@4x -> 40@3x for 6 frames: must lock 3x by frame 17 with no targetEarlierUs spike.
+        for (uint32_t f = 15; f <= 20; ++f)
+        {
+            for (uint32_t k = 0; k < 3u; ++k)
+            {
+                const FgPresentPhase p = tracker.observePresent(f, ts, FgTimingMode::Auto, true);
+                ts += kSubDtUs;
+                if (p.targetEarlierUs > 1500ull)
+                {
+                    std::fprintf(stderr, "4x->3x switch spiked targetEarlierUs=%llu at f=%u k=%u\n",
+                                 static_cast<unsigned long long>(p.targetEarlierUs), f, k);
+                    return false;
+                }
+                if (f >= 17 && (p.multiplier != 3u || p.frameOffset != 0 || p.subIndex != k))
+                {
+                    std::fprintf(stderr, "4x->3x switch did not converge cleanly by f=%u k=%u (m=%u off=%d sub=%u)\n",
+                                 f, k, p.multiplier, p.frameOffset, p.subIndex);
+                    return false;
+                }
+            }
+        }
+    }
+    return true;
+}
+
+bool testSmoothFgWarpGateRampCapAndAge()
+{
+    // 1. Anchor age smoothstep curve checks.
+    if (std::fabs(computeFgAnchorAgeScale(50.0f) - 1.0f) > 1e-5f ||
+        std::fabs(computeFgAnchorAgeScale(65.0f) - 1.0f) > 1e-5f ||
+        std::fabs(computeFgAnchorAgeScale(87.5f) - 0.5f) > 1e-3f ||
+        std::fabs(computeFgAnchorAgeScale(110.0f) - 0.0f) > 1e-5f ||
+        std::fabs(computeFgAnchorAgeScale(140.0f) - 0.0f) > 1e-5f)
+    {
+        std::fprintf(stderr, "computeFgAnchorAgeScale curve mismatch\n");
+        return false;
+    }
+
+    // 2. Smooth trust ramp in/out over ~5 base frames (20 presents @ 4x FG) instead of hard 0<->1 switch.
+    FgWarpGateSmoother gate;
+    FgWarpGateInput in {};
+    in.fgActive = true;
+    in.autoSensitivity = true;
+    in.liveMouse = true;
+    in.fgMultiplier = 4u;
+    in.maxAngleDeg = 2.5f;
+    in.requestedAngleDeg = 1.0f;
+    in.anchorAgeMs = 30.0f;
+
+    // Starts untrusted -> warpScale == 0, CalibratingSensitivity.
+    in.yawTrusted = false;
+    in.pitchTrusted = false;
+    const FgWarpGateResult initRes = gate.evaluate(in);
+    if (initRes.warpScale != 0.0f || !initRes.shouldSkip ||
+        initRes.pauseReason != WarpPauseReason::CalibratingSensitivity)
+    {
+        std::fprintf(stderr, "smooth gate initial untrusted state mismatch\n");
+        return false;
+    }
+
+    // Both axes become trusted -> ramps smoothly over 20 presents (5 base frames @ 4x).
+    in.yawTrusted = true;
+    in.pitchTrusted = true;
+    float prevScale = 0.0f;
+    for (int i = 1; i <= 20; ++i)
+    {
+        const FgWarpGateResult r = gate.evaluate(in);
+        if (r.warpScale <= prevScale || r.shouldSkip)
+        {
+            std::fprintf(stderr, "smooth gate ramp-up failed at step %d: scale=%.4f prev=%.4f\n", i, r.warpScale,
+                         prevScale);
+            return false;
+        }
+        if (i == 1 && r.warpScale > 0.25f)
+        {
+            std::fprintf(stderr, "smooth gate snapped up too abruptly on step 1: %.4f\n", r.warpScale);
+            return false;
+        }
+        prevScale = r.warpScale;
+    }
+    if (std::fabs(prevScale - 1.0f) > 1e-4f)
+    {
+        std::fprintf(stderr, "smooth gate did not reach 1.0 after 5 base frames: got %.4f\n", prevScale);
+        return false;
+    }
+
+    // Brief 2-base-frame (8-present) trust dip must smoothly dip without snapping to 0, then recover to 1.0.
+    in.yawTrusted = false;
+    float dippedScale = 1.0f;
+    for (int i = 0; i < 8; ++i)
+    {
+        const FgWarpGateResult r = gate.evaluate(in);
+        if (r.warpScale >= dippedScale || r.warpScale <= 0.1f)
+        {
+            std::fprintf(stderr, "smooth gate transient dip snapped or failed: i=%d scale=%.4f\n", i, r.warpScale);
+            return false;
+        }
+        dippedScale = r.warpScale;
+    }
+    in.yawTrusted = true;
+    for (int i = 0; i < 12; ++i)
+        gate.evaluate(in);
+    if (std::fabs(gate.currentScale() - 1.0f) > 1e-4f)
+    {
+        std::fprintf(stderr, "smooth gate failed to recover to 1.0 after transient dip: %.4f\n", gate.currentScale());
+        return false;
+    }
+
+    // 3. Sustained cap pinning near 2.5 deg cap smoothly fades warpScale down to 0, then recovers when below 0.8x cap.
+    in.requestedAngleDeg = 2.6f; // >= 0.92 * 2.5
+    float capPrev = 1.0f;
+    for (int i = 1; i <= 20; ++i)
+    {
+        const FgWarpGateResult r = gate.evaluate(in);
+        if (r.capScale >= capPrev && capPrev > 0.0f)
+        {
+            std::fprintf(stderr, "cap-pinning fade did not decrease at step %d: %.4f\n", i, r.capScale);
+            return false;
+        }
+        capPrev = r.capScale;
+    }
+    if (capPrev > 1e-4f)
+    {
+        std::fprintf(stderr, "cap-pinning fade did not reach 0 after 5 base frames: %.4f\n", capPrev);
+        return false;
+    }
+    // Inside hysteresis band (0.85 * 2.5 = 2.125): stays at 0 without flickering.
+    in.requestedAngleDeg = 2.125f;
+    if (gate.evaluate(in).capScale > 1e-4f)
+    {
+        std::fprintf(stderr, "cap-pinning hysteresis failed\n");
+        return false;
+    }
+    // Drop below 0.80 * cap -> smoothly recovers to 1.0 over 5 base frames.
+    in.requestedAngleDeg = 1.0f;
+    for (int i = 0; i < 20; ++i)
+        gate.evaluate(in);
+    if (std::fabs(gate.currentScale() - 1.0f) > 1e-4f)
+    {
+        std::fprintf(stderr, "cap-pinning did not recover to 1.0: %.4f\n", gate.currentScale());
+        return false;
+    }
+
+    // 4. 30 FPS capped 4x FG sawtooth anchor age (55 -> 75 -> 92 -> 108ms): stays smoothly damped, never pulses to 1.0.
+    const float sawAges[4] = { 55.0f, 75.0f, 92.0f, 108.0f };
+    float maxAgeScaleSecondCycle = 0.0f;
+    for (int cycle = 0; cycle < 3; ++cycle)
+    {
+        for (int k = 0; k < 4; ++k)
+        {
+            in.anchorAgeMs = sawAges[k];
+            const FgWarpGateResult r = gate.evaluate(in);
+            if (cycle >= 1 && r.ageScale > maxAgeScaleSecondCycle)
+                maxAgeScaleSecondCycle = r.ageScale;
+        }
+    }
+    if (maxAgeScaleSecondCycle > 0.35f)
+    {
+        std::fprintf(stderr, "30 FPS 4x FG anchor-age sawtooth pulsed too high: %.4f\n", maxAgeScaleSecondCycle);
+        return false;
+    }
+
+    // 5. Missing live mouse still hard-blocks with NoLiveMouse.
+    in.liveMouse = false;
+    const FgWarpGateResult noMouse = gate.evaluate(in);
+    if (!noMouse.shouldSkip || noMouse.warpScale != 0.0f || noMouse.pauseReason != WarpPauseReason::NoLiveMouse)
+    {
+        std::fprintf(stderr, "smooth gate did not hard-block NoLiveMouse\n");
+        return false;
+    }
+    return true;
+}
+
+bool testInterpolateCameraRightHanded()
+{
+    CameraConstants a = makeCam(1, 0.0f);
+    CameraConstants b = makeCam(2, 10.0f);
+    a.viewToClip.m[11] = -1.0f;
+    b.viewToClip.m[11] = -1.0f;
+    const CameraConstants mid = interpolateCamera(a, b, 0.5f);
+    // RH WorldToView puts -fwd in column 2 (m[2], m[6], m[10]).
+    if (std::fabs(mid.worldToView.m[2] - (-mid.fwd.x)) > 1e-4f ||
+        std::fabs(mid.worldToView.m[6] - (-mid.fwd.y)) > 1e-4f ||
+        std::fabs(mid.worldToView.m[10] - (-mid.fwd.z)) > 1e-4f)
+    {
+        std::fprintf(stderr, "interpolateCamera did not build RH WorldToView for RH viewToClip\n");
+        return false;
+    }
+    return true;
+}
+
 } // namespace
 
 int main()
@@ -513,6 +880,14 @@ int main()
     if (!testInterpolateCameraOutOfOrderTimestamps())
         return 1;
     if (!testHighFpsSubDtFloor())
+        return 1;
+    if (!testFractionalCadence35Fps120Hz())
+        return 1;
+    if (!testDynamicMultiplierStepChangeNoSpanSpike())
+        return 1;
+    if (!testSmoothFgWarpGateRampCapAndAge())
+        return 1;
+    if (!testInterpolateCameraRightHanded())
         return 1;
     std::printf("test_fg_cadence: all tests passed\n");
     return 0;

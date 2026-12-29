@@ -38,6 +38,21 @@ Mat4 makePerspectiveLH(float fovYRad, float aspect, float nearZ, float farZ)
     return m;
 }
 
+// Right-handed D3D/Vulkan row-vector perspective matrix (w_clip = -z_view, reversed-Z).
+Mat4 makePerspectiveRH(float fovYRad, float aspect, float nearZ, float farZ)
+{
+    const float h = 1.0f / std::tan(fovYRad * 0.5f);
+    const float w = h / aspect;
+    Mat4 m {};
+    std::memset(m.m, 0, sizeof(m.m));
+    m.m[0] = w;
+    m.m[5] = h;
+    m.m[10] = nearZ / (farZ - nearZ);
+    m.m[11] = -1.0f;
+    m.m[14] = (farZ * nearZ) / (farZ - nearZ);
+    return m;
+}
+
 bool testInverseAndIdentity()
 {
     const Mat4 proj = makePerspectiveLH(math::degToRad(60.0f), 16.0f / 9.0f, 0.1f, 1000.0f);
@@ -672,6 +687,138 @@ bool testOffAxisOrbitEyeOffset()
     return true;
 }
 
+bool testRightHandedViewSpaceProjection()
+{
+    const Mat4 projLH = makePerspectiveLH(math::degToRad(90.0f), 1.0f, 0.1f, 1000.0f);
+    const Mat4 projRH = makePerspectiveRH(math::degToRad(90.0f), 1.0f, 0.1f, 1000.0f);
+    Mat4 nanProj = projRH;
+    nanProj.m[11] = std::nanf("");
+    if (math::isRightHandedViewToClip(projLH) || !math::isRightHandedViewToClip(projRH) ||
+        math::isRightHandedViewToClip(math::mat4Identity()) || math::isRightHandedViewToClip(nanProj))
+    {
+        std::fprintf(stderr, "isRightHandedViewToClip classification failed\n");
+        return false;
+    }
+
+    const Vec3 pos { 2.0f, 1.0f, -3.0f };
+    const Vec3 r0 { 1.0f, 0.0f, 0.0f };
+    const Vec3 u0 { 0.0f, 1.0f, 0.0f };
+    const Vec3 f0 { 0.0f, 0.0f, 1.0f };
+
+    // Rotate camera +10 deg yaw right and +10 deg pitch up.
+    Vec3 rT {}, uT {}, fT {};
+    math::rotateCameraBasis(r0, u0, f0, math::degToRad(10.0f), math::degToRad(10.0f), rT, uT, fT);
+
+    const Mat4 viewRenderedLH = math::buildWorldToView(pos, r0, u0, f0, false);
+    const Mat4 viewTargetLH = math::buildWorldToView(pos, rT, uT, fT, false);
+    const Mat4 viewRenderedRH = math::buildWorldToView(pos, r0, u0, f0, true);
+    const Mat4 viewTargetRH = math::buildWorldToView(pos, rT, uT, fT, true);
+
+    // Point 10m in front of camera must project to NDC (0,0) with positive w_clip in rendered RH view,
+    // and shift to negative NDC X & Y in target RH view (matching LH sign and magnitude!).
+    const float worldPt[4] = { pos.x + 10.0f * f0.x, pos.y + 10.0f * f0.y, pos.z + 10.0f * f0.z, 1.0f };
+    float clipLH[4] {}, clipRH[4] {};
+    math::mat4TransformRowVec4(worldPt, math::mat4Mul(viewTargetLH, projLH), clipLH);
+    math::mat4TransformRowVec4(worldPt, math::mat4Mul(viewTargetRH, projRH), clipRH);
+    if (clipRH[3] <= 0.0f || !approx(clipRH[0] / clipRH[3], clipLH[0] / clipLH[3], 1e-4f) ||
+        !approx(clipRH[1] / clipRH[3], clipLH[1] / clipLH[3], 1e-4f))
+    {
+        std::fprintf(stderr, "RH projection inverted or mismatched LH: RH=(%.4f,%.4f,w=%.3f) LH=(%.4f,%.4f)\n",
+                     clipRH[0] / clipRH[3], clipRH[1] / clipRH[3], clipRH[3], clipLH[0] / clipLH[3],
+                     clipLH[1] / clipLH[3]);
+        return false;
+    }
+
+    // Latewarp matrix buffer for RH must warp target center to the exact same rendered NDC as LH.
+    float bufLH[32] {}, bufRH[32] {};
+    if (!math::buildLatewarpMatrixBuffer(bufLH, viewTargetLH, projLH, viewRenderedLH, projLH) ||
+        !math::buildLatewarpMatrixBuffer(bufRH, viewTargetRH, projRH, viewRenderedRH, projRH))
+    {
+        std::fprintf(stderr, "buildLatewarpMatrixBuffer failed on RH projection\n");
+        return false;
+    }
+    Mat4 mLH {}, mRH {};
+    std::memcpy(mLH.m, bufLH, sizeof(float) * 16);
+    std::memcpy(mRH.m, bufRH, sizeof(float) * 16);
+    const float targetCenter[4] = { 0.0f, 0.0f, 0.5f, 1.0f };
+    float warpedLH[4] {}, warpedRH[4] {};
+    math::mat4TransformRowVec4(targetCenter, mLH, warpedLH);
+    math::mat4TransformRowVec4(targetCenter, mRH, warpedRH);
+    if (!approx(warpedRH[0] / warpedRH[3], warpedLH[0] / warpedLH[3], 1e-4f) ||
+        !approx(warpedRH[1] / warpedRH[3], warpedLH[1] / warpedLH[3], 1e-4f))
+    {
+        std::fprintf(stderr, "RH Latewarp matrix warped opposite/wrong NDC: RH=(%.4f,%.4f) LH=(%.4f,%.4f)\n",
+                     warpedRH[0] / warpedRH[3], warpedRH[1] / warpedRH[3], warpedLH[0] / warpedLH[3],
+                     warpedLH[1] / warpedLH[3]);
+        return false;
+    }
+
+    // Orbit eye offset keeps 3rd-person pivot fixed in NDC under RH view space too.
+    constexpr float kOrbit = 3.0f;
+    constexpr float kLat = -0.7f;
+    const Vec3 orbitOff = math::computeOrbitEyeOffset(f0, fT, kOrbit, r0, rT, kLat);
+    const Mat4 orbitTargetRH = math::buildWorldToView(math::vec3Add(pos, orbitOff), rT, uT, fT, true);
+    const float pivotWorld[4] = {
+        pos.x + kOrbit * f0.x + kLat * r0.x,
+        pos.y + kOrbit * f0.y + kLat * r0.y,
+        pos.z + kOrbit * f0.z + kLat * r0.z,
+        1.0f,
+    };
+    float pivRend[4] {}, pivTarg[4] {};
+    math::mat4TransformRowVec4(pivotWorld, math::mat4Mul(viewRenderedRH, projRH), pivRend);
+    math::mat4TransformRowVec4(pivotWorld, math::mat4Mul(orbitTargetRH, projRH), pivTarg);
+    if (!approx(pivRend[0] / pivRend[3], pivTarg[0] / pivTarg[3], 1e-4f) ||
+        !approx(pivRend[1] / pivRend[3], pivTarg[1] / pivTarg[3], 1e-4f))
+    {
+        std::fprintf(stderr, "RH orbit pivot moved in NDC: rend=(%.4f,%.4f) targ=(%.4f,%.4f)\n",
+                     pivRend[0] / pivRend[3], pivRend[1] / pivRend[3], pivTarg[0] / pivTarg[3],
+                     pivTarg[1] / pivTarg[3]);
+        return false;
+    }
+    return true;
+}
+
+bool testApplyProjectionZoomOffAxisAndJitter()
+{
+    for (bool rh : { false, true })
+    {
+        Mat4 proj = rh ? makePerspectiveRH(math::degToRad(80.0f), 16.0f / 9.0f, 0.1f, 1000.0f)
+                       : makePerspectiveLH(math::degToRad(80.0f), 16.0f / 9.0f, 0.1f, 1000.0f);
+        proj.m[8] = 0.04f;
+        proj.m[9] = -0.03f;
+
+        const Mat4 zoomed = math::applyProjectionZoom(proj, 0.15f, 0.0f);
+        if (!approx(zoomed.m[0], proj.m[0] * 1.15f, 1e-5f) || !approx(zoomed.m[5], proj.m[5] * 1.15f, 1e-5f) ||
+            !approx(zoomed.m[8], proj.m[8] * 1.15f, 1e-5f) || !approx(zoomed.m[9], proj.m[9] * 1.15f, 1e-5f))
+        {
+            std::fprintf(stderr, "applyProjectionZoom did not scale m[8]/m[9] (rh=%d)\n", rh ? 1 : 0);
+            return false;
+        }
+
+        // Target NDC (0,0) must map to rendered NDC (0,0) with zero off-axis drift.
+        const Mat4 view = math::buildWorldToView({ 0.0f, 0.0f, 0.0f }, { 1.0f, 0.0f, 0.0f }, { 0.0f, 1.0f, 0.0f },
+                                                 { 0.0f, 0.0f, 1.0f }, rh);
+        float buf[32] {};
+        if (!math::buildLatewarpMatrixBuffer(buf, view, zoomed, view, proj))
+        {
+            std::fprintf(stderr, "buildLatewarpMatrixBuffer failed on off-axis zoomed proj (rh=%d)\n", rh ? 1 : 0);
+            return false;
+        }
+        Mat4 m {};
+        std::memcpy(m.m, buf, sizeof(float) * 16);
+        const float center[4] = { 0.0f, 0.0f, 0.5f, 1.0f };
+        float out[4] {};
+        math::mat4TransformRowVec4(center, m, out);
+        if (!approx(out[0] / out[3], 0.0f, 1e-4f) || !approx(out[1] / out[3], 0.0f, 1e-4f))
+        {
+            std::fprintf(stderr, "off-axis zoomed proj shifted center NDC to (%.5f, %.5f) (rh=%d)\n", out[0] / out[3],
+                         out[1] / out[3], rh ? 1 : 0);
+            return false;
+        }
+    }
+    return true;
+}
+
 } // namespace
 
 int main()
@@ -699,6 +846,10 @@ int main()
     if (!testSteepPitchInferWorldUpAmbiguity())
         return 1;
     if (!testOffAxisOrbitEyeOffset())
+        return 1;
+    if (!testRightHandedViewSpaceProjection())
+        return 1;
+    if (!testApplyProjectionZoomOffAxisAndJitter())
         return 1;
     std::printf("test_math: all tests passed\n");
     return 0;

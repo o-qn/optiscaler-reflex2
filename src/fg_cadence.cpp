@@ -3,6 +3,7 @@
 #include "reflex2/math.h"
 
 #include <algorithm>
+#include <cmath>
 
 namespace reflex2
 {
@@ -15,11 +16,134 @@ Vec3 lerpVec3(const Vec3& a, const Vec3& b, float t)
     return { a.x + (b.x - a.x) * t, a.y + (b.y - a.y) * t, a.z + (b.z - a.z) * t };
 }
 
+uint64_t rescaleSpanUs(uint64_t spanUs, uint32_t fromMult, uint32_t toMult)
+{
+    if (spanUs == 0ull || toMult <= 1u)
+        return 0ull;
+    if (fromMult <= 1u || fromMult == toMult)
+        return std::min<uint64_t>(spanUs, 100000ull);
+    const uint64_t scaled = (spanUs * static_cast<uint64_t>(toMult - 1u)) / static_cast<uint64_t>(fromMult - 1u);
+    return std::min<uint64_t>(scaled, 100000ull);
+}
+
 } // namespace
+
+float computeFgAnchorAgeScale(float anchorAgeMs)
+{
+    if (!std::isfinite(anchorAgeMs) || anchorAgeMs <= FgWarpGateSmoother::kAgeFadeStartMs)
+        return 1.0f;
+    if (anchorAgeMs >= FgWarpGateSmoother::kAgeFadeEndMs)
+        return 0.0f;
+    const float t = (anchorAgeMs - FgWarpGateSmoother::kAgeFadeStartMs) /
+                    (FgWarpGateSmoother::kAgeFadeEndMs - FgWarpGateSmoother::kAgeFadeStartMs);
+    const float smooth = t * t * (3.0f - 2.0f * t);
+    return std::clamp(1.0f - smooth, 0.0f, 1.0f);
+}
+
+float computeFgWarpScale(float trustScale, float capScale, float ageScale)
+{
+    const float t = std::isfinite(trustScale) ? std::clamp(trustScale, 0.0f, 1.0f) : 0.0f;
+    const float c = std::isfinite(capScale) ? std::clamp(capScale, 0.0f, 1.0f) : 0.0f;
+    const float a = std::isfinite(ageScale) ? std::clamp(ageScale, 0.0f, 1.0f) : 0.0f;
+    return std::clamp(t * c * a, 0.0f, 1.0f);
+}
+
+void FgWarpGateSmoother::reset()
+{
+    fgInitialized_ = false;
+    trustScale_ = 0.0f;
+    capScale_ = 1.0f;
+    ageScale_ = 1.0f;
+    lastScale_ = 1.0f;
+}
+
+FgWarpGateResult FgWarpGateSmoother::evaluate(const FgWarpGateInput& input)
+{
+    FgWarpGateResult res {};
+    if (!input.fgActive)
+    {
+        fgInitialized_ = false;
+        const bool axesReady = !input.autoSensitivity || (input.yawTrusted && input.pitchTrusted);
+        trustScale_ = axesReady ? 1.0f : 0.0f;
+        capScale_ = 1.0f;
+        ageScale_ = 1.0f;
+        lastScale_ = 1.0f;
+        return res;
+    }
+
+    if (!input.liveMouse)
+    {
+        fgInitialized_ = true;
+        trustScale_ = 0.0f;
+        lastScale_ = 0.0f;
+        res.warpScale = 0.0f;
+        res.trustScale = 0.0f;
+        res.capScale = capScale_;
+        res.ageScale = ageScale_;
+        res.pauseReason = WarpPauseReason::NoLiveMouse;
+        res.shouldSkip = true;
+        return res;
+    }
+
+    const bool axesReady = !input.autoSensitivity || (input.yawTrusted && input.pitchTrusted);
+    const float mult = static_cast<float>(std::clamp(input.fgMultiplier, 1u, FgCadenceTracker::kMaxMultiplier));
+    const float rampStep = 1.0f / (kRampBaseFrames * mult);
+
+    if (!fgInitialized_)
+    {
+        fgInitialized_ = true;
+        trustScale_ = axesReady ? 1.0f : 0.0f;
+        capScale_ = 1.0f;
+        ageScale_ = computeFgAnchorAgeScale(input.anchorAgeMs);
+    }
+    else
+    {
+        if (axesReady)
+            trustScale_ = std::min(1.0f, trustScale_ + rampStep);
+        else
+            trustScale_ = std::max(0.0f, trustScale_ - rampStep);
+    }
+
+    if (std::isfinite(input.maxAngleDeg) && input.maxAngleDeg > 1e-4f && std::isfinite(input.requestedAngleDeg))
+    {
+        const float capRatio = std::fabs(input.requestedAngleDeg) / input.maxAngleDeg;
+        if (capRatio >= kCapPinHighRatio)
+            capScale_ = std::max(0.0f, capScale_ - rampStep);
+        else if (capRatio <= kCapPinLowRatio)
+            capScale_ = std::min(1.0f, capScale_ + rampStep);
+    }
+    else
+    {
+        capScale_ = std::min(1.0f, capScale_ + rampStep);
+    }
+
+    const float targetAgeScale = computeFgAnchorAgeScale(input.anchorAgeMs);
+    if (targetAgeScale < ageScale_)
+        ageScale_ = targetAgeScale;
+    else
+        ageScale_ = std::min(targetAgeScale, ageScale_ + rampStep);
+
+    const float combined = computeFgWarpScale(trustScale_, capScale_, ageScale_);
+    lastScale_ = combined;
+
+    res.warpScale = combined;
+    res.trustScale = trustScale_;
+    res.capScale = capScale_;
+    res.ageScale = ageScale_;
+    if (combined <= 1e-4f)
+    {
+        res.warpScale = 0.0f;
+        res.shouldSkip = true;
+        if (!axesReady && trustScale_ <= 1e-4f)
+            res.pauseReason = WarpPauseReason::CalibratingSensitivity;
+    }
+    return res;
+}
 
 void FgCadenceTracker::reset()
 {
     initialized_ = false;
+    hasMeasuredBaseFrame_ = false;
     currentFrameId_ = 0;
     cycleCount_ = 0;
     lastPresentUs_ = 0;
@@ -29,11 +153,53 @@ void FgCadenceTracker::reset()
     pendingMult_ = 1;
     pendingMatchStreak_ = 0;
     confirmedMult_ = 1;
+    effectiveMult_ = 1.0f;
+    fractionalMode_ = false;
+    fracLow_ = 1;
+    fracHigh_ = 1;
     steadyCycles_ = 0;
     singleFrameDropStreak_ = 0;
     continuousValid_ = false;
     continuousStep_ = 0;
     realignStreak_ = 0;
+    recentCounts_.fill(0u);
+    recentNext_ = 0;
+    recentCount_ = 0;
+}
+
+void FgCadenceTracker::pushRecentCompleted(uint32_t completedCount)
+{
+    recentCounts_[recentNext_] = completedCount;
+    recentNext_ = (recentNext_ + 1u) % kRecentCycleWindow;
+    if (recentCount_ < kRecentCycleWindow)
+        ++recentCount_;
+}
+
+bool FgCadenceTracker::recentWindowIsFractional(uint32_t& outLow, uint32_t& outHigh, float& outAvg) const
+{
+    if (recentCount_ < 2u)
+        return false;
+
+    uint32_t minVal = kMaxMultiplier + 1u;
+    uint32_t maxVal = 0u;
+    uint32_t sum = 0u;
+    for (size_t i = 0; i < recentCount_; ++i)
+    {
+        const uint32_t v = recentCounts_[i];
+        if (v < 2u)
+            return false;
+        minVal = std::min(minVal, v);
+        maxVal = std::max(maxVal, v);
+        sum += v;
+    }
+
+    if (maxVal != minVal + 1u)
+        return false;
+
+    outLow = minVal;
+    outHigh = maxVal;
+    outAvg = static_cast<float>(sum) / static_cast<float>(recentCount_);
+    return true;
 }
 
 FgPresentPhase FgCadenceTracker::observePresent(uint32_t latestCameraFrameId, uint64_t timestampUs,
@@ -42,21 +208,12 @@ FgPresentPhase FgCadenceTracker::observePresent(uint32_t latestCameraFrameId, ui
     if (!initialized_ ||
         (lastPresentUs_ != 0 && timestampUs > lastPresentUs_ && (timestampUs - lastPresentUs_) > kGapResetUs))
     {
+        reset();
         initialized_ = true;
         currentFrameId_ = latestCameraFrameId;
         cycleCount_ = 1;
         lastPresentUs_ = timestampUs;
         lastFrameStartUs_ = timestampUs;
-        baseFrameUs_ = 16667;
-        cycleSpanUs_ = 0;
-        pendingMult_ = 1;
-        pendingMatchStreak_ = 0;
-        confirmedMult_ = 1;
-        steadyCycles_ = 0;
-        singleFrameDropStreak_ = 0;
-        continuousValid_ = false;
-        continuousStep_ = 0;
-        realignStreak_ = 0;
         return FgPresentPhase { 1u, 0u, 1.0f, false, false, false, 0, 0u };
     }
 
@@ -65,26 +222,48 @@ FgPresentPhase FgCadenceTracker::observePresent(uint32_t latestCameraFrameId, ui
     const bool newFrame = (latestCameraFrameId != currentFrameId_);
     const int32_t frameAdvance = newFrame ? static_cast<int32_t>(latestCameraFrameId - currentFrameId_) : 0;
     uint32_t completedCount = 0;
+    uint64_t measuredSpanUs = 0ull;
+    uint64_t measuredFrameDtUs = 0ull;
     lastPresentUs_ = timestampUs;
 
     if (newFrame)
     {
         if (cycleCount_ > 1u && prevPresentUs >= lastFrameStartUs_)
         {
-            const uint64_t rawSpan = std::clamp<uint64_t>(prevPresentUs - lastFrameStartUs_, 0ull, 100000ull);
-            cycleSpanUs_ = (cycleSpanUs_ == 0ull) ? rawSpan : (cycleSpanUs_ * 3ull + rawSpan) / 4ull;
+            measuredSpanUs = std::clamp<uint64_t>(prevPresentUs - lastFrameStartUs_, 0ull, 100000ull);
+            cycleSpanUs_ = (cycleSpanUs_ == 0ull) ? measuredSpanUs : (cycleSpanUs_ * 3ull + measuredSpanUs) / 4ull;
         }
         if (lastFrameStartUs_ != 0 && timestampUs > lastFrameStartUs_)
         {
-            const uint64_t frameDt = std::clamp<uint64_t>(timestampUs - lastFrameStartUs_, 2000ull, 100000ull);
-            baseFrameUs_ = (baseFrameUs_ * 3ull + frameDt) / 4ull;
+            measuredFrameDtUs = std::clamp<uint64_t>(timestampUs - lastFrameStartUs_, 2000ull, 100000ull);
+            if (!hasMeasuredBaseFrame_)
+            {
+                baseFrameUs_ = measuredFrameDtUs;
+                hasMeasuredBaseFrame_ = true;
+            }
+            else
+            {
+                baseFrameUs_ = (baseFrameUs_ * 3ull + measuredFrameDtUs) / 4ull;
+            }
         }
         lastFrameStartUs_ = timestampUs;
         completedCount = std::clamp(cycleCount_, 1u, kMaxMultiplier);
-        if (completedCount == confirmedMult_)
+        pushRecentCompleted(completedCount);
+        if (fractionalMode_)
+        {
+            if (completedCount >= fracLow_ && completedCount <= fracHigh_)
+                steadyCycles_ = std::min(steadyCycles_ + 1u, 1000u);
+            else
+                steadyCycles_ = 0u;
+        }
+        else if (completedCount == confirmedMult_)
+        {
             steadyCycles_ = std::min(steadyCycles_ + 1u, 1000u);
+        }
         else
+        {
             steadyCycles_ = 0u;
+        }
     }
     else
     {
@@ -96,7 +275,7 @@ FgPresentPhase FgCadenceTracker::observePresent(uint32_t latestCameraFrameId, ui
     // so back-to-back marker jitter (e.g. 4,6 followed by 6,4 at fixed 5x) never falsely switches M.
     uint64_t idealSpanUs = 0;
     bool spacedCadence = false;
-    if (confirmedMult_ >= 2u)
+    if (confirmedMult_ >= 2u && !fractionalMode_)
     {
         idealSpanUs =
             (baseFrameUs_ * static_cast<uint64_t>(confirmedMult_ - 1u)) / static_cast<uint64_t>(confirmedMult_);
@@ -122,9 +301,35 @@ FgPresentPhase FgCadenceTracker::observePresent(uint32_t latestCameraFrameId, ui
                 continuousStep_ += (frameAdvance == 1) ? (1 - static_cast<int32_t>(confirmedMult_)) : 1;
                 if (continuousStep_ < 0 || continuousStep_ > static_cast<int32_t>(confirmedMult_ + 1u))
                 {
-                    continuousValid_ = false;
-                    continuousStep_ = 0;
-                    realignStreak_ = 0;
+                    // Detect clean upward multiplier step change (e.g. 40@3x -> 30@4x at fixed refresh):
+                    // previous cycle already had pendingMult_ > confirmedMult_ and current cycle reached it too.
+                    if (!newFrame && continuousStep_ > static_cast<int32_t>(confirmedMult_ + 1u) &&
+                        pendingMult_ > confirmedMult_ && pendingMatchStreak_ >= 1u && cycleCount_ == pendingMult_ &&
+                        cycleCount_ <= kMaxMultiplier)
+                    {
+                        const uint32_t oldMult = confirmedMult_;
+                        confirmedMult_ = cycleCount_;
+                        effectiveMult_ = static_cast<float>(confirmedMult_);
+                        fractionalMode_ = false;
+                        steadyCycles_ = 2u;
+                        cycleSpanUs_ = (timestampUs >= lastFrameStartUs_)
+                                           ? std::clamp<uint64_t>(timestampUs - lastFrameStartUs_, 0ull, 100000ull)
+                                           : rescaleSpanUs(cycleSpanUs_, oldMult, confirmedMult_);
+                        if (dt > 0ull)
+                        {
+                            baseFrameUs_ =
+                                std::clamp<uint64_t>(dt * static_cast<uint64_t>(confirmedMult_), 2000ull, 100000ull);
+                            hasMeasuredBaseFrame_ = true;
+                        }
+                        continuousStep_ = static_cast<int32_t>(confirmedMult_);
+                        realignStreak_ = 0;
+                    }
+                    else
+                    {
+                        continuousValid_ = false;
+                        continuousStep_ = 0;
+                        realignStreak_ = 0;
+                    }
                 }
                 else if (newFrame)
                 {
@@ -168,6 +373,10 @@ FgPresentPhase FgCadenceTracker::observePresent(uint32_t latestCameraFrameId, ui
                         continuousStep_ = 0;
                         realignStreak_ = 0;
                         confirmedMult_ = 1u;
+                        effectiveMult_ = 1.0f;
+                        fractionalMode_ = false;
+                        fracLow_ = 1u;
+                        fracHigh_ = 1u;
                         pendingMult_ = 1u;
                         pendingMatchStreak_ = 0;
                         singleFrameDropStreak_ = 0;
@@ -176,6 +385,10 @@ FgPresentPhase FgCadenceTracker::observePresent(uint32_t latestCameraFrameId, ui
                 else
                 {
                     confirmedMult_ = 1u;
+                    effectiveMult_ = 1.0f;
+                    fractionalMode_ = false;
+                    fracLow_ = 1u;
+                    fracHigh_ = 1u;
                     pendingMult_ = 1u;
                     pendingMatchStreak_ = 0;
                     singleFrameDropStreak_ = 0;
@@ -192,25 +405,172 @@ FgPresentPhase FgCadenceTracker::observePresent(uint32_t latestCameraFrameId, ui
                     pendingMatchStreak_ = 1;
                 }
 
-                if (pendingMatchStreak_ >= 2)
+                uint32_t fracLow = 0;
+                uint32_t fracHigh = 0;
+                float fracAvg = 1.0f;
+                const bool windowFrac = recentWindowIsFractional(fracLow, fracHigh, fracAvg);
+
+                // Count how many entries in the recent window equal low vs high.
+                uint32_t lowHits = 0;
+                uint32_t highHits = 0;
+                if (windowFrac)
                 {
-                    if (confirmedMult_ != pendingMult_)
+                    for (size_t i = 0; i < recentCount_; ++i)
                     {
-                        steadyCycles_ = 1u;
-                        cycleSpanUs_ = 0ull;
+                        if (recentCounts_[i] == fracLow)
+                            ++lowHits;
+                        else if (recentCounts_[i] == fracHigh)
+                            ++highHits;
+                    }
+                }
+
+                if (pendingMatchStreak_ >= 2 && (!fractionalMode_ || pendingMatchStreak_ >= 3))
+                {
+                    const uint32_t oldMult = confirmedMult_;
+                    if (confirmedMult_ != pendingMult_ || fractionalMode_)
+                    {
+                        steadyCycles_ = (oldMult >= 2u) ? 2u : 1u;
+                        if (measuredSpanUs > 0ull)
+                            cycleSpanUs_ = rescaleSpanUs(measuredSpanUs, completedCount, pendingMult_);
+                        else
+                            cycleSpanUs_ = rescaleSpanUs(cycleSpanUs_, oldMult, pendingMult_);
+                        if (measuredFrameDtUs > 0ull && completedCount == pendingMult_)
+                            baseFrameUs_ = measuredFrameDtUs;
                         continuousValid_ = false;
                         continuousStep_ = 0;
                         realignStreak_ = 0;
                     }
                     confirmedMult_ = pendingMult_;
+                    effectiveMult_ = static_cast<float>(pendingMult_);
+                    fractionalMode_ = false;
+                    fracLow_ = pendingMult_;
+                    fracHigh_ = pendingMult_;
+                }
+                else if (fractionalMode_)
+                {
+                    if (windowFrac)
+                    {
+                        const uint32_t oldMult = confirmedMult_;
+                        fracLow_ = fracLow;
+                        fracHigh_ = fracHigh;
+                        confirmedMult_ = fracHigh;
+                        effectiveMult_ = fracAvg;
+                        if (confirmedMult_ != oldMult)
+                        {
+                            if (measuredSpanUs > 0ull)
+                                cycleSpanUs_ = measuredSpanUs;
+                            else
+                                cycleSpanUs_ = rescaleSpanUs(cycleSpanUs_, oldMult, confirmedMult_);
+                        }
+                    }
+                    else if (recentCount_ >= 2u)
+                    {
+                        // Smoothly shift fractional band when Dynamic MFG ramps across adjacent pairs (e.g. 2,3 -> 4).
+                        const uint32_t prevIdx = (recentNext_ + kRecentCycleWindow - 2u) % kRecentCycleWindow;
+                        const uint32_t prevCount = recentCounts_[prevIdx];
+                        if (prevCount >= 2u && completedCount >= 2u &&
+                            ((prevCount + 1u == completedCount) || (completedCount + 1u == prevCount)))
+                        {
+                            fracLow_ = std::min(prevCount, completedCount);
+                            fracHigh_ = std::max(prevCount, completedCount);
+                            confirmedMult_ = fracHigh_;
+                            effectiveMult_ = 0.5f * static_cast<float>(fracLow_ + fracHigh_);
+                            steadyCycles_ = std::max(steadyCycles_, 1u);
+                        }
+                    }
+                }
+                else if (windowFrac && ((confirmedMult_ == 1u) || (lowHits >= 2u && highHits >= 2u)))
+                {
+                    // Enter fractional FG mode:
+                    // - Immediately from 1x after two adjacent FG cycles (e.g. 3,4 or 2,3).
+                    // - From locked integer FG only once genuine alternation is confirmed (2+ of each),
+                    //   so a single dropped cycle on fixed 4x still resets isSteady cleanly.
+                    const uint32_t oldMult = confirmedMult_;
+                    fractionalMode_ = true;
+                    fracLow_ = fracLow;
+                    fracHigh_ = fracHigh;
+                    confirmedMult_ = fracHigh;
+                    effectiveMult_ = fracAvg;
+                    steadyCycles_ = (oldMult == 1u) ? 1u : 2u;
+                    if (measuredSpanUs > 0ull)
+                        cycleSpanUs_ = measuredSpanUs;
+                    else if (oldMult >= 2u)
+                        cycleSpanUs_ = rescaleSpanUs(cycleSpanUs_, oldMult, confirmedMult_);
+                    continuousValid_ = false;
+                    continuousStep_ = 0;
+                    realignStreak_ = 0;
                 }
             }
         }
         else
         {
             singleFrameDropStreak_ = 0;
-            pendingMult_ = confirmedMult_;
-            pendingMatchStreak_ = 0;
+            if (completedCount == confirmedMult_ || continuousStep_ == 1)
+            {
+                pendingMult_ = confirmedMult_;
+                pendingMatchStreak_ = 0;
+            }
+            else if (completedCount >= 2u)
+            {
+                // Preserve non-realigned mismatch count so sustained multiplier steps (e.g. 3x -> 4x or 4x -> 3x)
+                // switch immediately instead of forgetting the first mismatched cycle.
+                if (completedCount == pendingMult_)
+                    ++pendingMatchStreak_;
+                else
+                {
+                    pendingMult_ = completedCount;
+                    pendingMatchStreak_ = 1;
+                }
+
+                // Also detect sustained fractional alternation (e.g. 40@3x -> 35@3.5x) while continuousValid_ is
+                // active.
+                uint32_t fracLow = 0;
+                uint32_t fracHigh = 0;
+                float fracAvg = 1.0f;
+                if (recentWindowIsFractional(fracLow, fracHigh, fracAvg))
+                {
+                    uint32_t lowHits = 0;
+                    uint32_t highHits = 0;
+                    for (size_t i = 0; i < recentCount_; ++i)
+                    {
+                        if (recentCounts_[i] == fracLow)
+                            ++lowHits;
+                        else if (recentCounts_[i] == fracHigh)
+                            ++highHits;
+                    }
+                    if (lowHits >= 2u && highHits >= 2u)
+                    {
+                        fractionalMode_ = true;
+                        fracLow_ = fracLow;
+                        fracHigh_ = fracHigh;
+                        confirmedMult_ = fracHigh;
+                        effectiveMult_ = fracAvg;
+                        steadyCycles_ = 2u;
+                        if (measuredSpanUs > 0ull)
+                            cycleSpanUs_ = measuredSpanUs;
+                        continuousValid_ = false;
+                        continuousStep_ = 0;
+                        realignStreak_ = 0;
+                    }
+                }
+                else if (pendingMatchStreak_ >= 2u && pendingMult_ != confirmedMult_)
+                {
+                    const uint32_t oldMult = confirmedMult_;
+                    confirmedMult_ = pendingMult_;
+                    effectiveMult_ = static_cast<float>(confirmedMult_);
+                    fractionalMode_ = false;
+                    steadyCycles_ = 2u;
+                    if (measuredSpanUs > 0ull)
+                        cycleSpanUs_ = rescaleSpanUs(measuredSpanUs, completedCount, confirmedMult_);
+                    else
+                        cycleSpanUs_ = rescaleSpanUs(cycleSpanUs_, oldMult, confirmedMult_);
+                    if (measuredFrameDtUs > 0ull && completedCount == confirmedMult_)
+                        baseFrameUs_ = measuredFrameDtUs;
+                    continuousValid_ = false;
+                    continuousStep_ = 0;
+                    realignStreak_ = 0;
+                }
+            }
         }
 
         currentFrameId_ = latestCameraFrameId;
@@ -224,7 +584,9 @@ FgPresentPhase FgCadenceTracker::observePresent(uint32_t latestCameraFrameId, ui
         return FgPresentPhase { 1u, 0u, 1.0f, false, isSteady, overflow, 0, 0u };
     }
 
-    idealSpanUs = (baseFrameUs_ * static_cast<uint64_t>(confirmedMult_ - 1u)) / static_cast<uint64_t>(confirmedMult_);
+    const float spanMult = fractionalMode_ ? std::max(effectiveMult_, 2.0f) : static_cast<float>(confirmedMult_);
+    idealSpanUs = static_cast<uint64_t>(std::llround(
+        static_cast<double>(baseFrameUs_) * static_cast<double>(spanMult - 1.0f) / static_cast<double>(spanMult)));
     if (timingMode == FgTimingMode::Original)
         spacedCadence = false;
     else if (timingMode == FgTimingMode::Spaced)
@@ -232,7 +594,7 @@ FgPresentPhase FgCadenceTracker::observePresent(uint32_t latestCameraFrameId, ui
     else
         spacedCadence = (cycleSpanUs_ * 2ull >= idealSpanUs);
 
-    if (!continuousValid_ && spacedCadence && newFrame && steadyCycles_ >= 2u)
+    if (!fractionalMode_ && !continuousValid_ && spacedCadence && newFrame && steadyCycles_ >= 2u)
     {
         continuousValid_ = true;
         continuousStep_ = 1;
@@ -246,7 +608,7 @@ FgPresentPhase FgCadenceTracker::observePresent(uint32_t latestCameraFrameId, ui
     bool overflow = false;
     int32_t frameOffset = 0;
 
-    if (continuousValid_)
+    if (continuousValid_ && !fractionalMode_)
     {
         overflow = false;
         isSteady = true;
@@ -272,6 +634,15 @@ FgPresentPhase FgCadenceTracker::observePresent(uint32_t latestCameraFrameId, ui
             phaseT = 1.0f / static_cast<float>(confirmedMult_);
             isGenerated = true;
         }
+    }
+    else if (fractionalMode_)
+    {
+        overflow = (cycleCount_ > confirmedMult_);
+        isSteady = (steadyCycles_ >= 2u) && !overflow;
+        frameOffset = 0;
+        subIndex = std::min(cycleCount_ - 1u, confirmedMult_ - 1u);
+        phaseT = std::clamp(static_cast<float>(subIndex + 1u) / std::max(effectiveMult_, 2.0f), 0.0f, 1.0f);
+        isGenerated = (subIndex + 1u) < confirmedMult_ && phaseT < 0.999f;
     }
     else
     {
@@ -332,7 +703,8 @@ CameraConstants interpolateCamera(const CameraConstants& prevCam, const CameraCo
     out.fwd = fwd;
     out.right = right;
     out.up = up;
-    out.worldToView = math::buildWorldToView(out.pos, out.right, out.up, out.fwd);
+    out.worldToView =
+        math::buildWorldToView(out.pos, out.right, out.up, out.fwd, math::isRightHandedViewToClip(out.viewToClip));
     if (curCam.timestampUs >= prevCam.timestampUs)
     {
         out.timestampUs =

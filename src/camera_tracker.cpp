@@ -15,6 +15,7 @@ constexpr float kMinCalibrationAngleDeg = 0.05f;
 constexpr float kMaxStillAngleDeg = 0.04f;
 constexpr uint32_t kStillFramesToPause = 3u;
 constexpr float kMinStillMouseAccum = 16.0f;
+constexpr float kMinStillExpectedDeg = 0.85f;
 constexpr float kStillAccumDecay = 0.85f;
 
 } // namespace
@@ -31,6 +32,8 @@ void CameraTracker::reset()
     fovBuckets_.fill(FovBucket {});
     activeBucket_ = 0;
     bucketTick_ = 0;
+    stableFovRefRad_ = 0.0f;
+    fovStableFrames_ = 0;
     resetPivotLocked();
     worldUpHint_ = Vec3 {};
     hasWorldUpHint_ = false;
@@ -40,6 +43,7 @@ void CameraTracker::reset()
     hasLastWorldUpFrameId_ = false;
     stillMouseFrames_ = 0;
     stillMouseAccum_ = 0.0f;
+    stillExpectedDegAccum_ = 0.0f;
     cameraStillDuringMouse_ = false;
 }
 
@@ -229,11 +233,31 @@ bool CameraTracker::latestTwoCameras(CameraConstants& outPrev, CameraConstants& 
 
 float CameraTracker::axisConfidence(const AxisCalib& axis)
 {
-    if (!axis.known || axis.trust <= 0)
-        return 0.0f;
-    if (axis.trust >= kTrustOn)
+    if (axis.known && axis.trust >= kTrustOn)
         return 1.0f;
-    return static_cast<float>(axis.trust) / static_cast<float>(kTrustOn);
+    const float trustFrac =
+        (axis.known && axis.trust > 0) ? (static_cast<float>(axis.trust) / static_cast<float>(kTrustOn)) : 0.0f;
+    if (axis.hasLastGood && !axis.contradicted)
+        return std::max(0.5f, trustFrac);
+    return trustFrac;
+}
+
+float CameraTracker::axisEffectivePerCount(const AxisCalib& axis)
+{
+    if (axis.known && axis.trust > 0)
+        return axis.perCount;
+    if (axis.hasLastGood && !axis.contradicted)
+        return axis.lastGoodPerCount;
+    if (axis.known)
+        return axis.perCount;
+    return 0.0f;
+}
+
+bool CameraTracker::axisUsable(const AxisCalib& axis)
+{
+    if (axis.known && axis.trust >= kTrustOn)
+        return true;
+    return axis.hasLastGood && !axis.contradicted;
 }
 
 namespace
@@ -320,6 +344,8 @@ void CameraTracker::updateAxis(AxisCalib& axis, int32_t counts, float angleDeg)
             {
                 axis.easingResidualDeg = 0.0f;
                 axis.trust = std::max(0, axis.trust - kTrustCut);
+                axis.contradicted = true;
+                axis.gainMismatchStreak = 0;
             }
         }
         else
@@ -353,40 +379,82 @@ void CameraTracker::updateAxis(AxisCalib& axis, int32_t counts, float angleDeg)
         const bool sameSignDirect = (angleDeg * told) > 0.0f;
         const bool sameSignLag = (angleDeg * toldWithLag) > 0.0f;
         const bool sameSign = sameSignDirect || sameSignLag;
-        const float refMag = std::max(std::fabs(told), std::fabs(toldWithLag));
-        const float withinTight = 1.5f * std::fabs(axis.perCount) + 0.25f * refMag + 0.10f;
-        const float withinLoose = 2.0f * std::fabs(axis.perCount) + 0.45f * refMag + 0.20f;
-        const float err = std::min(std::fabs(angleDeg - told), std::fabs(angleDeg - toldWithLag));
-        const bool easeIn = sameSignDirect && std::fabs(angleDeg) <= std::fabs(told) + withinTight;
-        const bool laggedCoast = (angleDeg * axis.easingResidualDeg) > 0.0f &&
-                                 std::fabs(angleDeg) <= std::fabs(axis.easingResidualDeg) * 1.35f + 0.35f;
 
-        if (err <= withinTight)
+        const float absPerCount = std::fabs(axis.perCount);
+        const float absTold = std::fabs(told);
+        const float absAngle = std::fabs(angleDeg);
+        const float errDirect = std::fabs(angleDeg - told);
+        const float tightDirect = 1.5f * absPerCount + 0.25f * absTold + 0.10f;
+        const float looseDirect = 2.0f * absPerCount + 0.45f * absTold + 0.20f;
+
+        // Compare residual-adjusted error against its own bounded tolerance so easingResidualDeg
+        // can never inflate tightDirect and promote trust during real 4x-10x sensitivity drops.
+        const float errLag = std::fabs(angleDeg - toldWithLag);
+        const float boundedLagRef = std::min(std::fabs(toldWithLag), absTold * 2.0f + 1.5f);
+        const float tightLag = 1.5f * absPerCount + 0.25f * boundedLagRef + 0.10f;
+        const float looseLag = 2.0f * absPerCount + 0.45f * boundedLagRef + 0.20f;
+
+        const bool isTight = (errDirect <= tightDirect) || (sameSignLag && errLag <= tightLag);
+        const bool isLoose = sameSign && ((errDirect <= looseDirect) || (sameSignLag && errLag <= looseLag));
+
+        const bool severeGainMismatch = !isTight && sameSignDirect && (absTold > 0.4f || absAngle > 0.4f) &&
+                                        (absAngle < 0.55f * absTold || absAngle > 1.85f * absTold);
+        if (isTight)
+            axis.gainMismatchStreak = 0u;
+        else if (severeGainMismatch)
+            ++axis.gainMismatchStreak;
+        else
+            axis.gainMismatchStreak = 0u;
+
+        const bool easeIn = sameSignDirect && axis.gainMismatchStreak <= 2u && absAngle <= absTold + tightDirect;
+        const bool laggedCoast = !sameSignDirect && (angleDeg * axis.easingResidualDeg) > 0.0f &&
+                                 absAngle <= std::fabs(axis.easingResidualDeg) * 1.35f + 0.35f;
+
+        if (isTight)
+        {
             axis.trust = std::min(kTrustMax, axis.trust + 1);
-        else if ((sameSign && err <= withinLoose) || easeIn || laggedCoast)
+            axis.contradicted = false;
+            if (axis.trust >= kTrustOn)
+            {
+                axis.lastGoodPerCount = axis.perCount;
+                axis.hasLastGood = true;
+            }
+        }
+        else if (isLoose || easeIn || laggedCoast)
         {
             // Eased/accelerated cameras (e.g. 3rd-person): hold already-locked axes steady
             // without promoting untrusted axes.
             if (axis.trust > kTrustOn)
                 --axis.trust;
         }
-        else if (sameSign && axis.trust >= kTrustOn)
+        else if (sameSign && (axis.trust >= kTrustOn || (axis.hasLastGood && !axis.contradicted && axis.trust > 0)) &&
+                 axis.gainMismatchStreak < 3u)
         {
-            // Gentle 1-step decay on locked same-sign eased outliers instead of instant drop-out.
+            // Gentle 1-step decay on locked or retained same-sign eased outliers instead of instant drop-out.
             --axis.trust;
         }
         else
         {
             axis.trust = std::max(0, axis.trust - kTrustCut);
             axis.easingResidualDeg = 0.0f;
+            axis.contradicted = true;
             resetStretch(axis);
             trustCut = true;
+            if (axis.trust == 0 && axis.gainMismatchStreak >= 3u)
+            {
+                // Sustained severe sensitivity change (e.g. DPI switch or slow turret):
+                // clear stale calibration window so the new sensitivity converges cleanly.
+                axis.known = false;
+                axis.count = 0;
+                axis.next = 0;
+                axis.gainMismatchStreak = 0u;
+            }
         }
 
         if (!trustCut)
         {
-            const float stallThreshold = std::max(0.05f, 0.1f * std::fabs(told));
-            if (std::fabs(angleDeg) < stallThreshold)
+            const float stallThreshold = std::max(0.05f, 0.1f * absTold);
+            if (absAngle < stallThreshold)
             {
                 axis.easingResidualDeg *= 0.5f;
                 if (std::fabs(axis.easingResidualDeg) < 0.05f)
@@ -394,17 +462,21 @@ void CameraTracker::updateAxis(AxisCalib& axis, int32_t counts, float angleDeg)
             }
             else
             {
-                axis.easingResidualDeg = std::clamp(axis.easingResidualDeg + (told - angleDeg), -12.0f, 12.0f);
+                const float nextRes = axis.easingResidualDeg + (told - angleDeg);
+                if (sameSignDirect && absAngle > absTold && (nextRes * told) < 0.0f)
+                    axis.easingResidualDeg = 0.0f;
+                else
+                    axis.easingResidualDeg = std::clamp(nextRes, -12.0f, 12.0f);
             }
         }
     }
 
     const int32_t absCounts = std::abs(counts);
-    if (absCounts >= 6 && absCounts <= 4000 && std::fabs(angleDeg) >= kMinCalibrationAngleDeg)
-        pushCalibrationSample(axis, angleDeg / static_cast<float>(counts));
-
     if (!trustCut)
     {
+        if (absCounts >= 6 && absCounts <= 4000 && std::fabs(angleDeg) >= kMinCalibrationAngleDeg)
+            pushCalibrationSample(axis, angleDeg / static_cast<float>(counts));
+
         if (axis.stretchCounts != 0 && ((axis.stretchCounts > 0) != (counts > 0)))
             resetStretch(axis);
         axis.stretchCounts += counts;
@@ -417,6 +489,13 @@ void CameraTracker::updateAxis(AxisCalib& axis, int32_t counts, float angleDeg)
         {
             pushCalibrationSample(axis, axis.stretchAngleDeg / static_cast<float>(axis.stretchCounts));
             resetStretch(axis);
+        }
+
+        if (axis.known && axis.trust >= kTrustOn)
+        {
+            axis.lastGoodPerCount = axis.perCount;
+            axis.hasLastGood = true;
+            axis.contradicted = false;
         }
     }
 }
@@ -433,18 +512,20 @@ void CameraTracker::updateWorldUpHintLocked(const CameraConstants& cam)
 
     const Vec3 r = math::vec3Normalize(cam.right);
     const Vec3 u = math::vec3Normalize(cam.up);
-    if (hasWorldUpHint_ && math::vec3Dot(u, worldUpHint_) > 0.02f && std::fabs(math::vec3Dot(r, worldUpHint_)) < 0.15f)
-        return;
-
     const Vec3 f = math::vec3Normalize(cam.fwd);
-    const bool zCand = (u.z > 0.90f && std::fabs(r.z) < 0.15f && std::fabs(f.z) < 0.44f);
-    const bool yCand = (u.y > 0.90f && std::fabs(r.y) < 0.15f && std::fabs(f.y) < 0.44f);
+
+    // Require a genuinely near-level camera (~<=15 deg pitch) so steep pitch (e.g. -70 deg
+    // facing +Z in Y-up) cannot falsely vote for a horizontal axis as world-up.
+    const bool zCand = (u.z > 0.965f && std::fabs(r.z) < 0.12f && std::fabs(f.z) < 0.26f && std::fabs(u.y) < 0.26f);
+    const bool yCand = (u.y > 0.965f && std::fabs(r.y) < 0.12f && std::fabs(f.y) < 0.26f && std::fabs(u.z) < 0.26f);
     if (zCand == yCand)
         return;
 
     if (zCand)
     {
-        worldUpVotesZ_ = std::min<uint32_t>(worldUpVotesZ_ + 1u, 1000u);
+        worldUpVotesZ_ = std::min<uint32_t>(worldUpVotesZ_ + 1u, kMaxWorldUpVotes);
+        if (worldUpVotesY_ > 0u)
+            --worldUpVotesY_;
         if (worldUpVotesZ_ >= kWorldUpConfirmFrames && worldUpVotesZ_ >= worldUpVotesY_ + kWorldUpConfirmFrames)
         {
             worldUpHint_ = { 0.0f, 0.0f, 1.0f };
@@ -453,7 +534,9 @@ void CameraTracker::updateWorldUpHintLocked(const CameraConstants& cam)
     }
     else
     {
-        worldUpVotesY_ = std::min<uint32_t>(worldUpVotesY_ + 1u, 1000u);
+        worldUpVotesY_ = std::min<uint32_t>(worldUpVotesY_ + 1u, kMaxWorldUpVotes);
+        if (worldUpVotesZ_ > 0u)
+            --worldUpVotesZ_;
         if (worldUpVotesY_ >= kWorldUpConfirmFrames && worldUpVotesY_ >= worldUpVotesZ_ + kWorldUpConfirmFrames)
         {
             worldUpHint_ = { 0.0f, 1.0f, 0.0f };
@@ -495,6 +578,51 @@ int CameraTracker::findFovBucketLocked(float fovYRad) const
     if (!active.used)
         return static_cast<int>(activeBucket_);
     return -1;
+}
+
+CameraTracker::ResolvedFovCalib CameraTracker::resolveFovCalibLocked(float fovYRad) const
+{
+    const int exactIdx = findFovBucketLocked(fovYRad);
+    if (exactIdx >= 0)
+    {
+        const FovBucket& exact = fovBuckets_[static_cast<size_t>(exactIdx)];
+        const bool exactHasHistory =
+            exact.yaw.known || exact.yaw.hasLastGood || exact.pitch.known || exact.pitch.hasLastGood;
+        if (exactHasHistory || !isValidFovYRad(fovYRad))
+            return ResolvedFovCalib { &exact, 1.0f, true };
+    }
+
+    if (isValidFovYRad(fovYRad))
+    {
+        int bestIdx = -1;
+        float bestDiff = 100.0f;
+        for (size_t i = 0; i < kFovBucketCount; ++i)
+        {
+            const FovBucket& b = fovBuckets_[i];
+            if (!b.used || !b.hasFov)
+                continue;
+            if (!axisUsable(b.yaw) && !axisUsable(b.pitch))
+                continue;
+            const float diff = std::fabs(b.fovYRad - fovYRad);
+            if (diff < bestDiff)
+            {
+                bestDiff = diff;
+                bestIdx = static_cast<int>(i);
+            }
+        }
+        if (bestIdx >= 0)
+        {
+            const FovBucket& ref = fovBuckets_[static_cast<size_t>(bestIdx)];
+            const float tanTarget = std::tan(fovYRad * 0.5f);
+            const float tanRef = std::tan(ref.fovYRad * 0.5f);
+            const float scale = (tanRef > 1e-4f) ? std::clamp(tanTarget / tanRef, 0.15f, 4.0f) : 1.0f;
+            return ResolvedFovCalib { &ref, scale, false };
+        }
+    }
+
+    if (exactIdx >= 0)
+        return ResolvedFovCalib { &fovBuckets_[static_cast<size_t>(exactIdx)], 1.0f, true };
+    return ResolvedFovCalib {};
 }
 
 size_t CameraTracker::selectFovBucketLocked(float fovYRad)
@@ -546,15 +674,30 @@ size_t CameraTracker::selectFovBucketLocked(float fovYRad)
         }
         if (!foundEmpty)
         {
+            // Prefer evicting an untrusted/empty bucket before evicting a calibrated trusted bucket.
+            bool foundUntrusted = false;
+            uint64_t oldestUntrustedTick = UINT64_MAX;
             uint64_t oldestTick = fovBuckets_[0].lastUsedTick;
-            for (size_t i = 1; i < kFovBucketCount; ++i)
+            size_t oldestAnyIdx = 0;
+            for (size_t i = 0; i < kFovBucketCount; ++i)
             {
-                if (fovBuckets_[i].lastUsedTick < oldestTick)
+                const FovBucket& b = fovBuckets_[i];
+                const bool trusted =
+                    (b.yaw.known && b.yaw.trust >= kTrustOn) || (b.pitch.known && b.pitch.trust >= kTrustOn);
+                if (!trusted && b.lastUsedTick < oldestUntrustedTick)
                 {
-                    oldestTick = fovBuckets_[i].lastUsedTick;
+                    oldestUntrustedTick = b.lastUsedTick;
                     target = i;
+                    foundUntrusted = true;
+                }
+                if (b.lastUsedTick < oldestTick)
+                {
+                    oldestTick = b.lastUsedTick;
+                    oldestAnyIdx = i;
                 }
             }
+            if (!foundUntrusted)
+                target = oldestAnyIdx;
         }
         FovBucket& dst = fovBuckets_[target];
         dst = FovBucket {};
@@ -806,13 +949,16 @@ void CameraTracker::updateCalibration(const CameraConstants& prevCam, const Came
         return;
 
     // Ignore zoom/ADS transitions where sensitivity scales with FOV.
-    if (curCam.fovYRad > 0.0f && prevCam.fovYRad > 0.0f && std::fabs(curCam.fovYRad - prevCam.fovYRad) > 1e-3f)
+    const bool validPrevFov = isValidFovYRad(prevCam.fovYRad);
+    const bool validCurFov = isValidFovYRad(curCam.fovYRad);
+    const float frameFovDelta = (validPrevFov && validCurFov) ? std::fabs(curCam.fovYRad - prevCam.fovYRad) : 0.0f;
+    if (frameFovDelta > 1e-3f)
     {
-        if (std::fabs(curCam.fovYRad - prevCam.fovYRad) > 0.005f)
-        {
-            std::scoped_lock lock(mutex_);
+        std::scoped_lock lock(mutex_);
+        fovStableFrames_ = 0;
+        stableFovRefRad_ = curCam.fovYRad;
+        if (frameFovDelta > 0.005f)
             resetPivotLocked();
-        }
         return;
     }
 
@@ -833,15 +979,49 @@ void CameraTracker::updateCalibration(const CameraConstants& prevCam, const Came
 
     Vec3 hint {};
     bool hasHint = false;
+    bool canCalibrateFov = true;
     {
         std::scoped_lock lock(mutex_);
         updateWorldUpHintLocked(prevCam);
         updateWorldUpHintLocked(curCam);
         hint = worldUpHint_;
         hasHint = hasWorldUpHint_;
-        if (isValidFovYRad(curCam.fovYRad))
-            selectFovBucketLocked(curCam.fovYRad);
+        if (validCurFov)
+        {
+            const bool driftingFrame = (frameFovDelta > 1e-4f);
+            if (driftingFrame || fovStableFrames_ == 0u || std::fabs(curCam.fovYRad - stableFovRefRad_) > 0.002f)
+            {
+                stableFovRefRad_ = curCam.fovYRad;
+                fovStableFrames_ = driftingFrame ? 0u : 1u;
+            }
+            else
+            {
+                fovStableFrames_ = std::min(fovStableFrames_ + 1u, 1000u);
+            }
+
+            const int existingIdx = findFovBucketLocked(curCam.fovYRad);
+            bool hasAnyFovBucket = false;
+            for (const FovBucket& b : fovBuckets_)
+            {
+                if (b.used && b.hasFov)
+                {
+                    hasAnyFovBucket = true;
+                    break;
+                }
+            }
+
+            if (existingIdx >= 0 || !hasAnyFovBucket || fovStableFrames_ >= kFovBucketSettleFrames)
+            {
+                selectFovBucketLocked(curCam.fovYRad);
+            }
+            else
+            {
+                canCalibrateFov = false;
+            }
+        }
     }
+    if (!canCalibrateFov)
+        return;
 
     float yawRad = 0.0f;
     float pitchRad = 0.0f;
@@ -874,29 +1054,71 @@ void CameraTracker::updateCalibrationFromAngles(float yawDeg, float pitchDeg, in
 
     std::scoped_lock lock(mutex_);
 
-    if (absYaw < kMaxStillAngleDeg && absPitch < kMaxStillAngleDeg)
+    const FovBucket& activeBkt = fovBuckets_[activeBucket_];
+    float calYawSens = axisUsable(activeBkt.yaw) ? std::fabs(axisEffectivePerCount(activeBkt.yaw)) : 0.0f;
+    float calPitchSens = axisUsable(activeBkt.pitch) ? std::fabs(axisEffectivePerCount(activeBkt.pitch)) : 0.0f;
+    if (calYawSens <= 0.0f && calPitchSens <= 0.0f && activeBkt.hasFov)
+    {
+        const ResolvedFovCalib resolved = resolveFovCalibLocked(activeBkt.fovYRad);
+        if (resolved.bucket)
+        {
+            if (axisUsable(resolved.bucket->yaw))
+                calYawSens = std::fabs(axisEffectivePerCount(resolved.bucket->yaw)) * resolved.fovScale;
+            if (axisUsable(resolved.bucket->pitch))
+                calPitchSens = std::fabs(axisEffectivePerCount(resolved.bucket->pitch)) * resolved.fovScale;
+        }
+    }
+    const bool hasCalibSens = (calYawSens > 0.0f || calPitchSens > 0.0f);
+    const float effYawSens = (calYawSens > 0.0f) ? calYawSens : calPitchSens;
+    const float effPitchSens = (calPitchSens > 0.0f) ? calPitchSens : calYawSens;
+    const float expectedDeg = hasCalibSens ? (stillDx * effYawSens + stillDy * effPitchSens) : 0.0f;
+    const float actualDeg = absYaw + absPitch;
+
+    // When sensitivity is calibrated, only treat a frame as "camera still during mouse" if actual
+    // camera rotation is both below kMaxStillAngleDeg AND far smaller than the expected rotation.
+    // This prevents false pauses during smooth high-DPI hipfire (e.g. 1600 DPI) or 4x ADS tracking.
+    const bool cameraTracksMouse = hasCalibSens && expectedDeg > 0.005f && actualDeg >= 0.35f * expectedDeg;
+    const bool isCameraStill = (absYaw < kMaxStillAngleDeg && absPitch < kMaxStillAngleDeg) && !cameraTracksMouse;
+
+    if (isCameraStill)
     {
         if (stillDx > 0.0f || stillDy > 0.0f)
         {
-            ++stillMouseFrames_;
-            stillMouseAccum_ += stillDx + stillDy;
-            if (stillMouseFrames_ >= kStillFramesToPause && stillMouseAccum_ >= kMinStillMouseAccum)
-                cameraStillDuringMouse_ = true;
+            if (hasCalibSens)
+            {
+                if (expectedDeg > 1e-5f)
+                {
+                    ++stillMouseFrames_;
+                    stillExpectedDegAccum_ += expectedDeg;
+                    if (stillMouseFrames_ >= kStillFramesToPause && stillExpectedDegAccum_ >= kMinStillExpectedDeg)
+                        cameraStillDuringMouse_ = true;
+                }
+            }
+            else
+            {
+                ++stillMouseFrames_;
+                stillMouseAccum_ += stillDx + stillDy;
+                if (stillMouseFrames_ >= kStillFramesToPause && stillMouseAccum_ >= kMinStillMouseAccum)
+                    cameraStillDuringMouse_ = true;
+            }
             return;
         }
         stillMouseAccum_ *= kStillAccumDecay;
-        if (stillMouseAccum_ < 1.0f)
+        stillExpectedDegAccum_ *= kStillAccumDecay;
+        if (stillMouseAccum_ < 1.0f && stillExpectedDegAccum_ < 0.05f)
         {
             stillMouseFrames_ = 0;
             stillMouseAccum_ = 0.0f;
+            stillExpectedDegAccum_ = 0.0f;
         }
         return;
     }
 
-    if (absYaw >= kMinCalibrationAngleDeg || absPitch >= kMinCalibrationAngleDeg)
+    if (absYaw >= kMinCalibrationAngleDeg || absPitch >= kMinCalibrationAngleDeg || cameraTracksMouse)
     {
         stillMouseFrames_ = 0;
         stillMouseAccum_ = 0.0f;
+        stillExpectedDegAccum_ = 0.0f;
         cameraStillDuringMouse_ = false;
     }
 
@@ -948,12 +1170,13 @@ bool CameraTracker::computeTargetCamera(const CameraConstants& rendered, int32_t
         std::scoped_lock lock(mutex_);
         if (cfg.autoSensitivity)
         {
-            const int bucketIdx = findFovBucketLocked(rendered.fovYRad);
-            if (bucketIdx >= 0)
+            const ResolvedFovCalib resolved = resolveFovCalibLocked(rendered.fovYRad);
+            if (resolved.bucket)
             {
-                const FovBucket& bucket = fovBuckets_[static_cast<size_t>(bucketIdx)];
-                signedYawPerCount = bucket.yaw.perCount * axisConfidence(bucket.yaw);
-                signedPitchPerCount = bucket.pitch.perCount * axisConfidence(bucket.pitch);
+                const FovBucket& bucket = *resolved.bucket;
+                signedYawPerCount = axisEffectivePerCount(bucket.yaw) * axisConfidence(bucket.yaw) * resolved.fovScale;
+                signedPitchPerCount =
+                    axisEffectivePerCount(bucket.pitch) * axisConfidence(bucket.pitch) * resolved.fovScale;
             }
             else
             {
@@ -995,7 +1218,8 @@ bool CameraTracker::computeTargetCamera(const CameraConstants& rendered, int32_t
     outTarget.right = newRight;
     outTarget.up = newUp;
     outTarget.fwd = newFwd;
-    outTarget.worldToView = math::buildWorldToView(rendered.pos, newRight, newUp, newFwd);
+    outTarget.worldToView = math::buildWorldToView(rendered.pos, newRight, newUp, newFwd,
+                                                   math::isRightHandedViewToClip(rendered.viewToClip));
     return true;
 }
 
@@ -1028,18 +1252,19 @@ bool CameraTracker::computeTargetCameraFromAnchor(const CameraConstants& rendere
         return computeTargetCamera(renderedFrom, anchorDx, anchorDy, cfg, outTarget, outYawDeg, outPitchDeg,
                                    outPauseReason, reversalScale);
 
-    // Never warp an interpolated/generated frame while auto-sensitivity is still calibrating on either axis.
+    // Never warp an interpolated/generated frame while auto-sensitivity has no usable calibration on either axis.
+    // Retain last good calibrated sensitivity across non-contradicted transient trust dips and smooth ADS transitions.
     if (cfg.autoSensitivity)
     {
         std::scoped_lock lock(mutex_);
-        const int bucketIdx = findFovBucketLocked(anchorCam.fovYRad);
+        const ResolvedFovCalib resolved = resolveFovCalibLocked(anchorCam.fovYRad);
         bool yawOk = false;
         bool pitchOk = false;
-        if (bucketIdx >= 0)
+        if (resolved.bucket)
         {
-            const FovBucket& bucket = fovBuckets_[static_cast<size_t>(bucketIdx)];
-            yawOk = bucket.yaw.known && bucket.yaw.trust >= kTrustOn;
-            pitchOk = bucket.pitch.known && bucket.pitch.trust >= kTrustOn;
+            const FovBucket& bucket = *resolved.bucket;
+            yawOk = axisUsable(bucket.yaw);
+            pitchOk = axisUsable(bucket.pitch);
         }
         if (!yawOk || !pitchOk)
         {
@@ -1102,7 +1327,8 @@ bool CameraTracker::computeTargetCameraFromAnchor(const CameraConstants& rendere
     outTarget.right = newRight;
     outTarget.up = newUp;
     outTarget.fwd = newFwd;
-    outTarget.worldToView = math::buildWorldToView(renderedFrom.pos, newRight, newUp, newFwd);
+    outTarget.worldToView = math::buildWorldToView(renderedFrom.pos, newRight, newUp, newFwd,
+                                                   math::isRightHandedViewToClip(renderedFrom.viewToClip));
     return true;
 }
 
@@ -1126,28 +1352,80 @@ bool CameraTracker::isPitchTrusted() const
     return pitch.known && pitch.trust >= kTrustOn;
 }
 
+bool CameraTracker::isYawTrustedForFov(float fovYRad) const
+{
+    std::scoped_lock lock(mutex_);
+    const ResolvedFovCalib resolved = resolveFovCalibLocked(fovYRad);
+    if (!resolved.bucket)
+        return false;
+    const AxisCalib& yaw = resolved.bucket->yaw;
+    return resolved.exactMatch ? (yaw.known && yaw.trust >= kTrustOn) : axisUsable(yaw);
+}
+
+bool CameraTracker::isPitchTrustedForFov(float fovYRad) const
+{
+    std::scoped_lock lock(mutex_);
+    const ResolvedFovCalib resolved = resolveFovCalibLocked(fovYRad);
+    if (!resolved.bucket)
+        return false;
+    const AxisCalib& pitch = resolved.bucket->pitch;
+    return resolved.exactMatch ? (pitch.known && pitch.trust >= kTrustOn) : axisUsable(pitch);
+}
+
+bool CameraTracker::hasUsableYawCalibration(float fovYRad) const
+{
+    std::scoped_lock lock(mutex_);
+    const ResolvedFovCalib resolved = resolveFovCalibLocked(fovYRad);
+    return resolved.bucket && axisUsable(resolved.bucket->yaw);
+}
+
+bool CameraTracker::hasUsablePitchCalibration(float fovYRad) const
+{
+    std::scoped_lock lock(mutex_);
+    const ResolvedFovCalib resolved = resolveFovCalibLocked(fovYRad);
+    return resolved.bucket && axisUsable(resolved.bucket->pitch);
+}
+
 float CameraTracker::measuredYawDegPerCount() const
 {
     std::scoped_lock lock(mutex_);
-    return std::fabs(fovBuckets_[activeBucket_].yaw.perCount);
+    return std::fabs(axisEffectivePerCount(fovBuckets_[activeBucket_].yaw));
 }
 
 float CameraTracker::measuredPitchDegPerCount() const
 {
     std::scoped_lock lock(mutex_);
-    return std::fabs(fovBuckets_[activeBucket_].pitch.perCount);
+    return std::fabs(axisEffectivePerCount(fovBuckets_[activeBucket_].pitch));
 }
 
 float CameraTracker::signedYawDegPerCount() const
 {
     std::scoped_lock lock(mutex_);
-    return fovBuckets_[activeBucket_].yaw.perCount;
+    return axisEffectivePerCount(fovBuckets_[activeBucket_].yaw);
 }
 
 float CameraTracker::signedPitchDegPerCount() const
 {
     std::scoped_lock lock(mutex_);
-    return fovBuckets_[activeBucket_].pitch.perCount;
+    return axisEffectivePerCount(fovBuckets_[activeBucket_].pitch);
+}
+
+float CameraTracker::signedYawDegPerCountForFov(float fovYRad) const
+{
+    std::scoped_lock lock(mutex_);
+    const ResolvedFovCalib resolved = resolveFovCalibLocked(fovYRad);
+    if (!resolved.bucket)
+        return 0.0f;
+    return axisEffectivePerCount(resolved.bucket->yaw) * resolved.fovScale;
+}
+
+float CameraTracker::signedPitchDegPerCountForFov(float fovYRad) const
+{
+    std::scoped_lock lock(mutex_);
+    const ResolvedFovCalib resolved = resolveFovCalibLocked(fovYRad);
+    if (!resolved.bucket)
+        return 0.0f;
+    return axisEffectivePerCount(resolved.bucket->pitch) * resolved.fovScale;
 }
 
 bool CameraTracker::detectedInvertY() const

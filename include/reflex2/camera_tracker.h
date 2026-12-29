@@ -19,6 +19,8 @@ class CameraTracker
     static constexpr float kFovBucketTolRad = 0.035f; // ~2.0 deg vFOV match window
     static constexpr size_t kPivotWindowSize = 25;
     static constexpr uint32_t kWorldUpConfirmFrames = 3;
+    static constexpr uint32_t kMaxWorldUpVotes = 16;
+    static constexpr uint32_t kFovBucketSettleFrames = 2;
     static constexpr int kTrustOn = 3;
     static constexpr int kTrustMax = 12;
     static constexpr int kTrustCut = 3;
@@ -70,10 +72,16 @@ class CameraTracker
     bool isPausedDueToStillCamera() const;
     bool isYawTrusted() const;
     bool isPitchTrusted() const;
+    bool isYawTrustedForFov(float fovYRad) const;
+    bool isPitchTrustedForFov(float fovYRad) const;
+    bool hasUsableYawCalibration(float fovYRad = 0.0f) const;
+    bool hasUsablePitchCalibration(float fovYRad = 0.0f) const;
     float measuredYawDegPerCount() const;
     float measuredPitchDegPerCount() const;
     float signedYawDegPerCount() const;
     float signedPitchDegPerCount() const;
+    float signedYawDegPerCountForFov(float fovYRad) const;
+    float signedPitchDegPerCountForFov(float fovYRad) const;
     bool detectedInvertY() const;
     float estimatedPivotDistance() const;
     float estimatedPivotLateralOffset() const;
@@ -87,8 +95,12 @@ class CameraTracker
         size_t next = 0;
         size_t count = 0;
         float perCount = 0.0f; // signed degrees per mouse count
+        float lastGoodPerCount = 0.0f;
         bool known = false;
+        bool hasLastGood = false;
+        bool contradicted = false;
         int trust = 0;
+        uint32_t gainMismatchStreak = 0;
         float easingResidualDeg = 0.0f;
         int32_t stretchCounts = 0;
         int32_t stretchTravel = 0;
@@ -119,10 +131,20 @@ class CameraTracker
         bool valid = false;
     };
 
+    struct ResolvedFovCalib
+    {
+        const FovBucket* bucket = nullptr;
+        float fovScale = 1.0f;
+        bool exactMatch = false;
+    };
+
     static float axisConfidence(const AxisCalib& axis);
+    static float axisEffectivePerCount(const AxisCalib& axis);
+    static bool axisUsable(const AxisCalib& axis);
     static void updateAxis(AxisCalib& axis, int32_t counts, float angleDeg);
     static bool isValidFovYRad(float fovYRad);
     int findFovBucketLocked(float fovYRad) const;
+    ResolvedFovCalib resolveFovCalibLocked(float fovYRad) const;
     size_t selectFovBucketLocked(float fovYRad);
     void updateWorldUpHintLocked(const CameraConstants& cam);
     void resetPivotLocked();
@@ -140,6 +162,8 @@ class CameraTracker
     std::array<FovBucket, kFovBucketCount> fovBuckets_ {};
     size_t activeBucket_ = 0;
     uint64_t bucketTick_ = 0;
+    float stableFovRefRad_ = 0.0f;
+    uint32_t fovStableFrames_ = 0;
 
     std::array<float, kPivotWindowSize> pivotWindow_ {};
     size_t pivotNext_ = 0;
@@ -160,6 +184,7 @@ class CameraTracker
 
     uint32_t stillMouseFrames_ = 0;
     float stillMouseAccum_ = 0.0f;
+    float stillExpectedDegAccum_ = 0.0f;
     bool cameraStillDuringMouse_ = false;
 };
 
