@@ -26,8 +26,13 @@ bool mat4Inverse(const Mat4& m, Mat4& out);
 // Transforms a 4D row vector (x, y, z, w) by row-major matrix m: out = v * m.
 void mat4TransformRowVec4(const float v[4], const Mat4& m, float out[4]);
 
+// Returns true when viewToClip uses right-handed view space (w_clip = -z_view, i.e. m[11] < -0.5).
+bool isRightHandedViewToClip(const Mat4& viewToClip);
+
 // Builds row-major row-vector WorldToView from camera position and basis vectors.
-Mat4 buildWorldToView(const Vec3& pos, const Vec3& right, const Vec3& up, const Vec3& fwd);
+// When rightHandedView is true, column 2 uses -fwd so z_view = -dot(p - pos, fwd) for RH projections (m[11] == -1).
+Mat4 buildWorldToView(const Vec3& pos, const Vec3& right, const Vec3& up, const Vec3& fwd,
+                      bool rightHandedView = false);
 
 // Computes the camera eye offset required to orbit around a pivot located orbitMeters ahead of sourceFwd
 // and lateralMeters along sourceRight (positive = pivot to the right of camera center).

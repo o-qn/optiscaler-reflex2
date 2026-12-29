@@ -1498,7 +1498,8 @@ bool testFovBucketSwitchRetentionAndLru()
         return false;
     }
 
-    // 2. Transient ADS zoom frames (75 -> 60 -> 45) must not allocate buckets or warp with hip-fire sens.
+    // 2. Transient ADS zoom frames (75 -> 60 -> 45) must not allocate buckets and must use smooth
+    //    tan(fov/2)-scaled fallback (neither raw hip-fire sens nor a hard 0-warp blackout).
     tracker.updateCalibration(makeFovCam(frame, 75.0f, 0.0f, 0.0f), makeFovCam(frame + 1, 60.0f, 0.0f, 0.0f), 20, 0);
     frame += 2;
     tracker.updateCalibration(makeFovCam(frame, 60.0f, 0.0f, 0.0f), makeFovCam(frame + 1, 45.0f, 0.0f, 0.0f), 20, 0);
@@ -1513,11 +1514,14 @@ bool testFovBucketSwitchRetentionAndLru()
     float yawOut = 0.0f;
     float pitchOut = 0.0f;
     WarpPauseReason pause = WarpPauseReason::None;
+    const float expectedScaledAdsYaw =
+        20.0f * 0.12f * (std::tan(math::degToRad(45.0f) * 0.5f) / std::tan(math::degToRad(75.0f) * 0.5f));
     if (!tracker.computeTargetCamera(makeFovCam(frame++, 45.0f, 0.0f, 0.0f), 20, 0, cfg, target, yawOut, pitchOut,
                                      pause) ||
-        std::fabs(yawOut) > 1e-4f)
+        std::fabs(yawOut - expectedScaledAdsYaw) > 0.1f)
     {
-        std::fprintf(stderr, "FOV bucket test: unseen ADS FOV warped with hip-fire sens (yawOut=%.4f)\n", yawOut);
+        std::fprintf(stderr, "FOV bucket test: unseen ADS FOV fallback mismatch (yawOut=%.4f expected ~%.4f)\n", yawOut,
+                     expectedScaledAdsYaw);
         return false;
     }
 
@@ -1580,12 +1584,13 @@ bool testFovBucketSwitchRetentionAndLru()
         std::fprintf(stderr, "FOV bucket test: bucket count exceeded cap of 4 (%zu)\n", tracker.cachedFovBucketCount());
         return false;
     }
-    // 45 deg was evicted (LRU) -> zero warp in computeTargetCamera.
+    // 45 deg was evicted (LRU) -> gracefully falls back to nearest trusted bucket scaled by tan(fov/2) (~1.2-1.3 deg).
     if (!tracker.computeTargetCamera(makeFovCam(frame++, 45.0f, 0.0f, 0.0f), 20, 0, cfg, target, yawOut, pitchOut,
                                      pause) ||
-        std::fabs(yawOut) > 1e-4f)
+        yawOut < 0.8f || yawOut > 1.7f)
     {
-        std::fprintf(stderr, "FOV bucket test: expected evicted 45 deg bucket to emit 0 warp, got %.4f\n", yawOut);
+        std::fprintf(stderr, "FOV bucket test: expected evicted 45 deg bucket smooth fallback ~1.25 deg, got %.4f\n",
+                     yawOut);
         return false;
     }
     // 75, 60, 30, 20 deg remain trusted.
@@ -1888,6 +1893,437 @@ bool testPivotConsecutiveStationaryAndDynamicBoom()
     return true;
 }
 
+bool testRetainLastGoodSensAcrossTransientDip()
+{
+    CameraTracker tracker;
+    WarpConfig cfg {};
+    cfg.autoSensitivity = true;
+    cfg.latencyReduction = 1.0f;
+    constexpr float kSens = 0.12f;
+
+    // Calibrate both axes right to trust == kTrustOn (3): 6 samples -> known, +3 samples -> trust 3.
+    for (int i = 0; i < 9; ++i)
+        tracker.updateCalibrationFromAngles(25.0f * kSens, -20.0f * (-kSens), 25, -20);
+    if (!tracker.isYawTrusted() || !tracker.isPitchTrusted())
+    {
+        std::fprintf(stderr, "retain-sens test: warmup failed\n");
+        return false;
+    }
+
+    // Mild same-sign eased outliers (1.6x) decay yaw trust 3 -> 2 -> 1 -> 0 without contradicting sign/range.
+    // Warp output must remain non-zero and monotonically non-increasing across 3 -> 2 -> 1 -> 0 (no upward jump at 0).
+    const CameraConstants probeCam = makeCam(49, 0.0f, 0.0f);
+    CameraConstants target {};
+    float yawOut = 0.0f;
+    float pitchOut = 0.0f;
+    WarpPauseReason pause = WarpPauseReason::None;
+    tracker.computeTargetCamera(probeCam, 25, 0, cfg, target, yawOut, pitchOut, pause);
+    float prevYawOut = yawOut;
+
+    for (int step = 0; step < 3; ++step)
+    {
+        tracker.updateCalibrationFromAngles(25.0f * kSens * 1.6f, -20.0f * (-kSens), 25, -20);
+        if (tracker.isYawTrusted() || !tracker.hasUsableYawCalibration())
+        {
+            std::fprintf(stderr, "retain-sens test: step %d expected dip with usable retained calib (t=%d u=%d)\n",
+                         step, tracker.isYawTrusted() ? 1 : 0, tracker.hasUsableYawCalibration() ? 1 : 0);
+            return false;
+        }
+        if (!tracker.computeTargetCamera(probeCam, 25, 0, cfg, target, yawOut, pitchOut, pause) || yawOut <= 0.5f ||
+            yawOut > prevYawOut + 1e-4f)
+        {
+            std::fprintf(stderr, "retain-sens test: non-monotonic warp at step %d: yaw=%.4f prev=%.4f\n", step, yawOut,
+                         prevYawOut);
+            return false;
+        }
+        prevYawOut = yawOut;
+    }
+
+    // Generated/anchor warp must retain last good sensitivity smoothly instead of hard-failing with Calibrating.
+    const CameraConstants sourceCam = makeCam(50, 0.0f, 0.0f);
+    const CameraConstants anchorCam = makeCam(51, 2.0f, 0.0f);
+    if (!tracker.computeTargetCameraFromAnchor(sourceCam, anchorCam, 25, 0, cfg, target, yawOut, pitchOut, pause) ||
+        pause != WarpPauseReason::None || yawOut <= 0.5f)
+    {
+        std::fprintf(stderr, "retain-sens test: transient trust dip snapped anchor warp off (pause=%d yaw=%.3f)\n",
+                     static_cast<int>(pause), yawOut);
+        return false;
+    }
+
+    // Real opposite-sign contradiction MUST clear retained usability and block generated frames.
+    tracker.updateCalibrationFromAngles(-4.0f, 0.0f, 25, 0);
+    if (tracker.hasUsableYawCalibration() ||
+        tracker.computeTargetCameraFromAnchor(sourceCam, anchorCam, 25, 0, cfg, target, yawOut, pitchOut, pause) ||
+        pause != WarpPauseReason::CalibratingSensitivity)
+    {
+        std::fprintf(stderr, "retain-sens test: opposite-sign contradiction did not block anchor warp (pause=%d)\n",
+                     static_cast<int>(pause));
+        return false;
+    }
+    return true;
+}
+
+bool testHighDpiAndAdsNoFalseStillPause()
+{
+    // 1. 1600 DPI / 30cm/360 deg (0.01905 deg/ct) hipfire smooth tracking at 2 cts/frame (0.0381 deg < 0.04 deg).
+    {
+        CameraTracker tracker;
+        constexpr float kSens1600 = 0.01905f;
+        for (int i = 0; i < 12; ++i)
+            tracker.updateCalibrationFromAngles(40.0f * kSens1600, -40.0f * (-kSens1600), 40, -40);
+        if (!tracker.isYawTrusted())
+        {
+            std::fprintf(stderr, "1600 DPI still-pause test: warmup failed\n");
+            return false;
+        }
+        for (int i = 0; i < 30; ++i)
+            tracker.updateCalibrationFromAngles(2.0f * kSens1600, 0.0f, 2, 0, 2, 0, 8333ull);
+        if (tracker.isPausedDueToStillCamera())
+        {
+            std::fprintf(stderr, "1600 DPI 2 cts/frame hipfire falsely triggered CameraStillDuringMouse\n");
+            return false;
+        }
+
+        // Genuine menu (0 deg camera motion with 20 cts/frame cursor movement) must still pause in 3 frames.
+        for (int i = 0; i < 3; ++i)
+            tracker.updateCalibrationFromAngles(0.0f, 0.0f, 20, 0, 20, 0, 8333ull);
+        if (!tracker.isPausedDueToStillCamera())
+        {
+            std::fprintf(stderr, "1600 DPI menu failed to trigger CameraStillDuringMouse\n");
+            return false;
+        }
+
+        // Resuming smooth 2 cts/frame tracking must clear the pause without requiring a >=0.05 deg flick.
+        tracker.updateCalibrationFromAngles(2.0f * kSens1600, 0.0f, 2, 0, 2, 0, 8333ull);
+        if (tracker.isPausedDueToStillCamera())
+        {
+            std::fprintf(stderr, "1600 DPI smooth tracking failed to clear menu pause\n");
+            return false;
+        }
+    }
+
+    // 2. 4x ADS scope (0.00476 deg/ct) smooth tracking at 6 cts/frame (0.0286 deg < 0.04 deg).
+    {
+        CameraTracker tracker;
+        constexpr float kSensAds4x = 0.00476f;
+        for (int i = 0; i < 12; ++i)
+            tracker.updateCalibrationFromAngles(60.0f * kSensAds4x, -60.0f * (-kSensAds4x), 60, -60);
+        if (!tracker.isYawTrusted())
+        {
+            std::fprintf(stderr, "4x ADS still-pause test: warmup failed\n");
+            return false;
+        }
+        for (int i = 0; i < 30; ++i)
+            tracker.updateCalibrationFromAngles(6.0f * kSensAds4x, 0.0f, 6, 0, 6, 0, 8333ull);
+        if (tracker.isPausedDueToStillCamera())
+        {
+            std::fprintf(stderr, "4x ADS 6 cts/frame tracking falsely triggered CameraStillDuringMouse\n");
+            return false;
+        }
+    }
+
+    // 3. Uncalibrated newly-settled 4x ADS bucket after calibrated 75 deg hipfire must not false-pause at 6 cts/frame.
+    {
+        CameraTracker tracker;
+        constexpr float kSensHip = 0.01905f;
+        constexpr float kSensAds4x = 0.00476f;
+        auto makeFovCam = [](uint32_t id, float fovDeg, float yawDeg)
+        {
+            CameraConstants c = makeCam(id, yawDeg, 0.0f);
+            c.fovYRad = math::degToRad(fovDeg);
+            return c;
+        };
+        uint32_t f = 1;
+        float yaw = 0.0f;
+        CameraConstants prev = makeFovCam(f++, 75.0f, yaw);
+        for (int i = 0; i < 12; ++i)
+        {
+            yaw += 40.0f * kSensHip;
+            CameraConstants cur = makeFovCam(f++, 75.0f, yaw);
+            tracker.updateCalibration(prev, cur, 40, 0, 40, 0);
+            prev = cur;
+        }
+        // Enter 18.75 deg 4x ADS and immediately track at 6 cts/frame.
+        prev = makeFovCam(f++, 18.75f, yaw);
+        for (int i = 0; i < 10; ++i)
+        {
+            yaw += 6.0f * kSensAds4x;
+            CameraConstants cur = makeFovCam(f++, 18.75f, yaw);
+            tracker.updateCalibration(prev, cur, 6, 0, 6, 0);
+            prev = cur;
+        }
+        if (tracker.isPausedDueToStillCamera())
+        {
+            std::fprintf(stderr, "uncalibrated new 4x ADS bucket falsely paused at 6 cts/frame\n");
+            return false;
+        }
+    }
+    return true;
+}
+
+bool testSensitivityDropNoResidualTrustLockAndNoTrustCutPollute()
+{
+    // 1. 4x sensitivity drop (0.08 -> 0.02 deg/ct, e.g. DPI 800 -> 3200 or slow turret).
+    {
+        CameraTracker tracker;
+        // Warm up to max trust (12/12) at 0.08 deg/ct.
+        for (int i = 0; i < 20; ++i)
+            tracker.updateCalibrationFromAngles(30.0f * 0.08f, 0.0f, 30, 0);
+        if (!tracker.isYawTrusted() || std::fabs(tracker.measuredYawDegPerCount() - 0.08f) > 0.003f)
+        {
+            std::fprintf(stderr, "4x sens drop test: warmup failed\n");
+            return false;
+        }
+
+        // Switch immediately to 0.02 deg/ct: trust MUST drop below kTrustOn within 6 frames (never lock 12/12 at 0.08),
+        // and sensitivity must converge cleanly to ~0.02 by frame 15.
+        bool droppedTrust = false;
+        for (int i = 1; i <= 15; ++i)
+        {
+            tracker.updateCalibrationFromAngles(30.0f * 0.02f, 0.0f, 30, 0);
+            if (i <= 7 && !tracker.isYawTrusted())
+                droppedTrust = true;
+            if (i == 8 && tracker.isYawTrusted() && tracker.measuredYawDegPerCount() > 0.04f)
+            {
+                std::fprintf(stderr, "4x sens drop test: trust remained locked with stale sens %.4f at frame 8\n",
+                             tracker.measuredYawDegPerCount());
+                return false;
+            }
+        }
+        if (!droppedTrust || std::fabs(tracker.measuredYawDegPerCount() - 0.02f) > 0.004f)
+        {
+            std::fprintf(stderr, "4x sens drop test failed: dropped=%d finalSens=%.5f expected ~0.02\n",
+                         droppedTrust ? 1 : 0, tracker.measuredYawDegPerCount());
+            return false;
+        }
+    }
+
+    // 2. 10x sensitivity drop (0.10 -> 0.01 deg/ct).
+    {
+        CameraTracker tracker;
+        for (int i = 0; i < 20; ++i)
+            tracker.updateCalibrationFromAngles(30.0f * 0.10f, 0.0f, 30, 0);
+        bool dropped = false;
+        for (int i = 1; i <= 15; ++i)
+        {
+            tracker.updateCalibrationFromAngles(30.0f * 0.01f, 0.0f, 30, 0);
+            if (i <= 7 && !tracker.isYawTrusted())
+                dropped = true;
+        }
+        if (!dropped || std::fabs(tracker.measuredYawDegPerCount() - 0.01f) > 0.003f)
+        {
+            std::fprintf(stderr, "10x sens drop test failed: dropped=%d finalSens=%.5f\n", dropped ? 1 : 0,
+                         tracker.measuredYawDegPerCount());
+            return false;
+        }
+    }
+
+    // 3. trustCut frames (wrong-sign outliers with absCounts >= 6) must NOT pollute calibration window.
+    {
+        CameraTracker tracker;
+        for (int i = 0; i < 8; ++i)
+            tracker.updateCalibrationFromAngles(25.0f * 0.08f, 0.0f, 25, 0);
+        // Inject 8 large opposite-sign outliers: trustCut fires on every one, none may enter axis.window.
+        for (int i = 0; i < 8; ++i)
+            tracker.updateCalibrationFromAngles(-25.0f * 0.25f, 0.0f, 25, 0);
+        // One normal frame should immediately match unpolluted 0.08 window, not drift toward -0.25.
+        for (int i = 0; i < 4; ++i)
+            tracker.updateCalibrationFromAngles(25.0f * 0.08f, 0.0f, 25, 0);
+        if (!tracker.isYawTrusted() || std::fabs(tracker.signedYawDegPerCount() - 0.08f) > 0.005f)
+        {
+            std::fprintf(stderr, "trustCut polluted calibration window: trusted=%d sens=%.5f\n",
+                         tracker.isYawTrusted() ? 1 : 0, tracker.signedYawDegPerCount());
+            return false;
+        }
+    }
+    return true;
+}
+
+bool testSteepPitchWorldUpHardeningAndFastRecovery()
+{
+    constexpr float kTrueSens = 0.12f;
+
+    // 1. Starting a Y-up game at -70 deg pitch facing +Z for 20 frames must NOT lock Z-up.
+    {
+        CameraTracker tracker;
+        for (uint32_t f = 1; f <= 20; ++f)
+            tracker.recordCamera(makeCam(f, 0.0f, -70.0f));
+
+        // Return to -5 deg pitch facing +Z: +15 deg yaw warp must NOT introduce barrel roll (r.y == 0).
+        WarpConfig cfg {};
+        cfg.autoSensitivity = false;
+        cfg.sensitivityYawDegPerCount = 0.15f;
+        cfg.maxAngleDeg = 45.0f;
+        CameraConstants levelCam = makeCam(21, 0.0f, -5.0f);
+        tracker.recordCamera(levelCam);
+        CameraConstants target {};
+        float yawOut = 0.0f;
+        float pitchOut = 0.0f;
+        WarpPauseReason pause = WarpPauseReason::None;
+        if (!tracker.computeTargetCamera(levelCam, 100, 0, cfg, target, yawOut, pitchOut, pause) ||
+            std::fabs(target.right.y) > 1e-3f)
+        {
+            std::fprintf(stderr, "-70 deg spawn locked wrong worldUpHint (target.right.y=%.5f)\n", target.right.y);
+            return false;
+        }
+    }
+
+    // 2. Extreme -85 deg facing +Z for 100 frames (caps votes at kMaxWorldUpVotes=16) must recover
+    //    within <= 12 level frames at -5 deg pitch facing +Z.
+    {
+        CameraTracker tracker;
+        uint32_t f = 1;
+        for (int i = 0; i < 100; ++i)
+            tracker.recordCamera(makeCam(f++, 0.0f, -85.0f));
+
+        for (int i = 0; i < 12; ++i)
+            tracker.recordCamera(makeCam(f++, 0.0f, -5.0f));
+
+        // Now calibrate yaw at -60 deg pitch: if worldUpHint_ recovered to Y-up, measured sens == 0.12 (not local
+        // 0.06).
+        CameraConstants prev = makeCam(f++, 0.0f, -60.0f);
+        for (int i = 0; i < 10; ++i)
+        {
+            const int32_t dx = (i % 2 == 0) ? 25 : -25;
+            const float nextYaw = (i % 2 == 0) ? (25.0f * kTrueSens) : 0.0f;
+            CameraConstants cur = makeCam(f++, nextYaw, -60.0f);
+            tracker.updateCalibration(prev, cur, dx, 0);
+            prev = cur;
+        }
+        if (!tracker.isYawTrusted() || std::fabs(tracker.measuredYawDegPerCount() - kTrueSens) > 0.006f)
+        {
+            std::fprintf(stderr, "steep -85 deg recovery failed after 12 level frames: trusted=%d sens=%.5f\n",
+                         tracker.isYawTrusted() ? 1 : 0, tracker.measuredYawDegPerCount());
+            return false;
+        }
+    }
+    return true;
+}
+
+bool testSmoothAdsFovFallbackAndDynamicDrift()
+{
+    auto makeFovCam = [](uint32_t id, float fovDeg, float yawDeg, float pitchDeg)
+    {
+        CameraConstants c = makeCam(id, yawDeg, pitchDeg);
+        c.fovYRad = math::degToRad(fovDeg);
+        return c;
+    };
+
+    CameraTracker tracker;
+    WarpConfig cfg {};
+    cfg.autoSensitivity = true;
+    cfg.latencyReduction = 1.0f;
+    cfg.maxAngleDeg = 45.0f;
+    uint32_t f = 1;
+    float yaw = 0.0f;
+    float pitch = 0.0f;
+
+    // Calibrate hip-fire 75 deg on both axes at 0.12 deg/ct.
+    CameraConstants prev = makeFovCam(f++, 75.0f, yaw, pitch);
+    for (int i = 0; i < 12; ++i)
+    {
+        yaw += 25.0f * 0.12f;
+        CameraConstants cur = makeFovCam(f++, 75.0f, yaw, pitch);
+        tracker.updateCalibration(prev, cur, 25, 0);
+        prev = cur;
+    }
+    for (int i = 0; i < 12; ++i)
+    {
+        pitch += 20.0f * 0.12f;
+        CameraConstants cur = makeFovCam(f++, 75.0f, yaw, pitch);
+        tracker.updateCalibration(prev, cur, 0, -20);
+        prev = cur;
+    }
+
+    // 1. Smooth ADS zoom 75 -> 60 -> 50 -> 40 -> 30: every intermediate FOV produces scaled warp (0 blackouts!)
+    //    in both computeTargetCamera and computeTargetCameraFromAnchor.
+    for (float adsFov : { 60.0f, 50.0f, 40.0f, 30.0f })
+    {
+        const CameraConstants src = makeFovCam(f, adsFov, 0.0f, 0.0f);
+        const CameraConstants anc = makeFovCam(f + 1, adsFov, 1.0f, 0.0f);
+        f += 2;
+        CameraConstants target {};
+        float yawOut = 0.0f;
+        float pitchOut = 0.0f;
+        WarpPauseReason pause = WarpPauseReason::None;
+        const float expectedSens =
+            0.12f * (std::tan(math::degToRad(adsFov) * 0.5f) / std::tan(math::degToRad(75.0f) * 0.5f));
+        if (!tracker.computeTargetCamera(src, 20, 0, cfg, target, yawOut, pitchOut, pause) ||
+            std::fabs(yawOut - 20.0f * expectedSens) > 0.1f)
+        {
+            std::fprintf(stderr, "smooth ADS fallback failed at %.1f deg: got %.4f expected %.4f\n", adsFov, yawOut,
+                         20.0f * expectedSens);
+            return false;
+        }
+        if (!tracker.computeTargetCameraFromAnchor(src, anc, 20, 0, cfg, target, yawOut, pitchOut, pause) ||
+            pause != WarpPauseReason::None)
+        {
+            std::fprintf(stderr, "smooth ADS anchor warp blacked out at %.1f deg (pause=%d)\n", adsFov,
+                         static_cast<int>(pause));
+            return false;
+        }
+        if (!tracker.isYawTrustedForFov(math::degToRad(adsFov)) ||
+            std::fabs(tracker.signedYawDegPerCountForFov(math::degToRad(adsFov)) - expectedSens) > 0.005f)
+        {
+            std::fprintf(stderr, "FOV-aware getters mismatch at %.1f deg\n", adsFov);
+            return false;
+        }
+    }
+
+    // 2. Slow dynamic FOV drift (75 -> 85 deg at +0.04 deg/frame over 250 frames) must NOT allocate
+    //    empty buckets or evict the calibrated 75 deg hip-fire bucket.
+    float driftFov = 75.0f;
+    prev = makeFovCam(f++, driftFov, yaw, pitch);
+    for (int i = 0; i < 250; ++i)
+    {
+        driftFov += 0.04f;
+        yaw += 10.0f * 0.12f;
+        CameraConstants cur = makeFovCam(f++, driftFov, yaw, pitch);
+        tracker.updateCalibration(prev, cur, 10, 0);
+        prev = cur;
+    }
+    if (tracker.cachedFovBucketCount() != 1u || !tracker.isYawTrustedForFov(math::degToRad(75.0f)) ||
+        std::fabs(tracker.signedYawDegPerCountForFov(math::degToRad(75.0f)) - 0.12f) > 0.005f)
+    {
+        std::fprintf(stderr, "dynamic FOV drift disturbed hip-fire bucket: count=%zu trusted=%d sens=%.5f\n",
+                     tracker.cachedFovBucketCount(), tracker.isYawTrustedForFov(math::degToRad(75.0f)) ? 1 : 0,
+                     tracker.signedYawDegPerCountForFov(math::degToRad(75.0f)));
+        return false;
+    }
+    return true;
+}
+
+bool testComputeTargetCameraRightHanded()
+{
+    CameraTracker tracker;
+    WarpConfig cfg {};
+    cfg.autoSensitivity = false;
+    cfg.sensitivityYawDegPerCount = 0.1f;
+    cfg.maxAngleDeg = 45.0f;
+
+    CameraConstants rendered = makeCam(1, 0.0f, 0.0f);
+    rendered.viewToClip.m[11] = -1.0f;
+    rendered.worldToView = math::buildWorldToView(rendered.pos, rendered.right, rendered.up, rendered.fwd, true);
+
+    CameraConstants target {};
+    float yawOut = 0.0f;
+    float pitchOut = 0.0f;
+    WarpPauseReason pause = WarpPauseReason::None;
+    if (!tracker.computeTargetCamera(rendered, 50, 0, cfg, target, yawOut, pitchOut, pause))
+    {
+        std::fprintf(stderr, "computeTargetCamera RH failed\n");
+        return false;
+    }
+    if (std::fabs(target.worldToView.m[2] - (-target.fwd.x)) > 1e-4f ||
+        std::fabs(target.worldToView.m[6] - (-target.fwd.y)) > 1e-4f ||
+        std::fabs(target.worldToView.m[10] - (-target.fwd.z)) > 1e-4f)
+    {
+        std::fprintf(stderr, "computeTargetCamera did not emit RH WorldToView for RH viewToClip\n");
+        return false;
+    }
+    return true;
+}
+
 } // namespace
 
 int main()
@@ -1937,6 +2373,18 @@ int main()
     if (!testOffAxisPivotRecoveryAndFallback())
         return 1;
     if (!testPivotConsecutiveStationaryAndDynamicBoom())
+        return 1;
+    if (!testRetainLastGoodSensAcrossTransientDip())
+        return 1;
+    if (!testHighDpiAndAdsNoFalseStillPause())
+        return 1;
+    if (!testSensitivityDropNoResidualTrustLockAndNoTrustCutPollute())
+        return 1;
+    if (!testSteepPitchWorldUpHardeningAndFastRecovery())
+        return 1;
+    if (!testSmoothAdsFovFallbackAndDynamicDrift())
+        return 1;
+    if (!testComputeTargetCameraRightHanded())
         return 1;
     std::printf("test_camera_tracker: all tests passed\n");
     return 0;

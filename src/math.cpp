@@ -135,27 +135,33 @@ void mat4TransformRowVec4(const float v[4], const Mat4& m, float out[4])
     std::memcpy(out, tmp, sizeof(tmp));
 }
 
-Mat4 buildWorldToView(const Vec3& pos, const Vec3& right, const Vec3& up, const Vec3& fwd)
+bool isRightHandedViewToClip(const Mat4& viewToClip)
 {
+    return std::isfinite(viewToClip.m[11]) && viewToClip.m[11] < -0.5f;
+}
+
+Mat4 buildWorldToView(const Vec3& pos, const Vec3& right, const Vec3& up, const Vec3& fwd, bool rightHandedView)
+{
+    const float zSign = rightHandedView ? -1.0f : 1.0f;
     Mat4 r {};
     r.m[0] = right.x;
     r.m[1] = up.x;
-    r.m[2] = fwd.x;
+    r.m[2] = fwd.x * zSign;
     r.m[3] = 0.0f;
 
     r.m[4] = right.y;
     r.m[5] = up.y;
-    r.m[6] = fwd.y;
+    r.m[6] = fwd.y * zSign;
     r.m[7] = 0.0f;
 
     r.m[8] = right.z;
     r.m[9] = up.z;
-    r.m[10] = fwd.z;
+    r.m[10] = fwd.z * zSign;
     r.m[11] = 0.0f;
 
     r.m[12] = -vec3Dot(pos, right);
     r.m[13] = -vec3Dot(pos, up);
-    r.m[14] = -vec3Dot(pos, fwd);
+    r.m[14] = -vec3Dot(pos, fwd) * zSign;
     r.m[15] = 1.0f;
     return r;
 }
@@ -366,6 +372,8 @@ Mat4 applyProjectionZoom(const Mat4& proj, float overscanZoomIn, float debugZoom
     Mat4 out = proj;
     out.m[0] *= scale;
     out.m[5] *= scale;
+    out.m[8] *= scale;
+    out.m[9] *= scale;
     return out;
 }
 
