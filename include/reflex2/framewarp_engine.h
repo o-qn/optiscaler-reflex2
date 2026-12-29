@@ -328,7 +328,6 @@ class FrameWarpEngine
 
     UpscalerFrameState upscalerFrameRing_[kSnapshotSlots] {};
     int lastUpscalerFrameSlot_ = -1;
-    bool sawExactUniversalFrameId_ = false;
     struct ExternalMouseAnchor
     {
         bool valid = false;

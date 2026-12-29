@@ -90,7 +90,6 @@ void FrameWarpEngine::shutdown()
     lastUpscalerDepthSlot_ = -1;
     lastUpscalerMvSlot_ = -1;
     lastUpscalerFrameSlot_ = -1;
-    sawExactUniversalFrameId_ = false;
 
     waitForGpuFence(fenceValue_, 2000u);
 
@@ -1069,13 +1068,11 @@ bool FrameWarpEngine::onBeforePresent(ID3D12CommandQueue* queue, ID3D12Resource*
     bool upscalerAlreadyPresented = false;
     if (useUniversalPath)
     {
-        upscalerFrameSlot =
-            selectUpscalerFrameSlot(upscalerFrameRing_, lastUpscalerFrameSlot_, frameId, sawExactUniversalFrameId_,
-                                    presentNowUs, upscalerExactMatch, upscalerAlreadyPresented);
+        upscalerFrameSlot = selectUpscalerFrameSlot(upscalerFrameRing_, lastUpscalerFrameSlot_, frameId, presentNowUs,
+                                                    upscalerExactMatch, upscalerAlreadyPresented);
+        (void) upscalerExactMatch;
         if (upscalerFrameSlot < 0)
             return skipAndPause(WarpPauseReason::NoCameraConstants, WarpSkipBucket::Camera);
-        if (upscalerExactMatch)
-            sawExactUniversalFrameId_ = true;
 
         const UpscalerFrameState& fs = upscalerFrameRing_[upscalerFrameSlot];
         renderedCam = fs.cam;

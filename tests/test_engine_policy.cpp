@@ -175,47 +175,85 @@ void testUniversalFrameRingAndFgSkip()
     bool exact = false;
     bool alreadyPresented = false;
     // Present 10 MUST select frame 10, NEVER frame 11.
-    const int slot10 = selectUpscalerFrameSlot(ring, 11u % 4u, 10u, false, t0 + 16000ull, exact, alreadyPresented);
+    const int slot10 = selectUpscalerFrameSlot(ring, 11u % 4u, 10u, t0 + 16000ull, exact, alreadyPresented);
     CHECK(slot10 == static_cast<int>(10u % 4u));
     CHECK(exact);
     CHECK(!alreadyPresented);
     CHECK(ring[slot10].anchorMouseX == 100);
     ring[slot10].presented = true;
 
-    // Missing frame 9 in same frameId domain must return -1 (never steal frame 10 or 11).
-    const int slot9 = selectUpscalerFrameSlot(ring, 11u % 4u, 9u, true, t0 + 16000ull, exact, alreadyPresented);
-    CHECK(slot9 == -1);
-
     // Present 11 selects frame 11.
-    const int slot11 = selectUpscalerFrameSlot(ring, 11u % 4u, 11u, true, t0 + 24000ull, exact, alreadyPresented);
+    const int slot11 = selectUpscalerFrameSlot(ring, 11u % 4u, 11u, t0 + 24000ull, exact, alreadyPresented);
     CHECK(slot11 == static_cast<int>(11u % 4u));
     CHECK(exact);
     CHECK(!alreadyPresented);
     CHECK(ring[slot11].anchorMouseX == 200);
+    ring[slot11].presented = true;
 
     // Staleness expiry: after >500ms, ring is expired so Auto mode is not hijacked.
     CHECK(!hasFreshUpscalerFrame(ring, t0 + 8000ull + kStreamlineFreshWindowUs + 1ull));
-    const int staleSlot = selectUpscalerFrameSlot(
-        ring, 11u % 4u, 11u, true, t0 + 8000ull + kStreamlineFreshWindowUs + 1ull, exact, alreadyPresented);
+    const int staleSlot = selectUpscalerFrameSlot(ring, 11u % 4u, 11u, t0 + 8000ull + kStreamlineFreshWindowUs + 1ull,
+                                                  exact, alreadyPresented);
     CHECK(staleSlot == -1);
 
-    // Disjoint frameId domain (e.g. caller passes 0 or offset counter): FIFO picks oldest unpresented first.
+    // Disjoint / zero frameId domain: FIFO picks oldest unpresented first (10 then 11).
     ring[10u % 4u].presented = false;
     ring[11u % 4u].presented = false;
-    const int fifo1 = selectUpscalerFrameSlot(ring, 11u % 4u, 0u, false, t0 + 16000ull, exact, alreadyPresented);
+    const int fifo1 = selectUpscalerFrameSlot(ring, 11u % 4u, 0u, t0 + 16000ull, exact, alreadyPresented);
     CHECK(fifo1 == static_cast<int>(10u % 4u));
     CHECK(!alreadyPresented);
     ring[fifo1].presented = true;
 
-    const int fifo2 = selectUpscalerFrameSlot(ring, 11u % 4u, 0u, false, t0 + 24000ull, exact, alreadyPresented);
+    const int fifo2 = selectUpscalerFrameSlot(ring, 11u % 4u, 0u, t0 + 24000ull, exact, alreadyPresented);
     CHECK(fifo2 == static_cast<int>(11u % 4u));
     CHECK(!alreadyPresented);
     ring[fifo2].presented = true;
 
     // Duplicate present when all fresh entries are already presented reports alreadyPresented = true.
-    const int dup = selectUpscalerFrameSlot(ring, 11u % 4u, 0u, false, t0 + 26000ull, exact, alreadyPresented);
+    const int dup = selectUpscalerFrameSlot(ring, 11u % 4u, 0u, t0 + 26000ull, exact, alreadyPresented);
     CHECK(dup == static_cast<int>(11u % 4u));
     CHECK(alreadyPresented);
+
+    // Small-offset domain (e.g. DX11 evalCounter=1 vs swapchain _frameCounter=5 after splash screens):
+    // MUST NOT return -1; falls through to FIFO and picks unpresented upscaler frame 1.
+    UpscalerFrameState offsetRing[4] {};
+    offsetRing[1u % 4u].valid = true;
+    offsetRing[1u % 4u].cam = math::buildViewSpaceCamera(1u, 1.0f, 16.0f / 9.0f, 0.1f, 1000.0f, true, t0);
+    offsetRing[1u % 4u].anchorMouseX = 55;
+    offsetRing[1u % 4u].hasAnchor = true;
+    const int offsetSlot = selectUpscalerFrameSlot(offsetRing, 1u % 4u, 5u, t0 + 8000ull, exact, alreadyPresented);
+    CHECK(offsetSlot == static_cast<int>(1u % 4u));
+    CHECK(!exact);
+    CHECK(!alreadyPresented);
+    CHECK(offsetRing[offsetSlot].anchorMouseX == 55);
+
+    // Universal 2x FG: upscaler submits frame 100; Present 1 (_frameCounter=100) is generated and skipped
+    // without marking presented=true; Present 2 (_frameCounter=101, real frame) misses exact 101 and
+    // MUST fall through to unpresented slot 100 so cadenceFrameId stays 100 and warps the real frame.
+    UpscalerFrameState fgRing[4] {};
+    fgRing[100u % 4u].valid = true;
+    fgRing[100u % 4u].cam = math::buildViewSpaceCamera(100u, 1.0f, 16.0f / 9.0f, 0.1f, 1000.0f, true, t0);
+    fgRing[100u % 4u].hasAnchor = true;
+    const int fgGen = selectUpscalerFrameSlot(fgRing, 100u % 4u, 100u, t0 + 4000ull, exact, alreadyPresented);
+    CHECK(fgGen == static_cast<int>(100u % 4u));
+    CHECK(exact);
+    CHECK(!alreadyPresented);
+    // Generated frame skipped -> fgRing[fgGen].presented remains false.
+    const int fgReal = selectUpscalerFrameSlot(fgRing, 100u % 4u, 101u, t0 + 12000ull, exact, alreadyPresented);
+    CHECK(fgReal == static_cast<int>(100u % 4u));
+    CHECK(!exact);
+    CHECK(!alreadyPresented);
+    CHECK(fgRing[fgReal].cam.frameId == 100u);
+    fgRing[fgReal].presented = true;
+
+    // Menu/pipelined drift after an exact match: upscaler submits 101 while Present jumps to 103 ->
+    // still selects unpresented slot 101 instead of permanently blacking out.
+    fgRing[101u % 4u].valid = true;
+    fgRing[101u % 4u].cam = math::buildViewSpaceCamera(101u, 1.0f, 16.0f / 9.0f, 0.1f, 1000.0f, true, t0 + 20000ull);
+    fgRing[101u % 4u].hasAnchor = true;
+    const int drifted = selectUpscalerFrameSlot(fgRing, 101u % 4u, 103u, t0 + 28000ull, exact, alreadyPresented);
+    CHECK(drifted == static_cast<int>(101u % 4u));
+    CHECK(!alreadyPresented);
 
     // Universal FG skip policy: never warp generated/duplicate/unconfirmed host-FG frames.
     CHECK(!shouldSkipUniversalFgPresent(false, 1u, false, true, false, false));

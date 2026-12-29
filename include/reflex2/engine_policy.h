@@ -11,7 +11,6 @@ namespace reflex2
 
 inline constexpr uint64_t kSnapshotFallbackMaxAgeUs = 100000ull; // ~100 ms max age for fallback snapshot slots
 inline constexpr uint32_t kSnapshotFallbackMaxFrameDist = 1u;    // within 1 frame of targetFrameId
-inline constexpr uint32_t kUniversalSameDomainMaxDist = 8u;
 
 inline uint32_t frameIdDistance(uint32_t a, uint32_t b) { return (a >= b) ? (a - b) : (b - a); }
 
@@ -128,15 +127,14 @@ inline bool hasFreshUpscalerFrame(const UpscalerFrameState (&ring)[N], uint64_t 
 // Selects the matching Universal-mode UpscalerFrameState slot for Present(presentFrameId).
 // - When presentFrameId matches a fresh slot exactly, returns that slot so pipelined frame N+1
 //   never clobbers Present N.
-// - When presentFrameId is in the same frameId domain as the upscaler ring and exact frame N is
-//   absent, returns -1 rather than advancing to N+1.
-// - When presentFrameId == 0 or in a disjoint domain, selects the oldest unpresented fresh slot
-//   (FIFO), or falls back to lastSlot marked outAlreadyPresented = true if all fresh slots were
-//   already presented.
+// - Otherwise falls through to FIFO (oldest unpresented fresh slot), then lastSlot/newest fresh
+//   with outAlreadyPresented = true. This preserves N vs N+1 pipelining while remaining resilient
+//   to splash/menu frame-counter offsets (e.g. DX11 evalCounter vs swapchain _frameCounter) and
+//   Universal 2x/4x FG where Present increments on generated frames.
 template <size_t N>
 inline int selectUpscalerFrameSlot(const UpscalerFrameState (&ring)[N], int lastSlot, uint32_t presentFrameId,
-                                   bool sawExactFrameIdDomain, uint64_t nowUs, bool& outExactMatch,
-                                   bool& outAlreadyPresented, uint64_t maxAgeUs = kStreamlineFreshWindowUs)
+                                   uint64_t nowUs, bool& outExactMatch, bool& outAlreadyPresented,
+                                   uint64_t maxAgeUs = kStreamlineFreshWindowUs)
 {
     outExactMatch = false;
     outAlreadyPresented = false;
@@ -159,15 +157,6 @@ inline int selectUpscalerFrameSlot(const UpscalerFrameState (&ring)[N], int last
             outAlreadyPresented = ring[exactIdx].presented;
             return static_cast<int>(exactIdx);
         }
-
-        bool closeToAnyFresh = false;
-        if (lastSlot >= 0 && isFresh(static_cast<size_t>(lastSlot)) &&
-            frameIdDistance(presentFrameId, ring[lastSlot].cam.frameId) <= kUniversalSameDomainMaxDist)
-        {
-            closeToAnyFresh = true;
-        }
-        if (sawExactFrameIdDomain || closeToAnyFresh)
-            return -1;
     }
 
     int oldestUnpresented = -1;
