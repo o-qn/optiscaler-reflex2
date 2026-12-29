@@ -189,11 +189,14 @@ void FrameWarpEngine::dispatchNoWarpMaskPass(uint32_t presentSlotIdx, uint32_t w
                                              uint32_t& outMaskW, uint32_t& outMaskH, bool& outUpdatePrevBackbuffer,
                                              uint32_t& outNextTemporalPing)
 {
+    (void) streamlineDepthFresh;
     outMask = nullptr;
     outMaskW = 0u;
     outMaskH = 0u;
     outUpdatePrevBackbuffer = false;
     outNextTemporalPing = temporalHudPing_;
+
+    const bool effectiveDepthInverted = d3d12::resolveDepthInverted(depthInverted, config_.depthInvertedOverride);
 
     const bool steady1x = !hostFgActive && !fgPhase.isGenerated && fgPhase.multiplier == 1u && fgPhase.isSteady;
     if (!steady1x || !config_.autoStaticHud)
@@ -210,8 +213,11 @@ void FrameWarpEngine::dispatchNoWarpMaskPass(uint32_t presentSlotIdx, uint32_t w
                                   ensureGunMaskTexture(width, height);
     if (canAutoStaticHud)
     {
+        // In Universal mode the consumed mouse delta only covers 1 frame, so any frame gap > 1
+        // means prevBackbuffer_ is >1 frame old and cannot be reprojected with a 1-frame delta.
+        const uint32_t maxFrameGap = useUniversalPath ? 1u : TemporalHudTracker::kMaxFrameGap;
         if (!hasPrevBackbufferFrameId_ || targetFrameId < prevBackbufferFrameId_ ||
-            (targetFrameId - prevBackbufferFrameId_) > TemporalHudTracker::kMaxFrameGap)
+            (targetFrameId - prevBackbufferFrameId_) > maxFrameGap)
         {
             temporalHud_.reset();
         }
@@ -219,12 +225,32 @@ void FrameWarpEngine::dispatchNoWarpMaskPass(uint32_t presentSlotIdx, uint32_t w
         TemporalHudStep hudStep {};
         if (useUniversalPath)
         {
+            int32_t deltaX = lastUpscalerDeltaConsumedX_;
+            int32_t deltaY = lastUpscalerDeltaConsumedY_;
+            const uint32_t mvSnapSlot = targetFrameId % kSnapshotSlots;
+            if (mvRing_[mvSnapSlot].valid && mvRing_[mvSnapSlot].frameId == targetFrameId)
+            {
+                deltaX = mvRing_[mvSnapSlot].deltaConsumedX;
+                deltaY = mvRing_[mvSnapSlot].deltaConsumedY;
+            }
+
             float predYaw = 0.0f;
             float predPitch = 0.0f;
-            if (cameraTracker_.isYawTrusted() && cameraTracker_.isPitchTrusted())
+            if (!config_.autoSensitivity)
             {
-                predYaw = static_cast<float>(lastUpscalerDeltaConsumedX_) * cameraTracker_.signedYawDegPerCount();
-                predPitch = static_cast<float>(lastUpscalerDeltaConsumedY_) * cameraTracker_.signedPitchDegPerCount();
+                const float yawPerCount = config_.sensitivityYawDegPerCount;
+                const float pitchPerCount =
+                    config_.invertY ? config_.sensitivityPitchDegPerCount : -config_.sensitivityPitchDegPerCount;
+                if (std::isfinite(yawPerCount) && std::isfinite(pitchPerCount))
+                {
+                    predYaw = static_cast<float>(deltaX) * yawPerCount;
+                    predPitch = static_cast<float>(deltaY) * pitchPerCount;
+                }
+            }
+            else if (cameraTracker_.isYawTrusted() && cameraTracker_.isPitchTrusted())
+            {
+                predYaw = static_cast<float>(deltaX) * cameraTracker_.signedYawDegPerCount();
+                predPitch = static_cast<float>(deltaY) * cameraTracker_.signedPitchDegPerCount();
             }
             hudStep =
                 temporalHud_.prepareFrameFromAngles(targetFrameId, sourceCam, predYaw, predPitch, temporalMatPayload);
@@ -263,7 +289,7 @@ void FrameWarpEngine::dispatchNoWarpMaskPass(uint32_t presentSlotIdx, uint32_t w
         cmdList_->SetPipelineState(temporalHudUpdatePso_);
         cmdList_->SetComputeRootConstantBufferView(0, slot.temporalMatrixBuf->GetGPUVirtualAddress());
 
-        const float farZ = depthInverted ? 0.0f : 1.0f;
+        const float farZ = effectiveDepthInverted ? 0.0f : 1.0f;
         const float colorMode = d3d12::hudColorModeForFormat(static_cast<DXGI_FORMAT>(bbComparableFmt));
         const float resetFlag = hudStep.reset ? 1.0f : 0.0f;
         const float hasTurnFlag = hudStep.hasTurn ? 1.0f : 0.0f;
@@ -284,20 +310,19 @@ void FrameWarpEngine::dispatchNoWarpMaskPass(uint32_t presentSlotIdx, uint32_t w
 
         // Pass 2: 3x3 filter static-HUD confidence and union optional first-person gun depth mask.
         const DepthSnapshot* activeDepth = (depthSlot >= 0) ? &depthSnapshotAt(depthSlot, depthFromUpscaler) : nullptr;
-        const bool depthMatchesFrame =
-            activeDepth != nullptr &&
-            (activeDepth->frameId == targetFrameId ||
-             (!streamlineDepthFresh && depthFromUpscaler && depthSlot == lastUpscalerDepthSlot_));
+        const bool depthMatchesFrame = activeDepth != nullptr && activeDepth->valid && activeDepth->tex != nullptr &&
+                                       activeDepth->frameId == targetFrameId;
         const bool readableDepth =
             depthMatchesFrame && (activeDepth->format == static_cast<uint32_t>(DXGI_FORMAT_R32_FLOAT) ||
                                   activeDepth->format == static_cast<uint32_t>(DXGI_FORMAT_R16_UNORM));
-        const bool wantGunMask =
-            readableDepth && config_.gunMaskDistanceMeters > 0.01f && depthInverted == sourceCam.depthInverted &&
-            std::fabs(sourceCam.viewToClip.m[11] - 1.0f) < 1e-3f && std::fabs(sourceCam.viewToClip.m[14]) > 1e-6f;
+        const bool wantGunMask = readableDepth && config_.gunMaskDistanceMeters > 0.01f &&
+                                 effectiveDepthInverted == sourceCam.depthInverted &&
+                                 std::fabs(sourceCam.viewToClip.m[11] - 1.0f) < 1e-3f &&
+                                 std::fabs(sourceCam.viewToClip.m[14]) > 1e-6f;
         const float nearestDepth =
             wantGunMask ? (sourceCam.viewToClip.m[10] + sourceCam.viewToClip.m[14] / config_.gunMaskDistanceMeters)
                         : 0.0f;
-        const float invFlag = depthInverted ? 1.0f : 0.0f;
+        const float invFlag = effectiveDepthInverted ? 1.0f : 0.0f;
         const float useGunFlag = wantGunMask ? 1.0f : 0.0f;
         const float maskThreshold = 0.62f;
         uint32_t depthSubW = 0u;
@@ -361,11 +386,10 @@ void FrameWarpEngine::dispatchNoWarpMaskPass(uint32_t presentSlotIdx, uint32_t w
     }
 
     const DepthSnapshot* activeDepth = (depthSlot >= 0) ? &depthSnapshotAt(depthSlot, depthFromUpscaler) : nullptr;
-    if (config_.gunMaskDistanceMeters > 0.01f && depthInverted == sourceCam.depthInverted && !hostFgActive &&
-        !fgPhase.isGenerated && fgPhase.multiplier == 1u && activeDepth != nullptr &&
-        (activeDepth->frameId == targetFrameId ||
-         (!streamlineDepthFresh && depthFromUpscaler && depthSlot == lastUpscalerDepthSlot_)) &&
-        gunMaskPso_ && gunMaskRootSig_ && auxHeap_ && std::fabs(sourceCam.viewToClip.m[11] - 1.0f) < 1e-3f &&
+    if (config_.gunMaskDistanceMeters > 0.01f && effectiveDepthInverted == sourceCam.depthInverted && !hostFgActive &&
+        !fgPhase.isGenerated && fgPhase.multiplier == 1u && activeDepth != nullptr && activeDepth->valid &&
+        activeDepth->tex != nullptr && activeDepth->frameId == targetFrameId && gunMaskPso_ && gunMaskRootSig_ &&
+        auxHeap_ && std::fabs(sourceCam.viewToClip.m[11] - 1.0f) < 1e-3f &&
         std::fabs(sourceCam.viewToClip.m[14]) > 1e-6f)
     {
         const DepthSnapshot& d = *activeDepth;
@@ -398,7 +422,7 @@ void FrameWarpEngine::dispatchNoWarpMaskPass(uint32_t presentSlotIdx, uint32_t w
             maskConsts[0] = dispatchW;
             maskConsts[1] = dispatchH;
             std::memcpy(&maskConsts[2], &nearestDepth, sizeof(float));
-            const float invFlag = depthInverted ? 1.0f : 0.0f;
+            const float invFlag = effectiveDepthInverted ? 1.0f : 0.0f;
             std::memcpy(&maskConsts[3], &invFlag, sizeof(float));
             cmdList_->SetComputeRoot32BitConstants(0, 4, maskConsts, 0);
             cmdList_->SetComputeRootDescriptorTable(1, maskGpu);
@@ -428,8 +452,12 @@ void FrameWarpEngine::dispatchCharacterMaskPass(uint32_t presentSlotIdx, uint32_
 
     FrameSlot& slot = slots_[presentSlotIdx];
     const DepthSnapshot* activeDepth = (depthSlot >= 0) ? &depthSnapshotAt(depthSlot, depthFromUpscaler) : nullptr;
-    if (hostFgActive || fgPhase.isGenerated || activeDepth == nullptr || !charMaskPso_ || !charMaskRootSig_ ||
-        !auxHeap_ || !slot.charMaskCbBuf || !slot.charMaskCbMap ||
+    const bool effectiveDepthInverted =
+        d3d12::resolveDepthInverted(sourceCam.depthInverted, config_.depthInvertedOverride);
+    if (hostFgActive || fgPhase.isGenerated || fgPhase.multiplier != 1u || activeDepth == nullptr ||
+        !activeDepth->valid || !activeDepth->tex || activeDepth->frameId != targetFrameId || !depthTex ||
+        effectiveDepthInverted != sourceCam.depthInverted || !charMaskPso_ || !charMaskRootSig_ || !auxHeap_ ||
+        !slot.charMaskCbBuf || !slot.charMaskCbMap ||
         (activeDepth->format != static_cast<uint32_t>(DXGI_FORMAT_R32_FLOAT) &&
          activeDepth->format != static_cast<uint32_t>(DXGI_FORMAT_R16_UNORM)) ||
         std::fabs(sourceCam.viewToClip.m[11] - 1.0f) >= 1e-3f || std::fabs(sourceCam.viewToClip.m[14]) <= 1e-6f)
@@ -451,15 +479,31 @@ void FrameWarpEngine::dispatchCharacterMaskPass(uint32_t presentSlotIdx, uint32_
     const Vec3 zeroPos { 0.0f, 0.0f, 0.0f };
     Mat4 toPrevClip = math::mat4Identity();
     bool hasMvForCharMask = false;
-    const int charMvSlot = (mvSlot >= 0) ? mvSlot : lastUpscalerMvSlot_;
+    int charMvSlot = -1;
+    if (mvSlot >= 0 && mvSlot < static_cast<int>(kSnapshotSlots) && mvRing_[mvSlot].valid && mvRing_[mvSlot].tex &&
+        mvRing_[mvSlot].frameId == targetFrameId)
+    {
+        charMvSlot = mvSlot;
+    }
+    else
+    {
+        const uint32_t mvRingSlot = targetFrameId % kSnapshotSlots;
+        if (mvRing_[mvRingSlot].valid && mvRing_[mvRingSlot].tex && mvRing_[mvRingSlot].frameId == targetFrameId)
+            charMvSlot = static_cast<int>(mvRingSlot);
+        else if (lastUpscalerMvSlot_ >= 0 && lastUpscalerMvSlot_ < static_cast<int>(kSnapshotSlots) &&
+                 mvRing_[lastUpscalerMvSlot_].valid && mvRing_[lastUpscalerMvSlot_].tex &&
+                 mvRing_[lastUpscalerMvSlot_].frameId == targetFrameId)
+            charMvSlot = lastUpscalerMvSlot_;
+    }
     CameraConstants prevCam {};
     CameraConstants curCam {};
-    if (charMvSlot >= 0 && mvRing_[charMvSlot].valid && mvRing_[charMvSlot].tex &&
-        mvRing_[charMvSlot].frameId == targetFrameId && cameraTracker_.findCameraPair(targetFrameId, prevCam, curCam))
+    if (charMvSlot >= 0 && cameraTracker_.findCameraPair(targetFrameId, prevCam, curCam))
     {
-        const Mat4 curW2V = math::buildWorldToView(zeroPos, curCam.right, curCam.up, curCam.fwd);
+        const Vec3 curViewFwd = (curCam.viewToClip.m[11] < -0.5f) ? math::vec3Scale(curCam.fwd, -1.0f) : curCam.fwd;
+        const Vec3 prevViewFwd = (prevCam.viewToClip.m[11] < -0.5f) ? math::vec3Scale(prevCam.fwd, -1.0f) : prevCam.fwd;
+        const Mat4 curW2V = math::buildWorldToView(zeroPos, curCam.right, curCam.up, curViewFwd);
         const Vec3 prevPosRel = math::vec3Sub(prevCam.pos, curCam.pos);
-        const Mat4 prevW2V = math::buildWorldToView(prevPosRel, prevCam.right, prevCam.up, prevCam.fwd);
+        const Mat4 prevW2V = math::buildWorldToView(prevPosRel, prevCam.right, prevCam.up, prevViewFwd);
         const Mat4 vpCur = math::mat4Mul(curW2V, curCam.viewToClip);
         const Mat4 vpPrev = math::mat4Mul(prevW2V, prevCam.viewToClip);
         Mat4 invVpCur {};

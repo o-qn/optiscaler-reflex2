@@ -16,6 +16,7 @@
 #include "reflex2/temporal_hud_update_cs_bytecode.h"
 
 #include <algorithm>
+#include <atomic>
 #include <cmath>
 #include <cstdint>
 #include <cstring>
@@ -1012,6 +1013,24 @@ void FrameWarpEngine::snapshotMvOnCmdList(ID3D12GraphicsCommandList* cmdList, co
     if (!initialized_.load(std::memory_order_acquire) || !device_ || !cmdList || !src || slot >= kSnapshotSlots)
         return;
 
+    // Only snapshot on DIRECT command lists: async COMPUTE/COPY lists lack a cross-queue fence
+    // before Present and cannot transition graphics-only states.
+    if (!d3d12::isDirectCommandList(cmdList))
+    {
+        static std::atomic<bool> loggedNonDirectMv { false };
+        if (!loggedNonDirectMv.exchange(true, std::memory_order_relaxed))
+            logMessage(LogLevel::Warn, "skipping motion-vector snapshot on non-DIRECT command list");
+        return;
+    }
+
+    if (!d3d12::isKnownResourceState(in.mvState))
+    {
+        static std::atomic<bool> loggedUnknownMvState { false };
+        if (!loggedUnknownMvState.exchange(true, std::memory_order_relaxed))
+            logMessage(LogLevel::Warn, "skipping motion-vector snapshot with unknown D3D12 resource state");
+        return;
+    }
+
     const D3D12_RESOURCE_DESC desc = src->GetDesc();
     if (desc.Dimension != D3D12_RESOURCE_DIMENSION_TEXTURE2D || desc.SampleDesc.Count != 1)
     {
@@ -1036,7 +1055,7 @@ void FrameWarpEngine::snapshotMvOnCmdList(ID3D12GraphicsCommandList* cmdList, co
     d3d12::pushTransition(cmdList, entry.tex, D3D12_RESOURCE_STATE_NON_PIXEL_SHADER_RESOURCE,
                           D3D12_RESOURCE_STATE_COPY_DEST);
     if (transitionSrc)
-        d3d12::pushTransition(cmdList, src, origState, D3D12_RESOURCE_STATE_COPY_SOURCE);
+        d3d12::pushTransitionSubresource(cmdList, src, 0u, origState, D3D12_RESOURCE_STATE_COPY_SOURCE);
 
     D3D12_TEXTURE_COPY_LOCATION dstLoc {};
     dstLoc.pResource = entry.tex;
@@ -1051,7 +1070,7 @@ void FrameWarpEngine::snapshotMvOnCmdList(ID3D12GraphicsCommandList* cmdList, co
     cmdList->CopyTextureRegion(&dstLoc, 0, 0, 0, &srcLoc, nullptr);
 
     if (transitionSrc)
-        d3d12::pushTransition(cmdList, src, D3D12_RESOURCE_STATE_COPY_SOURCE, origState);
+        d3d12::pushTransitionSubresource(cmdList, src, 0u, D3D12_RESOURCE_STATE_COPY_SOURCE, origState);
     d3d12::pushTransition(cmdList, entry.tex, D3D12_RESOURCE_STATE_COPY_DEST,
                           D3D12_RESOURCE_STATE_NON_PIXEL_SHADER_RESOURCE);
 
@@ -1068,7 +1087,7 @@ void FrameWarpEngine::snapshotMvOnCmdList(ID3D12GraphicsCommandList* cmdList, co
                         ? math::degToRad(config_.manualFovDeg)
                         : autoFovRad;
     entry.aspect = (outH > 0u) ? (static_cast<float>(outW) / static_cast<float>(outH)) : (16.0f / 9.0f);
-    entry.depthInverted = in.depthInverted;
+    entry.depthInverted = d3d12::resolveDepthInverted(in.depthInverted, config_.depthInvertedOverride);
     entry.deltaConsumedX = dConsumedX;
     entry.deltaConsumedY = dConsumedY;
     entry.deltaArrivedX = dArrivedX;
@@ -1083,6 +1102,22 @@ bool FrameWarpEngine::snapshotDepthOnCmdList(ID3D12GraphicsCommandList* cmdList,
 {
     if (!initialized_.load(std::memory_order_acquire) || !device_ || !cmdList || !src)
         return false;
+
+    if (!d3d12::isDirectCommandList(cmdList))
+    {
+        static std::atomic<bool> loggedNonDirectDepth { false };
+        if (!loggedNonDirectDepth.exchange(true, std::memory_order_relaxed))
+            logMessage(LogLevel::Warn, "skipping depth snapshot on non-DIRECT command list");
+        return false;
+    }
+
+    if (!d3d12::isKnownResourceState(srcState))
+    {
+        static std::atomic<bool> loggedUnknownDepthState { false };
+        if (!loggedUnknownDepthState.exchange(true, std::memory_order_relaxed))
+            logMessage(LogLevel::Warn, "skipping depth snapshot with unknown D3D12 resource state");
+        return false;
+    }
 
     const D3D12_RESOURCE_DESC desc = src->GetDesc();
     if (desc.Dimension != D3D12_RESOURCE_DIMENSION_TEXTURE2D || desc.SampleDesc.Count != 1)
@@ -1119,10 +1154,10 @@ bool FrameWarpEngine::snapshotDepthOnCmdList(ID3D12GraphicsCommandList* cmdList,
 
     if (isPacked)
     {
-        d3d12::pushTransitionSubresource(cmdList, entry.rawTex, 0, D3D12_RESOURCE_STATE_NON_PIXEL_SHADER_RESOURCE,
+        d3d12::pushTransitionSubresource(cmdList, entry.rawTex, 0u, D3D12_RESOURCE_STATE_NON_PIXEL_SHADER_RESOURCE,
                                          D3D12_RESOURCE_STATE_COPY_DEST);
         if (transitionSrc)
-            d3d12::pushTransitionSubresource(cmdList, src, 0, origState, D3D12_RESOURCE_STATE_COPY_SOURCE);
+            d3d12::pushTransitionSubresource(cmdList, src, 0u, origState, D3D12_RESOURCE_STATE_COPY_SOURCE);
 
         D3D12_TEXTURE_COPY_LOCATION dstLoc {};
         dstLoc.pResource = entry.rawTex;
@@ -1137,8 +1172,8 @@ bool FrameWarpEngine::snapshotDepthOnCmdList(ID3D12GraphicsCommandList* cmdList,
         cmdList->CopyTextureRegion(&dstLoc, 0, 0, 0, &srcLoc, nullptr);
 
         if (transitionSrc)
-            d3d12::pushTransitionSubresource(cmdList, src, 0, D3D12_RESOURCE_STATE_COPY_SOURCE, origState);
-        d3d12::pushTransitionSubresource(cmdList, entry.rawTex, 0, D3D12_RESOURCE_STATE_COPY_DEST,
+            d3d12::pushTransitionSubresource(cmdList, src, 0u, D3D12_RESOURCE_STATE_COPY_SOURCE, origState);
+        d3d12::pushTransitionSubresource(cmdList, entry.rawTex, 0u, D3D12_RESOURCE_STATE_COPY_DEST,
                                          D3D12_RESOURCE_STATE_NON_PIXEL_SHADER_RESOURCE);
     }
     else
@@ -1146,7 +1181,7 @@ bool FrameWarpEngine::snapshotDepthOnCmdList(ID3D12GraphicsCommandList* cmdList,
         d3d12::pushTransition(cmdList, entry.tex, D3D12_RESOURCE_STATE_NON_PIXEL_SHADER_RESOURCE,
                               D3D12_RESOURCE_STATE_COPY_DEST);
         if (transitionSrc)
-            d3d12::pushTransition(cmdList, src, origState, D3D12_RESOURCE_STATE_COPY_SOURCE);
+            d3d12::pushTransitionSubresource(cmdList, src, 0u, origState, D3D12_RESOURCE_STATE_COPY_SOURCE);
 
         D3D12_TEXTURE_COPY_LOCATION dstLoc {};
         dstLoc.pResource = entry.tex;
@@ -1161,14 +1196,14 @@ bool FrameWarpEngine::snapshotDepthOnCmdList(ID3D12GraphicsCommandList* cmdList,
         cmdList->CopyTextureRegion(&dstLoc, 0, 0, 0, &srcLoc, nullptr);
 
         if (transitionSrc)
-            d3d12::pushTransition(cmdList, src, D3D12_RESOURCE_STATE_COPY_SOURCE, origState);
+            d3d12::pushTransitionSubresource(cmdList, src, 0u, D3D12_RESOURCE_STATE_COPY_SOURCE, origState);
         d3d12::pushTransition(cmdList, entry.tex, D3D12_RESOURCE_STATE_COPY_DEST,
                               D3D12_RESOURCE_STATE_NON_PIXEL_SHADER_RESOURCE);
     }
 
     entry.frameId = frameId;
-    entry.depthW = (srcW != 0u) ? srcW : width;
-    entry.depthH = (srcH != 0u) ? srcH : height;
+    entry.depthW = (srcW != 0u && srcW <= width) ? srcW : width;
+    entry.depthH = (srcH != 0u && srcH <= height) ? srcH : height;
     entry.extracted = !isPacked;
     entry.valid = true;
     if (!isUpscaler)
@@ -1181,6 +1216,22 @@ void FrameWarpEngine::snapshotHudlessOnCmdList(ID3D12GraphicsCommandList* cmdLis
 {
     if (!initialized_.load(std::memory_order_acquire) || !device_ || !cmdList || !src)
         return;
+
+    if (!d3d12::isDirectCommandList(cmdList))
+    {
+        static std::atomic<bool> loggedNonDirectHudless { false };
+        if (!loggedNonDirectHudless.exchange(true, std::memory_order_relaxed))
+            logMessage(LogLevel::Warn, "skipping HUD-less snapshot on non-DIRECT command list");
+        return;
+    }
+
+    if (!d3d12::isKnownResourceState(srcState))
+    {
+        static std::atomic<bool> loggedUnknownHudlessState { false };
+        if (!loggedUnknownHudlessState.exchange(true, std::memory_order_relaxed))
+            logMessage(LogLevel::Warn, "skipping HUD-less snapshot with unknown D3D12 resource state");
+        return;
+    }
 
     const D3D12_RESOURCE_DESC desc = src->GetDesc();
     if (desc.Dimension != D3D12_RESOURCE_DIMENSION_TEXTURE2D || desc.SampleDesc.Count != 1)
@@ -1207,7 +1258,7 @@ void FrameWarpEngine::snapshotHudlessOnCmdList(ID3D12GraphicsCommandList* cmdLis
     d3d12::pushTransition(cmdList, entry.tex, D3D12_RESOURCE_STATE_NON_PIXEL_SHADER_RESOURCE,
                           D3D12_RESOURCE_STATE_COPY_DEST);
     if (transitionSrc)
-        d3d12::pushTransition(cmdList, src, origState, D3D12_RESOURCE_STATE_COPY_SOURCE);
+        d3d12::pushTransitionSubresource(cmdList, src, 0u, origState, D3D12_RESOURCE_STATE_COPY_SOURCE);
 
     D3D12_TEXTURE_COPY_LOCATION dstLoc {};
     dstLoc.pResource = entry.tex;
@@ -1222,7 +1273,7 @@ void FrameWarpEngine::snapshotHudlessOnCmdList(ID3D12GraphicsCommandList* cmdLis
     cmdList->CopyTextureRegion(&dstLoc, 0, 0, 0, &srcLoc, nullptr);
 
     if (transitionSrc)
-        d3d12::pushTransition(cmdList, src, D3D12_RESOURCE_STATE_COPY_SOURCE, origState);
+        d3d12::pushTransitionSubresource(cmdList, src, 0u, D3D12_RESOURCE_STATE_COPY_SOURCE, origState);
     d3d12::pushTransition(cmdList, entry.tex, D3D12_RESOURCE_STATE_COPY_DEST,
                           D3D12_RESOURCE_STATE_NON_PIXEL_SHADER_RESOURCE);
 
