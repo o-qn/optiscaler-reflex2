@@ -2,9 +2,11 @@
 #include "reflex2/engine_policy.h"
 #include "reflex2/math.h"
 
+#include <atomic>
 #include <cmath>
 #include <cstdio>
 #include <limits>
+#include <thread>
 
 using namespace reflex2;
 
@@ -2119,15 +2121,16 @@ bool testSensitivityDropNoResidualTrustLockAndNoTrustCutPollute()
         }
     }
 
-    // 3. trustCut frames (wrong-sign outliers with absCounts >= 6) must NOT pollute calibration window.
+    // 3. Isolated trustCut frames (wrong-sign outliers with absCounts >= 6) must NOT pollute calibration window
+    //    (whereas sustained >=3 opposite-sign frames are a legitimate Invert-Y toggle tested separately).
     {
         CameraTracker tracker;
         for (int i = 0; i < 8; ++i)
             tracker.updateCalibrationFromAngles(25.0f * 0.08f, 0.0f, 25, 0);
-        // Inject 8 large opposite-sign outliers: trustCut fires on every one, none may enter axis.window.
-        for (int i = 0; i < 8; ++i)
+        // Inject 2 isolated opposite-sign outliers: trustCut fires on both, neither may enter axis.window.
+        for (int i = 0; i < 2; ++i)
             tracker.updateCalibrationFromAngles(-25.0f * 0.25f, 0.0f, 25, 0);
-        // One normal frame should immediately match unpolluted 0.08 window, not drift toward -0.25.
+        // Normal frames should immediately match unpolluted 0.08 window, not drift toward -0.25.
         for (int i = 0; i < 4; ++i)
             tracker.updateCalibrationFromAngles(25.0f * 0.08f, 0.0f, 25, 0);
         if (!tracker.isYawTrusted() || std::fabs(tracker.signedYawDegPerCount() - 0.08f) > 0.005f)
@@ -2443,15 +2446,15 @@ bool testSimulationEndRingAndDuplicates()
         return false;
     }
 
-    // Record valid SimulationEnd: default unlocked phase switches to SimEnd immediately.
+    // Record valid SimulationEnd: unlocked phase stays SimStart until correlation locks onto SimEnd.
     tracker.recordSimulationEnd(42, 200000, 120, -35, true, 88, 300, 90);
     // Duplicate frameId must NOT overwrite first capture.
     tracker.recordSimulationEnd(42, 205000, 999, 999, true, 99, 999, 999);
     tracker.recordSimulationEnd(43, 216667, 130, -30, true, 92, 310, 95);
 
-    if (tracker.detectedInputAnchorPhase() != InputAnchorPhase::SimEnd || tracker.isInputAnchorPhaseLocked())
+    if (tracker.detectedInputAnchorPhase() != InputAnchorPhase::SimStart || tracker.isInputAnchorPhaseLocked())
     {
-        std::fprintf(stderr, "unlocked phase should default to SimEnd once SimEnd is recorded\n");
+        std::fprintf(stderr, "unlocked phase should stay SimStart until correlation locks\n");
         return false;
     }
 
@@ -2548,7 +2551,7 @@ bool testInputPhaseDetectorPatternsAndHysteresis()
     }
 
     // 2. Pattern B: game polls before SimStart so SimEnd == SimStart on every frame.
-    //    No crash, no false switch away from SimEnd (which equals SimStart), and correlations tie near 1.0.
+    //    No crash, unlocked default stays SimStart (which equals SimEnd), and correlations tie near 1.0.
     {
         CameraTracker tracker;
         const int32_t seq[] = { 10, 0, -8, 12, 0, -6, 9, 0, -10, 8, 0, -7, 11, 0 };
@@ -2564,7 +2567,7 @@ bool testInputPhaseDetectorPatternsAndHysteresis()
         float cEnd = 0.0f;
         float cPrev = 0.0f;
         tracker.inputPhaseCorrelations(cStart, cEnd, cPrev);
-        if (tracker.isInputAnchorPhaseLocked() || tracker.detectedInputAnchorPhase() != InputAnchorPhase::SimEnd ||
+        if (tracker.isInputAnchorPhaseLocked() || tracker.detectedInputAnchorPhase() != InputAnchorPhase::SimStart ||
             std::fabs(cStart - cEnd) > 1e-4f || cEnd < 0.98f)
         {
             std::fprintf(stderr, "Pattern B (SimEnd==SimStart) failed: locked=%d phase=%d corr=(%.3f, %.3f, %.3f)\n",
@@ -2990,7 +2993,7 @@ bool testInputPhasePrevMidAndPrev2AndTransition()
         }
         float cStart = 0.0f, cEnd = 0.0f, cPrev = 0.0f, cPrevMid = 0.0f, cPrev2 = 0.0f;
         tracker.inputPhaseCorrelations(cStart, cEnd, cPrev, cPrevMid, cPrev2);
-        if (tracker.isInputAnchorPhaseLocked() || tracker.detectedInputAnchorPhase() != InputAnchorPhase::SimEnd ||
+        if (tracker.isInputAnchorPhaseLocked() || tracker.detectedInputAnchorPhase() != InputAnchorPhase::SimStart ||
             std::fabs(cStart - cEnd) > 1e-4f)
         {
             std::fprintf(stderr, "R4 tie-break failed: locked=%d phase=%d cStart=%.4f cEnd=%.4f\n",
@@ -2998,6 +3001,470 @@ bool testInputPhasePrevMidAndPrev2AndTransition()
                          static_cast<int>(tracker.detectedInputAnchorPhase()), cStart, cEnd);
             return false;
         }
+    }
+    return true;
+}
+
+bool testModerateSensShiftAndInvertYNoDeadlock()
+{
+    // 1. Moderate sensitivity increases (1.5x and 1.75x) previously deadlocked at trust=0 because
+    //    gainMismatchStreak stayed 0 and trustCut blocked pushCalibrationSample forever.
+    for (float mult : { 1.50f, 1.75f })
+    {
+        for (int warmupFrames : { 9, 20 }) // test both trust == kTrustOn and trust == kTrustMax
+        {
+            CameraTracker tracker;
+            constexpr float kBaseSens = 0.08f;
+            for (int i = 0; i < warmupFrames; ++i)
+                tracker.updateCalibrationFromAngles(40.0f * kBaseSens, 0.0f, 40, 0);
+            if (!tracker.isYawTrusted())
+            {
+                std::fprintf(stderr, "moderate shift warmup failed (mult=%.2f warmup=%d)\n", mult, warmupFrames);
+                return false;
+            }
+            const float newSens = kBaseSens * mult;
+            for (int i = 0; i < 30; ++i)
+                tracker.updateCalibrationFromAngles(40.0f * newSens, 0.0f, 40, 0);
+            if (!tracker.isYawTrusted() || std::fabs(tracker.measuredYawDegPerCount() - newSens) > newSens * 0.08f)
+            {
+                std::fprintf(stderr, "moderate shift %.2fx (warmup=%d) deadlocked: trusted=%d sens=%.5f exp=%.5f\n",
+                             mult, warmupFrames, tracker.isYawTrusted() ? 1 : 0, tracker.measuredYawDegPerCount(),
+                             newSens);
+                return false;
+            }
+        }
+    }
+
+    // 2. Toggling Invert-Y in-game flips pitch sign (-0.08 -> +0.08): must break out of contradicted
+    //    state cleanly and converge to the inverted sign with full trust.
+    {
+        CameraTracker tracker;
+        constexpr float kSens = 0.08f;
+        for (int i = 0; i < 12; ++i)
+            tracker.updateCalibrationFromAngles(0.0f, -25.0f * (-kSens), 0, -25);
+        if (!tracker.isPitchTrusted() || tracker.detectedInvertY())
+        {
+            std::fprintf(stderr, "invert-Y toggle warmup failed\n");
+            return false;
+        }
+        // Flip Invert-Y ON: negative mouse dy now pitches DOWN (-angle).
+        for (int i = 0; i < 16; ++i)
+            tracker.updateCalibrationFromAngles(0.0f, -25.0f * kSens, 0, -25);
+        if (!tracker.isPitchTrusted() || !tracker.detectedInvertY() ||
+            std::fabs(tracker.signedPitchDegPerCount() - kSens) > 0.006f)
+        {
+            std::fprintf(stderr, "invert-Y toggle deadlocked: trusted=%d inv=%d sens=%.5f\n",
+                         tracker.isPitchTrusted() ? 1 : 0, tracker.detectedInvertY() ? 1 : 0,
+                         tracker.signedPitchDegPerCount());
+            return false;
+        }
+    }
+    return true;
+}
+
+bool testAdsFrame6NoDropoutAndYawOnlyPreservesPitch()
+{
+    auto makeFovCam = [](uint32_t id, float fovDeg, float yawDeg, float pitchDeg)
+    {
+        CameraConstants c = makeCam(id, yawDeg, pitchDeg);
+        c.fovYRad = math::degToRad(fovDeg);
+        return c;
+    };
+
+    CameraTracker tracker;
+    WarpConfig cfg {};
+    cfg.autoSensitivity = true;
+    cfg.latencyReduction = 1.0f;
+    cfg.maxAngleDeg = 45.0f;
+    uint32_t f = 1;
+    float yaw = 0.0f;
+    float pitch = 0.0f;
+
+    // Calibrate 75 deg hipfire on BOTH yaw and pitch at 0.12 deg/ct.
+    CameraConstants prev = makeFovCam(f++, 75.0f, yaw, pitch);
+    for (int i = 0; i < 12; ++i)
+    {
+        yaw += 25.0f * 0.12f;
+        CameraConstants cur = makeFovCam(f++, 75.0f, yaw, pitch);
+        tracker.updateCalibration(prev, cur, 25, 0);
+        prev = cur;
+    }
+    for (int i = 0; i < 12; ++i)
+    {
+        pitch += 20.0f * 0.12f;
+        CameraConstants cur = makeFovCam(f++, 75.0f, yaw, pitch);
+        tracker.updateCalibration(prev, cur, 0, -20);
+        prev = cur;
+    }
+
+    // Enter 30 deg ADS scope (true sens = 0.045 deg/ct) and pan YAW-ONLY for 12 frames.
+    // On EVERY frame (especially frames 6, 7, 8, 9 when yaw transitions known->trusted while pitch is untouched):
+    // 1. Yaw warp must NEVER drop to 0%.
+    // 2. Pitch warp must NEVER drop to 0% (independently keeps tan-scaled hipfire pitch).
+    // 3. FG anchor warp must NEVER fail with CalibratingSensitivity.
+    const float adsFovRad = math::degToRad(30.0f);
+    prev = makeFovCam(f++, 30.0f, yaw, pitch);
+    for (int step = 1; step <= 12; ++step)
+    {
+        yaw += 25.0f * 0.045f;
+        CameraConstants cur = makeFovCam(f++, 30.0f, yaw, pitch);
+        tracker.updateCalibration(prev, cur, 25, 0);
+        prev = cur;
+
+        CameraConstants target {};
+        float yawOut = 0.0f;
+        float pitchOut = 0.0f;
+        WarpPauseReason pause = WarpPauseReason::None;
+        if (!tracker.computeTargetCamera(cur, 20, -20, cfg, target, yawOut, pitchOut, pause) || yawOut < 0.5f ||
+            pitchOut < 0.5f)
+        {
+            std::fprintf(stderr, "ADS step %d dropout: yawOut=%.4f pitchOut=%.4f pause=%d\n", step, yawOut, pitchOut,
+                         static_cast<int>(pause));
+            return false;
+        }
+        if (!tracker.isYawTrustedForFov(adsFovRad) || !tracker.isPitchTrustedForFov(adsFovRad) ||
+            !tracker.hasUsableYawCalibration(adsFovRad) || !tracker.hasUsablePitchCalibration(adsFovRad))
+        {
+            std::fprintf(stderr, "ADS step %d lost FOV trust/usability: yt=%d pt=%d yu=%d pu=%d\n", step,
+                         tracker.isYawTrustedForFov(adsFovRad) ? 1 : 0, tracker.isPitchTrustedForFov(adsFovRad) ? 1 : 0,
+                         tracker.hasUsableYawCalibration(adsFovRad) ? 1 : 0,
+                         tracker.hasUsablePitchCalibration(adsFovRad) ? 1 : 0);
+            return false;
+        }
+        const CameraConstants fgSrc = makeFovCam(f, 30.0f, 0.0f, 0.0f);
+        const CameraConstants fgAnc = makeFovCam(f + 1, 30.0f, 1.0f, 0.0f);
+        f += 2;
+        if (!tracker.computeTargetCameraFromAnchor(fgSrc, fgAnc, 20, -20, cfg, target, yawOut, pitchOut, pause) ||
+            pause != WarpPauseReason::None)
+        {
+            std::fprintf(stderr, "ADS step %d broke FG anchor warp: pause=%d\n", step, static_cast<int>(pause));
+            return false;
+        }
+    }
+    if (std::fabs(tracker.signedYawDegPerCountForFov(adsFovRad) - 0.045f) > 0.005f)
+    {
+        std::fprintf(stderr, "ADS yaw did not converge to 0.045: got %.5f\n",
+                     tracker.signedYawDegPerCountForFov(adsFovRad));
+        return false;
+    }
+    return true;
+}
+
+bool testInputPhaseWithoutSimEndAndSteadyTurnNoFalseLock()
+{
+    constexpr float kSens = 0.08f;
+
+    // 1. Game without eSimulationEnd (hasEnd == false): must still lock onto PrevSimStart cleanly.
+    {
+        CameraTracker tracker;
+        const int32_t seq[] = { 12, 0, -10, 8, 0, 14, -9, 0, 11, -12, 0, 9, -8, 0, 10, -7 };
+        int32_t prevStart = 0;
+        for (size_t i = 0; i < 16; ++i)
+        {
+            const int32_t dStart = seq[i];
+            const int32_t dPrev = prevStart;
+            const float yawDeg = static_cast<float>(dPrev) * kSens;
+            tracker.observeInputPhaseSample(yawDeg, 0.0f, dStart, 0, true, 0, 0, false, dPrev, 0, i >= 1);
+            prevStart = dStart;
+        }
+        if (!tracker.isInputAnchorPhaseLocked() || tracker.detectedInputAnchorPhase() != InputAnchorPhase::PrevSimStart)
+        {
+            std::fprintf(stderr, "no-SimEnd PrevSimStart lock failed: locked=%d phase=%d\n",
+                         tracker.isInputAnchorPhaseLocked() ? 1 : 0,
+                         static_cast<int>(tracker.detectedInputAnchorPhase()));
+            return false;
+        }
+    }
+
+    // 2. Game without eSimulationEnd: must also lock onto Prev2SimStart cleanly.
+    {
+        CameraTracker tracker;
+        const int32_t seq[] = { 12, -10, 14, -8, 16, -12, 10, -14, 12, -8, 16, -10, 14, -12, 10, -16 };
+        for (size_t i = 2; i < 16; ++i)
+        {
+            const float yawDeg = static_cast<float>(seq[i - 2]) * kSens;
+            tracker.observeInputPhaseSample(yawDeg, 0.0f, seq[i], 0, true, 0, 0, false, seq[i - 1], 0, true, seq[i - 2],
+                                            0, true);
+        }
+        if (!tracker.isInputAnchorPhaseLocked() ||
+            tracker.detectedInputAnchorPhase() != InputAnchorPhase::Prev2SimStart)
+        {
+            std::fprintf(stderr, "no-SimEnd Prev2SimStart lock failed: locked=%d phase=%d\n",
+                         tracker.isInputAnchorPhaseLocked() ? 1 : 0,
+                         static_cast<int>(tracker.detectedInputAnchorPhase()));
+            return false;
+        }
+    }
+
+    // 3. Steady unidirectional turn with tiny +/-1 count jitter must NOT false-lock onto an arbitrary lag.
+    {
+        CameraTracker tracker;
+        for (int i = 0; i < 32; ++i)
+        {
+            const int32_t dStart = 20 + ((i % 2 == 0) ? 1 : -1);
+            const int32_t dEnd = 20 + ((i % 3 == 0) ? 2 : -1);
+            const int32_t dPrev = 20 + ((i % 2 == 0) ? -1 : 1);
+            const float yawDeg = 20.0f * kSens;
+            tracker.observeInputPhaseSample(yawDeg, 0.0f, dStart, 0, true, dEnd, 0, true, dPrev, 0, true, dStart, 0,
+                                            true);
+        }
+        if (tracker.isInputAnchorPhaseLocked())
+        {
+            std::fprintf(stderr, "steady unidirectional turn false-locked onto phase=%d\n",
+                         static_cast<int>(tracker.detectedInputAnchorPhase()));
+            return false;
+        }
+    }
+    return true;
+}
+
+bool testUniversalModeFovBuckets()
+{
+    CameraTracker tracker;
+    const float hipFov = math::degToRad(75.0f);
+    const float adsFov = math::degToRad(35.0f);
+
+    // Calibrate hipfire via Universal angle path with fovYRad.
+    for (int i = 0; i < 12; ++i)
+        tracker.updateCalibrationFromAngles(25.0f * 0.12f, -20.0f * (-0.12f), 25, -20, 25, -20, 16667ull, hipFov);
+    if (tracker.cachedFovBucketCount() != 1u || !tracker.isYawTrustedForFov(hipFov) ||
+        std::fabs(tracker.signedYawDegPerCountForFov(hipFov) - 0.12f) > 0.005f)
+    {
+        std::fprintf(stderr, "Universal hipfire FOV bucket failed (count=%zu sens=%.5f)\n",
+                     tracker.cachedFovBucketCount(), tracker.signedYawDegPerCountForFov(hipFov));
+        return false;
+    }
+
+    // Zoom transition frame (75 -> 55 -> 35) must not allocate buckets.
+    tracker.updateCalibrationFromAngles(1.0f, 0.0f, 20, 0, 20, 0, 16667ull, math::degToRad(55.0f));
+    tracker.updateCalibrationFromAngles(1.0f, 0.0f, 20, 0, 20, 0, 16667ull, adsFov);
+    if (tracker.cachedFovBucketCount() != 1u)
+    {
+        std::fprintf(stderr, "Universal zoom ramp allocated spurious bucket: count=%zu\n",
+                     tracker.cachedFovBucketCount());
+        return false;
+    }
+
+    // Settle and calibrate ADS 35 deg at 0.05 deg/ct.
+    for (int i = 0; i < 14; ++i)
+        tracker.updateCalibrationFromAngles(25.0f * 0.05f, -20.0f * (-0.05f), 25, -20, 25, -20, 16667ull, adsFov);
+    if (tracker.cachedFovBucketCount() != 2u ||
+        std::fabs(tracker.signedYawDegPerCountForFov(adsFov) - 0.05f) > 0.005f ||
+        std::fabs(tracker.signedYawDegPerCountForFov(hipFov) - 0.12f) > 0.005f)
+    {
+        std::fprintf(stderr, "Universal ADS bucket disturbed hipfire: count=%zu ads=%.5f hip=%.5f\n",
+                     tracker.cachedFovBucketCount(), tracker.signedYawDegPerCountForFov(adsFov),
+                     tracker.signedYawDegPerCountForFov(hipFov));
+        return false;
+    }
+    return true;
+}
+
+bool testPitchClampNoStillPauseAndFrame0CursorPause()
+{
+    // 1. Pitch-only mouse motion at +-85 deg look-clamp must NOT trigger CameraStillDuringMouse.
+    for (float clampPitch : { 85.0f, -85.0f })
+    {
+        CameraTracker tracker;
+        // Confirm Y-up hint so -85 deg is unambiguous.
+        for (uint32_t f = 1; f <= 4; ++f)
+            tracker.recordCamera(makeCam(f, 0.0f, 0.0f));
+
+        const CameraConstants clampedCam = makeCam(10, 0.0f, clampPitch);
+        for (int i = 0; i < 6; ++i)
+            tracker.updateCalibration(clampedCam, clampedCam, 0, -30, 0, -30);
+        if (tracker.isPausedDueToStillCamera())
+        {
+            std::fprintf(stderr, "pitch-only input at %.1f deg clamp falsely triggered still-camera pause\n",
+                         clampPitch);
+            return false;
+        }
+
+        // Horizontal mouse motion at +-85 deg with still camera MUST still trigger menu pause.
+        for (int i = 0; i < 4; ++i)
+            tracker.updateCalibration(clampedCam, clampedCam, 30, 0, 30, 0);
+        if (!tracker.isPausedDueToStillCamera())
+        {
+            std::fprintf(stderr, "horizontal mouse at %.1f deg still camera failed to trigger menu pause\n",
+                         clampPitch);
+            return false;
+        }
+    }
+
+    // 2. Frame-0 external cursor visible pause hook.
+    {
+        CameraTracker tracker;
+        WarpConfig cfg {};
+        cfg.autoSensitivity = false;
+        cfg.sensitivityYawDegPerCount = 0.10f;
+        cfg.pauseOnVisibleCursor = true;
+        const CameraConstants cam = makeCam(1, 0.0f, 0.0f);
+        CameraConstants target {};
+        float yawOut = 0.0f;
+        float pitchOut = 0.0f;
+        WarpPauseReason pause = WarpPauseReason::None;
+
+        tracker.setExternalCursorVisible(true);
+        if (!tracker.isExternalCursorVisible() ||
+            tracker.computeTargetCamera(cam, 20, 0, cfg, target, yawOut, pitchOut, pause) ||
+            pause != WarpPauseReason::CameraStillDuringMouse)
+        {
+            std::fprintf(stderr, "external cursor visible did not trigger Frame-0 pause (pause=%d)\n",
+                         static_cast<int>(pause));
+            return false;
+        }
+
+        // Disabling pauseOnVisibleCursor bypasses the cursor pause hook.
+        cfg.pauseOnVisibleCursor = false;
+        if (!tracker.computeTargetCamera(cam, 20, 0, cfg, target, yawOut, pitchOut, pause) ||
+            pause != WarpPauseReason::None)
+        {
+            std::fprintf(stderr, "pauseOnVisibleCursor=false failed to bypass cursor pause\n");
+            return false;
+        }
+
+        // Hiding cursor resumes immediately on frame 0.
+        cfg.pauseOnVisibleCursor = true;
+        tracker.setExternalCursorVisible(false);
+        if (tracker.isExternalCursorVisible() ||
+            !tracker.computeTargetCamera(cam, 20, 0, cfg, target, yawOut, pitchOut, pause) ||
+            pause != WarpPauseReason::None)
+        {
+            std::fprintf(stderr, "hiding external cursor failed to resume immediately\n");
+            return false;
+        }
+    }
+    return true;
+}
+
+bool testLowFpsFastFlickCalibration()
+{
+    CameraTracker tracker;
+    // 30 FPS (33.33 ms): 35 deg flick is realistic (1050 deg/s) and must be accepted.
+    CameraConstants c0 = makeCam(1, 0.0f, 0.0f);
+    c0.timestampUs = 100000;
+    CameraConstants c1 = makeCam(2, 35.0f, 0.0f);
+    c1.timestampUs = 133333;
+    float yawDeg = 0.0f;
+    float pitchDeg = 0.0f;
+    if (!tracker.extractCameraDeltaDeg(c0, c1, yawDeg, pitchDeg) || std::fabs(yawDeg - 35.0f) > 0.1f)
+    {
+        std::fprintf(stderr, "30 FPS 35 deg flick was wrongly rejected (yaw=%.3f)\n", yawDeg);
+        return false;
+    }
+
+    // 120 FPS (8.33 ms): 35 deg in 8 ms (> 25 deg floor) must still be rejected as a cut/glitch.
+    CameraConstants cFast = makeCam(3, 35.0f, 0.0f);
+    cFast.timestampUs = 108333;
+    if (tracker.extractCameraDeltaDeg(c0, cFast, yawDeg, pitchDeg))
+    {
+        std::fprintf(stderr, "120 FPS 35 deg jump should be rejected\n");
+        return false;
+    }
+
+    // Calibration via updateCalibrationFromAngles at 33.33 ms accepts 35 deg flicks and locks 0.10 deg/ct.
+    for (int i = 0; i < 10; ++i)
+        tracker.updateCalibrationFromAngles(35.0f, 0.0f, 350, 0, 350, 0, 33333ull);
+    if (!tracker.isYawTrusted() || std::fabs(tracker.measuredYawDegPerCount() - 0.10f) > 0.005f)
+    {
+        std::fprintf(stderr, "30 FPS fast flick calibration failed: trusted=%d sens=%.5f\n",
+                     tracker.isYawTrusted() ? 1 : 0, tracker.measuredYawDegPerCount());
+        return false;
+    }
+    return true;
+}
+
+bool testConcurrentCameraTrackerStress()
+{
+    CameraTracker tracker;
+    std::atomic<bool> stop { false };
+    std::atomic<bool> failed { false };
+
+    std::thread camWriter(
+        [&]()
+        {
+            float yaw = 0.0f;
+            CameraConstants prev = makeCam(1, yaw, 0.0f);
+            prev.timestampUs = 100000;
+            tracker.recordCamera(prev);
+            for (uint32_t f = 2; f <= 2000; ++f)
+            {
+                yaw += 2.0f;
+                CameraConstants cur = makeCam(f, yaw, (f % 2 == 0) ? 5.0f : -5.0f);
+                cur.timestampUs = 100000ull + static_cast<uint64_t>(f) * 16667ull;
+                tracker.recordCamera(cur);
+                tracker.updateCalibration(prev, cur, 20, (f % 2 == 0) ? -10 : 10, 20, 10);
+                prev = cur;
+            }
+            stop.store(true, std::memory_order_release);
+        });
+
+    std::thread simWriter(
+        [&]()
+        {
+            uint32_t f = 1;
+            while (!stop.load(std::memory_order_acquire))
+            {
+                const uint64_t ts = 100000ull + static_cast<uint64_t>(f) * 16667ull;
+                tracker.recordSimulationStart(f, ts, static_cast<int64_t>(f) * 20, 0, true, f);
+                tracker.recordSimulationEnd(f, ts + 4000ull, static_cast<int64_t>(f) * 20 + 5, 0, true, f);
+                const int32_t d = (f % 2 == 0) ? 12 : -12;
+                tracker.observeInputPhaseSample(static_cast<float>(d) * 0.1f, 0.0f, d, 0, true, d + 2, 0, true, -d, 0,
+                                                true);
+                ++f;
+            }
+        });
+
+    std::thread reader(
+        [&]()
+        {
+            WarpConfig cfg {};
+            cfg.autoSensitivity = true;
+            cfg.latencyReduction = 1.0f;
+            while (!stop.load(std::memory_order_acquire))
+            {
+                CameraConstants latest {};
+                if (tracker.latestCamera(latest))
+                {
+                    CameraConstants target {};
+                    float yawOut = 0.0f;
+                    float pitchOut = 0.0f;
+                    WarpPauseReason pause = WarpPauseReason::None;
+                    tracker.computeTargetCamera(latest, 15, -5, cfg, target, yawOut, pitchOut, pause);
+                    if (!std::isfinite(yawOut) || !std::isfinite(pitchOut))
+                        failed.store(true, std::memory_order_release);
+                }
+                (void) tracker.isYawTrustedForFov(math::degToRad(75.0f));
+                (void) tracker.signedYawDegPerCountForFov(math::degToRad(45.0f));
+                (void) tracker.detectedInputAnchorPhase();
+                float c0 = 0.0f, c1 = 0.0f, c2 = 0.0f, c3 = 0.0f, c4 = 0.0f;
+                tracker.inputPhaseCorrelations(c0, c1, c2, c3, c4);
+                if (!std::isfinite(c0) || !std::isfinite(c4))
+                    failed.store(true, std::memory_order_release);
+            }
+        });
+
+    std::thread cursorToggler(
+        [&]()
+        {
+            int iter = 0;
+            while (!stop.load(std::memory_order_acquire))
+            {
+                tracker.setExternalCursorVisible((iter & 15) == 0);
+                ++iter;
+            }
+            tracker.setExternalCursorVisible(false);
+        });
+
+    camWriter.join();
+    simWriter.join();
+    reader.join();
+    cursorToggler.join();
+
+    if (failed.load(std::memory_order_acquire))
+    {
+        std::fprintf(stderr, "concurrent CameraTracker stress test observed non-finite output\n");
+        return false;
     }
     return true;
 }
@@ -3075,6 +3542,20 @@ int main()
     if (!testSoftCapPerAxisDecouplingAndNarrowFovCap())
         return 1;
     if (!testInputPhasePrevMidAndPrev2AndTransition())
+        return 1;
+    if (!testModerateSensShiftAndInvertYNoDeadlock())
+        return 1;
+    if (!testAdsFrame6NoDropoutAndYawOnlyPreservesPitch())
+        return 1;
+    if (!testInputPhaseWithoutSimEndAndSteadyTurnNoFalseLock())
+        return 1;
+    if (!testUniversalModeFovBuckets())
+        return 1;
+    if (!testPitchClampNoStillPauseAndFrame0CursorPause())
+        return 1;
+    if (!testLowFpsFastFlickCalibration())
+        return 1;
+    if (!testConcurrentCameraTrackerStress())
         return 1;
     std::printf("test_camera_tracker: all tests passed\n");
     return 0;
