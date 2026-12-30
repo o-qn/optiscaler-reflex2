@@ -169,6 +169,8 @@ void FrameWarpEngine::shutdown()
     loggedInFlightDepthSkip_ = false;
     loggedInFlightHudlessSkip_ = false;
     loggedInFlightMvSkip_ = false;
+    traceArmed_ = false;
+    traceRowsWritten_ = 0;
     lastLoggedFgWarpScale_ = -1.0f;
     lastFgGateLogUs_ = 0;
     smoothedOrbitPivot_ = OrbitPivotParams {};
@@ -195,10 +197,25 @@ void FrameWarpEngine::setLogCallback(LogCallback callback, void* userContext)
     logUserContext_ = userContext;
 }
 
+void FrameWarpEngine::setTraceCallback(TraceCallback callback, void* userContext)
+{
+    std::scoped_lock lock(stateMutex_);
+    traceCallback_ = callback;
+    traceUserContext_ = userContext;
+    traceArmed_ = false;
+    traceRowsWritten_ = 0;
+}
+
 void FrameWarpEngine::logMessage(LogLevel level, const char* message) const
 {
     if (logCallback_ && message)
         logCallback_(logUserContext_, level, message);
+}
+
+void FrameWarpEngine::emitTraceLine(const char* line) const
+{
+    if (traceCallback_ && line)
+        traceCallback_(traceUserContext_, line);
 }
 
 void FrameWarpEngine::logFgWarpScaleIfChanged(uint64_t nowUs, float warpScale, float trustScale, float capScale,
@@ -604,6 +621,67 @@ void FrameWarpEngine::onStreamlineConstants(const CameraConstants& cam)
             dy = dStartY;
         }
         cameraTracker_.updateCalibration(prevCalibCam_, stamped, dx, dy, arrivedDx, arrivedDy);
+
+        if (traceCallback_ && traceArmed_ && traceRowsWritten_ < kMaxTraceRows)
+        {
+            const auto safeF = [](float v) -> double { return std::isfinite(v) ? static_cast<double>(v) : 0.0; };
+            uint64_t curStartTs = 0, curEndTs = 0, prevStartTs = 0;
+            cameraTracker_.findSimulationStart(stamped.frameId, curStartTs);
+            cameraTracker_.findSimulationEnd(stamped.frameId, curEndTs);
+            if (prevCalibCam_.frameId > 0u)
+                cameraTracker_.findSimulationStart(prevCalibCam_.frameId, prevStartTs);
+            float camYawDeg = 0.0f, camPitchDeg = 0.0f;
+            cameraTracker_.extractCameraDeltaDeg(prevCalibCam_, stamped, camYawDeg, camPitchDeg);
+            float cS = 0.0f, cE = 0.0f, cP = 0.0f;
+            cameraTracker_.inputPhaseCorrelations(cS, cE, cP);
+            CameraTracker::AxisCalibDebug yD {}, pD {};
+            bool stillP = false, hasHint = false;
+            Vec3 hint {};
+            cameraTracker_.getCalibrationDebug(yD, pD, stillP, hint, hasHint);
+            uint64_t consSeq = 0, consTx = 0, consTy = 0, curTx = 0, curTy = 0;
+            int64_t consMx = 0, consMy = 0, consLx = 0, consLy = 0, curMx = 0, curMy = 0;
+            rawInput_.ring().consumedTravelAndLeadSnapshot(consSeq, consMx, consMy, consTx, consTy, consLx, consLy);
+            rawInput_.ring().currentTotalsAndTravel(curMx, curMy, curTx, curTy);
+            const uint64_t curSeq = rawInput_.ring().currentSeq();
+            const uint64_t dtUs =
+                (stamped.timestampUs > prevCalibTimestampUs_) ? (stamped.timestampUs - prevCalibTimestampUs_) : 0ull;
+            char tb[1600] {};
+            std::snprintf(
+                tb, sizeof(tb),
+                "{\"k\":\"C\",\"ts\":%llu,\"fid\":%u,\"pfid\":%u,\"dt\":%llu,\"yaw\":%.4f,\"pit\":%.4f,"
+                "\"dS\":[%d,%d],\"hS\":%d,\"dE\":[%d,%d],\"hE\":%d,\"dP\":[%d,%d],\"hP\":%d,"
+                "\"arr\":[%d,%d],\"used\":[%d,%d],"
+                "\"sUs\":%llu,\"eUs\":%llu,\"pUs\":%llu,"
+                "\"curSeq\":%llu,\"consSeq\":%llu,\"curM\":[%lld,%lld],\"consM\":[%lld,%lld],"
+                "\"fov\":%.4f,\"di\":%d,"
+                "\"m\":[%.5f,%.5f,%.5f,%.5f,%.5f,%.5f,%.5f],"
+                "\"pos\":[%.3f,%.3f,%.3f],\"r\":[%.4f,%.4f,%.4f],\"u\":[%.4f,%.4f,%.4f],\"f\":[%.4f,%.4f,%.4f],"
+                "\"phase\":\"%s\",\"pLock\":%d,\"rC\":[%.3f,%.3f,%.3f],"
+                "\"y\":[%.5f,%.5f,%.3f,%d,%d,%d,%u,%zu],"
+                "\"p\":[%.5f,%.5f,%.3f,%d,%d,%d,%u,%zu],"
+                "\"still\":%d,\"hH\":%d,\"hint\":[%.2f,%.2f,%.2f]}",
+                static_cast<unsigned long long>(stamped.timestampUs), stamped.frameId, prevCalibCam_.frameId,
+                static_cast<unsigned long long>(dtUs), safeF(camYawDeg), safeF(camPitchDeg), dStartX, dStartY,
+                hasStart ? 1 : 0, dEndX, dEndY, hasEnd ? 1 : 0, dPrevStartX, dPrevStartY, hasPrevStart ? 1 : 0,
+                arrivedDx, arrivedDy, dx, dy, static_cast<unsigned long long>(curStartTs),
+                static_cast<unsigned long long>(curEndTs), static_cast<unsigned long long>(prevStartTs),
+                static_cast<unsigned long long>(curSeq), static_cast<unsigned long long>(consSeq),
+                static_cast<long long>(curMx), static_cast<long long>(curMy), static_cast<long long>(consMx),
+                static_cast<long long>(consMy), safeF(stamped.fovYRad), stamped.depthInverted ? 1 : 0,
+                safeF(stamped.viewToClip.m[0]), safeF(stamped.viewToClip.m[5]), safeF(stamped.viewToClip.m[8]),
+                safeF(stamped.viewToClip.m[9]), safeF(stamped.viewToClip.m[10]), safeF(stamped.viewToClip.m[11]),
+                safeF(stamped.viewToClip.m[14]), safeF(stamped.pos.x), safeF(stamped.pos.y), safeF(stamped.pos.z),
+                safeF(stamped.right.x), safeF(stamped.right.y), safeF(stamped.right.z), safeF(stamped.up.x),
+                safeF(stamped.up.y), safeF(stamped.up.z), safeF(stamped.fwd.x), safeF(stamped.fwd.y),
+                safeF(stamped.fwd.z), inputAnchorPhaseName(phase), phaseLocked ? 1 : 0, safeF(cS), safeF(cE), safeF(cP),
+                safeF(yD.perCount), safeF(yD.lastGoodPerCount), safeF(yD.easingResidualDeg), yD.trust, yD.known ? 1 : 0,
+                yD.contradicted ? 1 : 0, yD.gainMismatchStreak, yD.windowCount, safeF(pD.perCount),
+                safeF(pD.lastGoodPerCount), safeF(pD.easingResidualDeg), pD.trust, pD.known ? 1 : 0,
+                pD.contradicted ? 1 : 0, pD.gainMismatchStreak, pD.windowCount, stillP ? 1 : 0, hasHint ? 1 : 0,
+                safeF(hint.x), safeF(hint.y), safeF(hint.z));
+            emitTraceLine(tb);
+            ++traceRowsWritten_;
+        }
     }
     prevCalibCam_ = stamped;
     prevCalibTimestampUs_ = stamped.timestampUs;
@@ -1155,6 +1233,22 @@ bool FrameWarpEngine::onBeforePresent(ID3D12CommandQueue* queue, ID3D12Resource*
     {
         pauseDrawAhead();
         recordWarpSkip(status_, reason, bucket);
+        if (traceCallback_ && traceArmed_ && config_.enabled && traceRowsWritten_ < kMaxTraceRows)
+        {
+            char tb[512] {};
+            std::snprintf(tb, sizeof(tb),
+                          "{\"k\":\"P\",\"ts\":%llu,\"pIdx\":%llu,\"fid\":%u,\"skip\":1,\"evalOk\":0,"
+                          "\"pause\":\"%s\",\"phase\":\"%s\",\"pLock\":%d,\"fgM\":%u,\"fgEff\":%.2f,"
+                          "\"ageMs\":%.2f,\"fgS\":%.3f,\"sY\":%.5f,\"sP\":%.5f,\"yTr\":%d,\"pTr\":%d}",
+                          static_cast<unsigned long long>(RawMouseInput::nowUs()),
+                          static_cast<unsigned long long>(presentCount_), 0u, warpPauseReasonName(reason),
+                          inputAnchorPhaseName(status_.inputAnchorPhase), status_.inputAnchorPhaseLocked ? 1 : 0,
+                          status_.detectedFgMultiplier, status_.fgEffectiveMultiplier, status_.lastAnchorAgeMs,
+                          status_.fgWarpScale, status_.measuredYawDegPerCount, status_.measuredPitchDegPerCount,
+                          status_.yawTrusted ? 1 : 0, status_.pitchTrusted ? 1 : 0);
+            emitTraceLine(tb);
+            ++traceRowsWritten_;
+        }
         return false;
     };
 
@@ -1705,6 +1799,14 @@ bool FrameWarpEngine::onBeforePresent(ID3D12CommandQueue* queue, ID3D12Resource*
     // Smooth FG warp gate: fade in/out on trust, cap-pinning, and anchor age without hard snapping.
     // At 1x (!fgActive), fgWarpScale is strictly 1.0 and 1x behaviour is unchanged.
     float fgWarpScale = 1.0f;
+    float diagTrustScale = 1.0f;
+    float diagAgeScale = 1.0f;
+    float diagCapScale = 1.0f;
+    float diagReqYawDeg = 0.0f;
+    float diagReqPitchDeg = 0.0f;
+    const int32_t diagPreDx = anchorDx;
+    const int32_t diagPreDy = anchorDy;
+    const float diagPreRevScale = reversalScale;
     const WarpConfig preFgCapCfg = buildEffectiveConfig(0u, 0u, false, 1.0f);
     if (fgActive)
     {
@@ -1717,6 +1819,8 @@ bool FrameWarpEngine::onBeforePresent(ID3D12CommandQueue* queue, ID3D12Resource*
         const bool probeOk =
             cameraTracker_.computeTargetCameraFromAnchor(sourceCam, anchorCam, anchorDx, anchorDy, probeCfg,
                                                          probeTarget, probeYawDeg, probePitchDeg, probePause, 1.0f);
+        diagReqYawDeg = probeYawDeg;
+        diagReqPitchDeg = probePitchDeg;
         if (!probeOk && probePause == WarpPauseReason::CameraStillDuringMouse)
         {
             temporalHud_.reset();
@@ -1746,6 +1850,9 @@ bool FrameWarpEngine::onBeforePresent(ID3D12CommandQueue* queue, ID3D12Resource*
 
         const FgWarpGateResult gateRes = fgWarpGate_.evaluate(gateIn);
         fgWarpScale = gateRes.warpScale;
+        diagTrustScale = gateRes.trustScale;
+        diagAgeScale = gateRes.ageScale;
+        diagCapScale = gateRes.capScale;
         status_.fgWarpScale = fgWarpScale;
         logFgWarpScaleIfChanged(presentNowUs, gateRes.warpScale, gateRes.trustScale, gateRes.capScale, gateRes.ageScale,
                                 fgCadence_.effectiveMultiplier());
@@ -1793,6 +1900,9 @@ bool FrameWarpEngine::onBeforePresent(ID3D12CommandQueue* queue, ID3D12Resource*
         }
         return skipAndPause(pauseReason, bucketForPauseReason(pauseReason));
     }
+
+    const float diagPreYawDeg = yawDeltaDeg;
+    const float diagPrePitchDeg = pitchDeltaDeg;
 
     // Use camera-centered worldToView (pos = {0, 0, 0}) for both rendered and target
     // to preserve FP32 precision in large worlds (e.g. Night City) and avoid translation erosion.
@@ -2235,6 +2345,87 @@ bool FrameWarpEngine::onBeforePresent(ID3D12CommandQueue* queue, ID3D12Resource*
     status_.lastYawDeltaDeg = yawDeltaDeg;
     status_.lastPitchDeltaDeg = pitchDeltaDeg;
     ++status_.warpedFrames;
+
+    if (traceCallback_ && traceRowsWritten_ < kMaxTraceRows)
+    {
+        if (!traceArmed_)
+            traceArmed_ = true;
+        const auto safeF = [](float v) -> double { return std::isfinite(v) ? static_cast<double>(v) : 0.0; };
+        float srcDiffYaw = 0.0f, srcDiffPitch = 0.0f;
+        cameraTracker_.extractCameraDeltaDeg(sourceCam, anchorCam, srcDiffYaw, srcDiffPitch);
+        uint64_t consSeq = 0, consTx = 0, consTy = 0, curTx = 0, curTy = 0;
+        int64_t consMx = 0, consMy = 0, consLx = 0, consLy = 0, curMx = 0, curMy = 0;
+        rawInput_.ring().consumedTravelAndLeadSnapshot(consSeq, consMx, consMy, consTx, consTy, consLx, consLy);
+        rawInput_.ring().currentTotalsAndTravel(curMx, curMy, curTx, curTy);
+        const uint64_t curSeq = rawInput_.ring().currentSeq();
+        int64_t tgtMx = 0, tgtMy = 0;
+        uint64_t tgtTx = 0, tgtTy = 0;
+        if (haveAnchorMouse)
+            rawInput_.ring().totalsAndTravelAt(finalEndUs, floorSeq, tgtMx, tgtMy, tgtTx, tgtTy);
+        uint64_t mkSUs = 0, mkEUs = 0, mkPUs = 0;
+        int64_t mkSMx = 0, mkSMy = 0, mkEMx = 0, mkEMy = 0, mkPMx = 0, mkPMy = 0;
+        cameraTracker_.findSimulationStart(targetFrameId, mkSUs, &mkSMx, &mkSMy);
+        cameraTracker_.findSimulationEnd(targetFrameId, mkEUs, &mkEMx, &mkEMy);
+        if (targetFrameId > 0u)
+            cameraTracker_.findSimulationStart(targetFrameId - 1u, mkPUs, &mkPMx, &mkPMy);
+        const uint32_t dFid = (depthSlot >= 0) ? depthSnapshotAt(depthSlot, depthFromUpscaler).frameId : 0u;
+        const float effMaxDeg = CameraTracker::effectiveMaxAngleDeg(sourceCam, postEffectiveCfg, reversalScale);
+        char tb[1792] {};
+        std::snprintf(
+            tb, sizeof(tb),
+            "{\"k\":\"P\",\"ts\":%llu,\"pIdx\":%llu,\"fid\":%u,\"eFid\":%u,\"tFid\":%u,"
+            "\"univ\":%d,\"fgM\":%u,\"fgEff\":%.2f,\"fgSub\":%u,\"fgT\":%.3f,\"fgOff\":%d,"
+            "\"fgGen\":%d,\"fgStd\":%d,\"fgEar\":%llu,"
+            "\"skip\":0,\"evalOk\":1,\"phase\":\"%s\",\"pLock\":%d,"
+            "\"dSlot\":%d,\"dFid\":%u,\"dUp\":%d,\"dLive\":%d,\"dInv\":%d,"
+            "\"pad\":%d,\"blur\":%d,\"hud\":%d,\"aHud\":%d,\"gun\":%d,\"chr\":%d,"
+            "\"piv\":%.3f,\"pLat\":%.3f,\"sDiff\":[%.4f,%.4f],"
+            "\"ageMs\":%.2f,\"ancUs\":%llu,\"flrUs\":%llu,\"endUs\":%llu,\"hAnc\":%d,"
+            "\"ancM\":[%lld,%lld],\"ancSeq\":%llu,\"flrSeq\":%llu,\"tgtM\":[%lld,%lld],"
+            "\"preD\":[%d,%d],\"postD\":[%d,%d],\"curSeq\":%llu,\"consSeq\":%llu,"
+            "\"curM\":[%lld,%lld],\"consM\":[%lld,%lld],\"ancLead\":[%lld,%lld],"
+            "\"rev\":[%.3f,%.3f],\"fgS\":%.3f,\"tS\":%.3f,\"aS\":%.3f,\"cS\":%.3f,"
+            "\"maxCfg\":%.2f,\"maxEff\":%.3f,"
+            "\"sY\":%.5f,\"sP\":%.5f,\"yTr\":%d,\"pTr\":%d,"
+            "\"req\":[%.4f,%.4f],\"preW\":[%.4f,%.4f],\"postW\":[%.4f,%.4f],"
+            "\"sM\":[%.5f,%.5f,%.5f,%.5f,%.5f,%.5f,%.5f],"
+            "\"mat\":[%.5f,%.5f,%.5f,%.5f,%.5f,%.5f,%.5f,%.5f],"
+            "\"mkS\":[%lld,%lld,%llu],\"mkE\":[%lld,%lld,%llu],\"mkP\":[%lld,%lld,%llu],\"waitF\":%d}",
+            static_cast<unsigned long long>(presentNowUs), static_cast<unsigned long long>(presentCount_), frameId,
+            effectiveFrameId, targetFrameId, useUniversalPath ? 1 : 0, fgPhase.multiplier,
+            safeF(fgCadence_.effectiveMultiplier()), fgPhase.subIndex, safeF(fgPhase.phaseT), fgPhase.frameOffset,
+            fgPhase.isGenerated ? 1 : 0, fgPhase.isSteady ? 1 : 0,
+            static_cast<unsigned long long>(fgPhase.targetEarlierUs), inputAnchorPhaseName(activeInputPhase),
+            status_.inputAnchorPhaseLocked ? 1 : 0, depthSlot, dFid, depthFromUpscaler ? 1 : 0, usingLiveDepth ? 1 : 0,
+            depthInverted ? 1 : 0, status_.mirrorEdgePadActive ? 1 : 0, status_.edgeBlurActive ? 1 : 0,
+            status_.hudlessActive ? 1 : 0, status_.temporalHudActive ? 1 : 0, status_.gunMaskActive ? 1 : 0,
+            status_.charMaskActive ? 1 : 0, safeF(pivot.orbitMeters), safeF(pivot.lateralMeters), safeF(srcDiffYaw),
+            safeF(srcDiffPitch), safeF(status_.lastAnchorAgeMs), static_cast<unsigned long long>(anchorMouseUs),
+            static_cast<unsigned long long>(floorUs), static_cast<unsigned long long>(finalEndUs),
+            haveAnchorMouse ? 1 : 0, static_cast<long long>(anchorMouseX), static_cast<long long>(anchorMouseY),
+            static_cast<unsigned long long>(anchorMouseSeq), static_cast<unsigned long long>(floorSeq),
+            static_cast<long long>(tgtMx), static_cast<long long>(tgtMy), diagPreDx, diagPreDy, anchorDx, anchorDy,
+            static_cast<unsigned long long>(curSeq), static_cast<unsigned long long>(consSeq),
+            static_cast<long long>(curMx), static_cast<long long>(curMy), static_cast<long long>(consMx),
+            static_cast<long long>(consMy), static_cast<long long>(anchorLeadX), static_cast<long long>(anchorLeadY),
+            safeF(diagPreRevScale), safeF(reversalScale), safeF(fgWarpScale), safeF(diagTrustScale),
+            safeF(diagAgeScale), safeF(diagCapScale), safeF(config_.maxAngleDeg), safeF(effMaxDeg),
+            safeF(cameraTracker_.signedYawDegPerCountForFov(sourceCam.fovYRad)),
+            safeF(cameraTracker_.signedPitchDegPerCountForFov(sourceCam.fovYRad)),
+            cameraTracker_.isYawTrustedForFov(sourceCam.fovYRad) ? 1 : 0,
+            cameraTracker_.isPitchTrustedForFov(sourceCam.fovYRad) ? 1 : 0, safeF(diagReqYawDeg),
+            safeF(diagReqPitchDeg), safeF(diagPreYawDeg), safeF(diagPrePitchDeg), safeF(yawDeltaDeg),
+            safeF(pitchDeltaDeg), safeF(renderedProjForWarp.m[0]), safeF(renderedProjForWarp.m[5]),
+            safeF(renderedProjForWarp.m[8]), safeF(renderedProjForWarp.m[9]), safeF(renderedProjForWarp.m[10]),
+            safeF(renderedProjForWarp.m[11]), safeF(renderedProjForWarp.m[14]), safeF(matrixPayload[0]),
+            safeF(matrixPayload[2]), safeF(matrixPayload[5]), safeF(matrixPayload[8]), safeF(matrixPayload[9]),
+            safeF(matrixPayload[10]), safeF(matrixPayload[12]), safeF(matrixPayload[13]), static_cast<long long>(mkSMx),
+            static_cast<long long>(mkSMy), static_cast<unsigned long long>(mkSUs), static_cast<long long>(mkEMx),
+            static_cast<long long>(mkEMy), static_cast<unsigned long long>(mkEUs), static_cast<long long>(mkPMx),
+            static_cast<long long>(mkPMy), static_cast<unsigned long long>(mkPUs), needWait ? 1 : 0);
+        emitTraceLine(tb);
+        ++traceRowsWritten_;
+    }
 
     drawAheadReachEmaSec_ = smoothDrawAheadReachSec(drawAheadReachEmaSec_, status_.lastAnchorAgeMs, fgActive);
     {

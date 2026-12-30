@@ -1785,4 +1785,30 @@ size_t CameraTracker::cachedFovBucketCount() const
     return n;
 }
 
+void CameraTracker::getCalibrationDebug(AxisCalibDebug& outYaw, AxisCalibDebug& outPitch, bool& outStillPause,
+                                        Vec3& outHint, bool& outHasHint) const
+{
+    std::scoped_lock lock(mutex_);
+    const FovBucket& b = fovBuckets_[activeBucket_];
+    const auto copyAxis = [](const AxisCalib& a) -> AxisCalibDebug
+    {
+        AxisCalibDebug d {};
+        d.perCount = a.perCount;
+        d.lastGoodPerCount = a.lastGoodPerCount;
+        d.easingResidualDeg = a.easingResidualDeg;
+        d.trust = a.trust;
+        d.gainMismatchStreak = a.gainMismatchStreak;
+        d.windowCount = a.count;
+        d.known = a.known;
+        d.hasLastGood = a.hasLastGood;
+        d.contradicted = a.contradicted;
+        return d;
+    };
+    outYaw = copyAxis(b.yaw);
+    outPitch = copyAxis(b.pitch);
+    outStillPause = cameraStillDuringMouse_;
+    outHint = worldUpHint_;
+    outHasHint = hasWorldUpHint_;
+}
+
 } // namespace reflex2

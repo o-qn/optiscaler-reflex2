@@ -114,6 +114,21 @@ class CameraTracker
     uint32_t pivotSampleCount() const;
     size_t cachedFovBucketCount() const;
 
+    struct AxisCalibDebug
+    {
+        float perCount = 0.0f;
+        float lastGoodPerCount = 0.0f;
+        float easingResidualDeg = 0.0f;
+        int trust = 0;
+        uint32_t gainMismatchStreak = 0;
+        size_t windowCount = 0;
+        bool known = false;
+        bool hasLastGood = false;
+        bool contradicted = false;
+    };
+    void getCalibrationDebug(AxisCalibDebug& outYaw, AxisCalibDebug& outPitch, bool& outStillPause, Vec3& outHint,
+                             bool& outHasHint) const;
+
   private:
     struct AxisCalib
     {

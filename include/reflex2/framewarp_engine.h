@@ -72,6 +72,7 @@ class FrameWarpEngine
     WarpStatus status() const;
     void setHostFrameGenActive(bool active);
     void setLogCallback(LogCallback callback, void* userContext = nullptr);
+    void setTraceCallback(TraceCallback callback, void* userContext = nullptr);
 
     // Called from Streamline slSetConstants hook.
     void onStreamlineConstants(const CameraConstants& cam);
@@ -274,6 +275,7 @@ class FrameWarpEngine
     void flushRetiredResources(bool forceAll);
     void releaseD3D12Resources();
     void logMessage(LogLevel level, const char* message) const;
+    void emitTraceLine(const char* line) const;
 
     CameraTracker cameraTracker_;
     TemporalHudTracker temporalHud_;
@@ -496,6 +498,11 @@ class FrameWarpEngine
     std::atomic<bool> liveMouseActive_ { false };
     LogCallback logCallback_ = nullptr;
     void* logUserContext_ = nullptr;
+    TraceCallback traceCallback_ = nullptr;
+    void* traceUserContext_ = nullptr;
+    bool traceArmed_ = false;
+    uint32_t traceRowsWritten_ = 0;
+    static constexpr uint32_t kMaxTraceRows = 20000u;
     bool loggedAuxPipelineFail_ = false;
     bool loggedMsaaDepth_ = false;
     bool loggedMsaaHudless_ = false;

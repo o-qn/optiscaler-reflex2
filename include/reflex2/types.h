@@ -19,6 +19,7 @@ enum class LogLevel : uint8_t
 };
 
 using LogCallback = void (*)(void* userContext, LogLevel level, const char* message);
+using TraceCallback = void (*)(void* userContext, const char* line);
 
 struct Vec3
 {
