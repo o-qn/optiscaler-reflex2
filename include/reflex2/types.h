@@ -135,8 +135,9 @@ struct WarpConfig
     bool fovScaledMaxAngle = true;       // Scale max warp angle by horizontal FOV relative to 90 deg
     FgTimingMode fgTimingMode = FgTimingMode::Auto;
     CameraSourceMode cameraSource = CameraSourceMode::Auto;
-    float manualFovDeg = 0.0f;       // 0 = auto from Streamline/FSR/XeSS (60 deg fallback)
-    bool skipWhenCameraStill = true; // Pause in menus/dialogue when mouse moves but camera doesn't
+    float manualFovDeg = 0.0f;        // 0 = auto from Streamline/FSR/XeSS (60 deg fallback)
+    bool skipWhenCameraStill = true;  // Pause in menus/dialogue when mouse moves but camera doesn't
+    bool pauseOnVisibleCursor = true; // Frame-0 menu pause when host reports a visible OS cursor
     DepthInversionOverride depthInvertedOverride = DepthInversionOverride::Auto;
 };
 
@@ -207,6 +208,8 @@ struct WarpStatus
     float inputPhaseCorrStart = 0.0f;
     float inputPhaseCorrEnd = 0.0f;
     float inputPhaseCorrPrevStart = 0.0f;
+    float inputPhaseCorrPrevMidSimStart = 0.0f;
+    float inputPhaseCorrPrev2SimStart = 0.0f;
 
     float turnLatencyMs = 0.0f;
     float nativeTurnLatencyMs = 0.0f;

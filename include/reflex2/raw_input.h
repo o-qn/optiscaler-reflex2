@@ -16,7 +16,7 @@ namespace reflex2
 class MouseDeltaRing
 {
   public:
-    static constexpr size_t kCapacity = 2048;
+    static constexpr size_t kCapacity = 8192;
 
     void clear()
     {
@@ -243,6 +243,7 @@ class MouseDeltaRing
 
         const uint64_t count = latestSeq < kCapacity ? latestSeq : kCapacity;
         const uint64_t firstSeq = latestSeq - count + 1;
+        const bool minSeqEvicted = (minSeq > 0 && minSeq < firstSeq);
         const uint64_t stopSeq = (minSeq > firstSeq) ? minSeq : firstSeq;
         if (stopSeq > latestSeq)
         {
@@ -277,6 +278,30 @@ class MouseDeltaRing
                 break;
         }
 
+        if (minSeqEvicted)
+        {
+            const ConsumedSnapshot cs = readConsumedState();
+            if (cs.fallbackSeq > 0)
+            {
+                outX = cs.totalX;
+                outY = cs.totalY;
+                outTravelX = cs.travelX;
+                outTravelY = cs.travelY;
+                return (cs.fallbackSeq == minSeq);
+            }
+            if (haveOldest)
+            {
+                const uint64_t absDx = static_cast<uint64_t>(oldest.dx < 0 ? -static_cast<int64_t>(oldest.dx)
+                                                                           : static_cast<int64_t>(oldest.dx));
+                const uint64_t absDy = static_cast<uint64_t>(oldest.dy < 0 ? -static_cast<int64_t>(oldest.dy)
+                                                                           : static_cast<int64_t>(oldest.dy));
+                outX = oldest.totalX - oldest.dx;
+                outY = oldest.totalY - oldest.dy;
+                outTravelX = (oldest.travelX >= absDx) ? (oldest.travelX - absDx) : 0u;
+                outTravelY = (oldest.travelY >= absDy) ? (oldest.travelY - absDy) : 0u;
+            }
+            return false;
+        }
         if (minSeq > 0 && haveOldest)
         {
             outX = oldest.totalX;
@@ -517,9 +542,17 @@ class RawMouseInput
     RawMouseInput(const RawMouseInput&) = delete;
     RawMouseInput& operator=(const RawMouseInput&) = delete;
 
+    using LiveMouseCallback = void (*)(void* userContext);
+
     bool start();
     void stop();
     bool isRunning() const { return running_.load(std::memory_order_acquire); }
+    bool hasLiveMouse() const { return liveMouseActive_->load(std::memory_order_acquire); }
+    void setLiveMouseCallback(LiveMouseCallback callback, void* userContext = nullptr)
+    {
+        liveMouseCallback_ = callback;
+        liveMouseUserContext_ = userContext;
+    }
 
     static uint64_t ticksToUs(int64_t ticks, int64_t freq)
     {
@@ -538,6 +571,9 @@ class RawMouseInput
 
   private:
     std::shared_ptr<MouseDeltaRing> ring_ = std::make_shared<MouseDeltaRing>();
+    std::shared_ptr<std::atomic<bool>> liveMouseActive_ = std::make_shared<std::atomic<bool>>(false);
+    LiveMouseCallback liveMouseCallback_ = nullptr;
+    void* liveMouseUserContext_ = nullptr;
     std::atomic<bool> running_ { false };
     void* threadCtx_ = nullptr;
     void* threadHandle_ = nullptr;

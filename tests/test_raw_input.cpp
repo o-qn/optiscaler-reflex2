@@ -703,6 +703,75 @@ bool testRawMouseInputLifecycle()
     return true;
 }
 
+bool testRingCapacityAndEvictedMinSeqTotalsAt()
+{
+    static_assert(MouseDeltaRing::kCapacity >= 8192, "MouseDeltaRing must retain >= 1s at 8 kHz polling");
+
+    // Case 1: minSeq was evicted AND matches consumed fallback -> returns exact consumed fallback & true.
+    {
+        MouseDeltaRing ring;
+        const uint64_t s1 = ring.push(10, -5, 1000);
+        const uint64_t s2 = ring.push(4, -2, 2000);
+        ring.markConsumed(s2, 0, 0);
+
+        constexpr size_t kExtra = MouseDeltaRing::kCapacity + 32u;
+        for (size_t i = 0; i < kExtra; ++i)
+            ring.push(1, -1, 3000ull + static_cast<uint64_t>(i) * 125ull);
+
+        int64_t x = 0;
+        int64_t y = 0;
+        uint64_t tx = 0;
+        uint64_t ty = 0;
+        if (!ring.totalsAndTravelAt(1500ull, s2, x, y, tx, ty) || x != 14 || y != -7 || tx != 14 || ty != 7)
+        {
+            std::fprintf(stderr, "evicted minSeq matching consumed fallback failed: (%lld,%lld) trv=(%llu,%llu)\n",
+                         static_cast<long long>(x), static_cast<long long>(y), static_cast<unsigned long long>(tx),
+                         static_cast<unsigned long long>(ty));
+            return false;
+        }
+
+        // Case 2: evicted minSeq (s1) != consumed fallbackSeq (s2) -> returns safe consumed fallback & false
+        // (must NOT jump forward to firstSeq's much newer totals!).
+        const bool exactOk = ring.totalsAndTravelAt(1500ull, s1, x, y, tx, ty);
+        if (exactOk || x != 14 || y != -7)
+        {
+            std::fprintf(stderr, "evicted non-matching minSeq failed: ok=%d (%lld,%lld)\n", exactOk ? 1 : 0,
+                         static_cast<long long>(x), static_cast<long long>(y));
+            return false;
+        }
+    }
+
+    // Case 3: evicted minSeq with NO consumed fallback at all -> returns false and pre-firstSeq total (not firstSeq).
+    {
+        MouseDeltaRing ring;
+        const uint64_t s1 = ring.push(7, -3, 1000);
+        constexpr size_t kExtra = MouseDeltaRing::kCapacity + 16u;
+        for (size_t i = 0; i < kExtra; ++i)
+            ring.push(2, 0, 2000ull + static_cast<uint64_t>(i) * 125ull);
+
+        int64_t x = 0;
+        int64_t y = 0;
+        uint64_t tx = 0;
+        uint64_t ty = 0;
+        const bool exactOk = ring.totalsAndTravelAt(1000ull, s1, x, y, tx, ty);
+        // firstSeq is 18 (totalX before firstSeq = 7 + 16*2 = 39; totalX at firstSeq = 41).
+        if (exactOk || x != 39)
+        {
+            std::fprintf(stderr, "evicted minSeq without fallback failed: ok=%d x=%lld expected 39\n", exactOk ? 1 : 0,
+                         static_cast<long long>(x));
+            return false;
+        }
+    }
+
+    RawMouseInput input;
+    if (input.hasLiveMouse())
+    {
+        std::fprintf(stderr, "RawMouseInput::hasLiveMouse should start false\n");
+        return false;
+    }
+    return true;
+}
+
 } // namespace
 
 int main()
@@ -730,6 +799,8 @@ int main()
     if (!testConcurrentTravelAndLeadAtomicity())
         return 1;
     if (!testRawMouseInputLifecycle())
+        return 1;
+    if (!testRingCapacityAndEvictedMinSeqTotalsAt())
         return 1;
     std::printf("test_raw_input: all tests passed\n");
     return 0;

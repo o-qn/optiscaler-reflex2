@@ -577,11 +577,31 @@ bool testEdgeBudgetAngleDeg()
         return false;
     }
 
-    const float budget12 = (std::min) (math::edgeBudgetAngleDeg(tanX, 0.12f), math::edgeBudgetAngleDeg(tanY, 0.12f));
-    if (!approx(budget12, budget06 * 2.0f, 1e-4f))
+    // Exact geometric invariant: rotating by edgeBudgetAngleDeg(t, e) moves the edge ray atan(t)
+    // inward to atan(t * (1 - 2*e)).
+    const float exactY06 = math::radToDeg(std::atan(tanY) - std::atan(tanY * (1.0f - 2.0f * 0.06f)));
+    if (!approx(math::edgeBudgetAngleDeg(tanY, 0.06f), exactY06, 1e-4f))
     {
-        std::fprintf(stderr, "edgeBudgetAngleDeg should scale linearly with edgeFraction: 0.06=%.4f 0.12=%.4f\n",
-                     budget06, budget12);
+        std::fprintf(stderr, "edgeBudgetAngleDeg exact atan mismatch: got %.5f expected %.5f\n",
+                     math::edgeBudgetAngleDeg(tanY, 0.06f), exactY06);
+        return false;
+    }
+
+    // At e = 0.5 (half the viewport exposed), the exact angle equals half the FOV.
+    if (!approx(math::edgeBudgetAngleDeg(tanY, 0.5f), 35.0f, 1e-4f))
+    {
+        std::fprintf(stderr, "edgeBudgetAngleDeg(tan(35 deg), 0.5) should equal 35 deg, got %.5f\n",
+                     math::edgeBudgetAngleDeg(tanY, 0.5f));
+        return false;
+    }
+
+    // Perspective convexity: doubling edgeFraction from 0.06 to 0.12 yields slightly more than 2x angle.
+    const float budget12 = (std::min) (math::edgeBudgetAngleDeg(tanX, 0.12f), math::edgeBudgetAngleDeg(tanY, 0.12f));
+    const float exactY12 = math::radToDeg(std::atan(tanY) - std::atan(tanY * (1.0f - 2.0f * 0.12f)));
+    if (!approx(budget12, exactY12, 1e-4f) || !(budget12 > budget06 * 2.0f))
+    {
+        std::fprintf(stderr, "edgeBudgetAngleDeg 0.12 mismatch: 0.06=%.4f 0.12=%.4f expected=%.4f\n", budget06,
+                     budget12, exactY12);
         return false;
     }
     return true;
@@ -819,6 +839,68 @@ bool testApplyProjectionZoomOffAxisAndJitter()
     return true;
 }
 
+bool testLatewarpMatrixBufferFp64InfiniteReversedZ()
+{
+    const Vec3 pos { 0.0f, 0.0f, 0.0f };
+    const Vec3 r0 { 1.0f, 0.0f, 0.0f };
+    const Vec3 u0 { 0.0f, 1.0f, 0.0f };
+    const Vec3 f0 { 0.0f, 0.0f, 1.0f };
+    Vec3 rT {}, uT {}, fT {};
+    math::rotateCameraBasis(r0, u0, f0, math::degToRad(12.0f), math::degToRad(-6.0f), rT, uT, fT);
+
+    // Infinite reversed-Z (near = 0.01, far = inf) and extreme finite reversed-Z (0.01 -> 1e6).
+    const Mat4 infRevLH = math::buildPerspectiveProjection(math::degToRad(90.0f), 16.0f / 9.0f, 0.01f, INFINITY, true);
+    Mat4 infRevRH = infRevLH;
+    infRevRH.m[11] = -1.0f;
+
+    const Mat4 extremeFinLH = makePerspectiveLH(math::degToRad(90.0f), 16.0f / 9.0f, 0.01f, 1e6f);
+
+    struct Case
+    {
+        const char* name;
+        Mat4 proj;
+        bool rh;
+    };
+    const Case cases[] = {
+        { "infRevLH", infRevLH, false },
+        { "infRevRH", infRevRH, true },
+        { "extremeFinLH", extremeFinLH, false },
+    };
+
+    for (const Case& c : cases)
+    {
+        const Mat4 w2vR = math::buildWorldToView(pos, r0, u0, f0, c.rh);
+        const Mat4 w2vT = math::buildWorldToView(pos, rT, uT, fT, c.rh);
+        float buf[32] {};
+        if (!math::buildLatewarpMatrixBuffer(buf, w2vT, c.proj, w2vR, c.proj))
+        {
+            std::fprintf(stderr, "FP64 buildLatewarpMatrixBuffer failed for %s\n", c.name);
+            return false;
+        }
+        Mat4 m {}, invM {};
+        std::memcpy(m.m, buf, sizeof(float) * 16);
+        std::memcpy(invM.m, buf + 16, sizeof(float) * 16);
+        if (!expectMatApprox(math::mat4Mul(m, invM), math::mat4Identity(), 2e-5f) ||
+            !expectMatApprox(math::mat4Mul(invM, m), math::mat4Identity(), 2e-5f))
+        {
+            std::fprintf(stderr, "FP64 M * invM accuracy regression on %s\n", c.name);
+            return false;
+        }
+        // Reproject a very far reversed-Z point (ndcZ = 1e-5, ~1 km with near=0.01) round-trip.
+        const float pt[4] = { 0.25f, -0.15f, 1e-5f, 1.0f };
+        float fwd[4] {}, back[4] {};
+        math::mat4TransformRowVec4(pt, m, fwd);
+        math::mat4TransformRowVec4(fwd, invM, back);
+        if (!approx(back[0] / back[3], pt[0], 1e-5f) || !approx(back[1] / back[3], pt[1], 1e-5f) ||
+            !approx(back[2] / back[3], pt[2], 1e-5f))
+        {
+            std::fprintf(stderr, "FP64 far reversed-Z roundtrip drifted on %s\n", c.name);
+            return false;
+        }
+    }
+    return true;
+}
+
 } // namespace
 
 int main()
@@ -850,6 +932,8 @@ int main()
     if (!testRightHandedViewSpaceProjection())
         return 1;
     if (!testApplyProjectionZoomOffAxisAndJitter())
+        return 1;
+    if (!testLatewarpMatrixBufferFp64InfiniteReversedZ())
         return 1;
     std::printf("test_math: all tests passed\n");
     return 0;
