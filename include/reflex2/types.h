@@ -8,8 +8,8 @@ namespace reflex2
 
 inline constexpr uint32_t kVersionMajor = 0u;
 inline constexpr uint32_t kVersionMinor = 7u;
-inline constexpr uint32_t kVersionPatch = 1u;
-inline constexpr const char* kVersionString = "0.7.1";
+inline constexpr uint32_t kVersionPatch = 2u;
+inline constexpr const char* kVersionString = "0.7.2";
 
 enum class LogLevel : uint8_t
 {
@@ -79,6 +79,27 @@ enum class CameraSourceMode : uint8_t
     Streamline = 1,
     Universal = 2,
 };
+
+enum class InputAnchorPhase : uint8_t
+{
+    SimStart = 0,
+    SimEnd = 1,
+    PrevSimStart = 2,
+};
+
+inline const char* inputAnchorPhaseName(InputAnchorPhase p)
+{
+    switch (p)
+    {
+    case InputAnchorPhase::SimStart:
+        return "simStart";
+    case InputAnchorPhase::SimEnd:
+        return "simEnd";
+    case InputAnchorPhase::PrevSimStart:
+        return "prevSimStart";
+    }
+    return "simStart";
+}
 
 struct WarpConfig
 {
@@ -174,6 +195,12 @@ struct WarpStatus
     bool usingUniversalCamera = false;
     bool hasMotionVectors = false;
     bool drawAheadActive = false;
+
+    InputAnchorPhase inputAnchorPhase = InputAnchorPhase::SimStart;
+    bool inputAnchorPhaseLocked = false;
+    float inputPhaseCorrStart = 0.0f;
+    float inputPhaseCorrEnd = 0.0f;
+    float inputPhaseCorrPrevStart = 0.0f;
 
     float turnLatencyMs = 0.0f;
     float nativeTurnLatencyMs = 0.0f;

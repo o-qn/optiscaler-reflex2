@@ -691,12 +691,12 @@ bool testDynamicMultiplierStepChangeNoSpanSpike()
 
 bool testSmoothFgWarpGateRampCapAndAge()
 {
-    // 1. Anchor age smoothstep curve checks.
+    // 1. Anchor age smoothstep curve checks (85..135 ms fade band).
     if (std::fabs(computeFgAnchorAgeScale(50.0f) - 1.0f) > 1e-5f ||
-        std::fabs(computeFgAnchorAgeScale(65.0f) - 1.0f) > 1e-5f ||
-        std::fabs(computeFgAnchorAgeScale(87.5f) - 0.5f) > 1e-3f ||
-        std::fabs(computeFgAnchorAgeScale(110.0f) - 0.0f) > 1e-5f ||
-        std::fabs(computeFgAnchorAgeScale(140.0f) - 0.0f) > 1e-5f)
+        std::fabs(computeFgAnchorAgeScale(85.0f) - 1.0f) > 1e-5f ||
+        std::fabs(computeFgAnchorAgeScale(110.0f) - 0.5f) > 1e-3f ||
+        std::fabs(computeFgAnchorAgeScale(135.0f) - 0.0f) > 1e-5f ||
+        std::fabs(computeFgAnchorAgeScale(160.0f) - 0.0f) > 1e-5f)
     {
         std::fprintf(stderr, "computeFgAnchorAgeScale curve mismatch\n");
         return false;
@@ -789,22 +789,63 @@ bool testSmoothFgWarpGateRampCapAndAge()
         }
     }
 
-    // 4. 30 FPS capped 4x FG sawtooth anchor age (55 -> 75 -> 92 -> 108ms): stays smoothly damped, never pulses to 1.0.
-    const float sawAges[4] = { 55.0f, 75.0f, 92.0f, 108.0f };
-    float maxAgeScaleSecondCycle = 0.0f;
-    for (int cycle = 0; cycle < 3; ++cycle)
+    // 4a. Normal 30 FPS 4x FG sawtooth anchor age (53 -> 62 -> 72 -> 82 ms, mean ~67 ms):
+    //     EMA-smoothed age stays well below 85 ms, so ageScale and warpScale remain rock-steady at 1.0.
+    const float normal30Fps4xAges[4] = { 53.0f, 62.0f, 72.0f, 82.0f };
+    for (int cycle = 0; cycle < 8; ++cycle)
     {
         for (int k = 0; k < 4; ++k)
         {
-            in.anchorAgeMs = sawAges[k];
+            in.anchorAgeMs = normal30Fps4xAges[k];
             const FgWarpGateResult r = gate.evaluate(in);
-            if (cycle >= 1 && r.ageScale > maxAgeScaleSecondCycle)
-                maxAgeScaleSecondCycle = r.ageScale;
+            if (std::fabs(r.ageScale - 1.0f) > 1e-5f || std::fabs(r.warpScale - 1.0f) > 1e-5f || r.shouldSkip)
+            {
+                std::fprintf(stderr,
+                             "30 FPS 4x FG normal sawtooth dipped ageScale (cycle=%d k=%d age=%.4f warp=%.4f)\n", cycle,
+                             k, r.ageScale, r.warpScale);
+                return false;
+            }
         }
     }
-    if (maxAgeScaleSecondCycle > 0.35f)
+
+    // 4b. Stalled 30 FPS 4x FG sawtooth anchor age (85 -> 105 -> 125 -> 145 ms, mean 115 ms):
+    //     EMA + symmetric ramp smoothly damps ageScale without sudden downward snaps or 30 Hz spiking.
+    const float stalledSawAges[4] = { 85.0f, 105.0f, 125.0f, 145.0f };
+    const float maxAllowedStep = (1.0f / (FgWarpGateSmoother::kRampBaseFrames * 4.0f)) + 1e-4f;
+    float prevAgeScale = 1.0f;
+    float minSteadyAgeScale = 1.0f;
+    float maxSteadyAgeScale = 0.0f;
+    for (int cycle = 0; cycle < 20; ++cycle)
     {
-        std::fprintf(stderr, "30 FPS 4x FG anchor-age sawtooth pulsed too high: %.4f\n", maxAgeScaleSecondCycle);
+        for (int k = 0; k < 4; ++k)
+        {
+            in.anchorAgeMs = stalledSawAges[k];
+            const FgWarpGateResult r = gate.evaluate(in);
+            const float stepDelta = std::fabs(r.ageScale - prevAgeScale);
+            if (stepDelta > maxAllowedStep)
+            {
+                std::fprintf(stderr, "stalled 4x FG ageScale snapped by %.4f > rampStep %.4f (cycle=%d k=%d)\n",
+                             stepDelta, maxAllowedStep, cycle, k);
+                return false;
+            }
+            if (cycle == 0 && k == 3 && r.ageScale < 0.70f)
+            {
+                std::fprintf(stderr, "stalled 4x FG ageScale snapped downward too abruptly on first cycle: %.4f\n",
+                             r.ageScale);
+                return false;
+            }
+            if (cycle >= 14)
+            {
+                minSteadyAgeScale = std::min(minSteadyAgeScale, r.ageScale);
+                maxSteadyAgeScale = std::max(maxSteadyAgeScale, r.ageScale);
+            }
+            prevAgeScale = r.ageScale;
+        }
+    }
+    if (maxSteadyAgeScale > 0.55f || minSteadyAgeScale < 0.15f || (maxSteadyAgeScale - minSteadyAgeScale) > 0.12f)
+    {
+        std::fprintf(stderr, "stalled 4x FG ageScale steady damping/ripple failed: min=%.4f max=%.4f\n",
+                     minSteadyAgeScale, maxSteadyAgeScale);
         return false;
     }
 

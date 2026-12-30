@@ -83,8 +83,15 @@ void FrameWarpEngine::shutdown()
     {
         std::scoped_lock simLock(simLeadMutex_);
         for (size_t i = 0; i < CameraTracker::kSimStartRingSize; ++i)
+        {
             simLeadRing_[i] = SimLeadEntry {};
+            simEndLeadRing_[i] = SimLeadEntry {};
+        }
     }
+    loggedInputPhaseLock_ = false;
+    lastLoggedInputPhase_ = InputAnchorPhase::SimStart;
+    lastPhaseObservedFrameId_ = 0;
+    hasLastPhaseObservedFrameId_ = false;
     lastDepthSlot_ = -1;
     lastHudlessSlot_ = -1;
     lastUpscalerDepthSlot_ = -1;
@@ -239,6 +246,9 @@ WarpStatus FrameWarpEngine::status() const
     out.yawTrusted = cameraTracker_.isYawTrusted();
     out.pitchTrusted = cameraTracker_.isPitchTrusted();
     out.liveMouseActive = liveMouseActive_.load(std::memory_order_acquire);
+    out.inputAnchorPhase = cameraTracker_.detectedInputAnchorPhase();
+    out.inputAnchorPhaseLocked = cameraTracker_.isInputAnchorPhaseLocked();
+    cameraTracker_.inputPhaseCorrelations(out.inputPhaseCorrStart, out.inputPhaseCorrEnd, out.inputPhaseCorrPrevStart);
     out.featureCreated = latewarp_.hasFeature();
     out.outputWidth = latewarp_.outputWidth();
     out.outputHeight = latewarp_.outputHeight();
@@ -424,32 +434,174 @@ void FrameWarpEngine::onStreamlineConstants(const CameraConstants& cam)
     }
     if (hasPrevCalibCam_ && stamped.frameId == prevCalibCam_.frameId + 1u)
     {
-        int64_t prevMx = 0;
-        int64_t prevMy = 0;
-        int64_t curMx = 0;
-        int64_t curMy = 0;
-        uint64_t prevTs = 0;
-        uint64_t curTs = 0;
-        bool prevHasM = false;
-        bool curHasM = false;
-
-        int32_t dx = 0;
-        int32_t dy = 0;
         int32_t arrivedDx = 0;
         int32_t arrivedDy = 0;
         if (stamped.timestampUs > prevCalibTimestampUs_)
             rawInput_.ring().sumRange(prevCalibTimestampUs_, stamped.timestampUs, arrivedDx, arrivedDy);
 
-        if (cameraTracker_.findSimulationStart(prevCalibCam_.frameId, prevTs, &prevMx, &prevMy, &prevHasM) &&
-            cameraTracker_.findSimulationStart(stamped.frameId, curTs, &curMx, &curMy, &curHasM) && prevHasM && curHasM)
+        const auto lookupPairDeltas = [&](uint32_t prevId, uint32_t curId, int32_t& outDStartX, int32_t& outDStartY,
+                                          bool& outHasStart, int32_t& outDEndX, int32_t& outDEndY, bool& outHasEnd,
+                                          int32_t& outDPrevStartX, int32_t& outDPrevStartY, bool& outHasPrevStart)
         {
-            dx = static_cast<int32_t>(curMx - prevMx);
-            dy = static_cast<int32_t>(curMy - prevMy);
+            outDStartX = 0;
+            outDStartY = 0;
+            outHasStart = false;
+            outDEndX = 0;
+            outDEndY = 0;
+            outHasEnd = false;
+            outDPrevStartX = 0;
+            outDPrevStartY = 0;
+            outHasPrevStart = false;
+
+            uint64_t prevStartTs = 0;
+            int64_t prevStartMx = 0;
+            int64_t prevStartMy = 0;
+            bool prevStartHasM = false;
+            const bool foundPrevStart =
+                cameraTracker_.findSimulationStart(prevId, prevStartTs, &prevStartMx, &prevStartMy, &prevStartHasM) &&
+                prevStartHasM;
+
+            uint64_t curStartTs = 0;
+            int64_t curStartMx = 0;
+            int64_t curStartMy = 0;
+            bool curStartHasM = false;
+            const bool foundCurStart =
+                cameraTracker_.findSimulationStart(curId, curStartTs, &curStartMx, &curStartMy, &curStartHasM) &&
+                curStartHasM;
+
+            if (foundPrevStart && foundCurStart)
+            {
+                outDStartX = static_cast<int32_t>(curStartMx - prevStartMx);
+                outDStartY = static_cast<int32_t>(curStartMy - prevStartMy);
+                outHasStart = true;
+            }
+
+            uint64_t prevEndTs = 0;
+            int64_t prevEndMx = 0;
+            int64_t prevEndMy = 0;
+            bool prevEndHasM = false;
+            uint64_t curEndTs = 0;
+            int64_t curEndMx = 0;
+            int64_t curEndMy = 0;
+            bool curEndHasM = false;
+            if (cameraTracker_.findSimulationEnd(prevId, prevEndTs, &prevEndMx, &prevEndMy, &prevEndHasM) &&
+                prevEndHasM && cameraTracker_.findSimulationEnd(curId, curEndTs, &curEndMx, &curEndMy, &curEndHasM) &&
+                curEndHasM)
+            {
+                outDEndX = static_cast<int32_t>(curEndMx - prevEndMx);
+                outDEndY = static_cast<int32_t>(curEndMy - prevEndMy);
+                outHasEnd = true;
+            }
+
+            if (foundPrevStart && prevId > 0u)
+            {
+                uint64_t prevPrevStartTs = 0;
+                int64_t prevPrevStartMx = 0;
+                int64_t prevPrevStartMy = 0;
+                bool prevPrevStartHasM = false;
+                if (cameraTracker_.findSimulationStart(prevId - 1u, prevPrevStartTs, &prevPrevStartMx, &prevPrevStartMy,
+                                                       &prevPrevStartHasM) &&
+                    prevPrevStartHasM)
+                {
+                    outDPrevStartX = static_cast<int32_t>(prevStartMx - prevPrevStartMx);
+                    outDPrevStartY = static_cast<int32_t>(prevStartMy - prevPrevStartMy);
+                    outHasPrevStart = true;
+                }
+            }
+        };
+
+        int32_t dStartX = 0;
+        int32_t dStartY = 0;
+        bool hasStart = false;
+        int32_t dEndX = 0;
+        int32_t dEndY = 0;
+        bool hasEnd = false;
+        int32_t dPrevStartX = 0;
+        int32_t dPrevStartY = 0;
+        bool hasPrevStart = false;
+        lookupPairDeltas(prevCalibCam_.frameId, stamped.frameId, dStartX, dStartY, hasStart, dEndX, dEndY, hasEnd,
+                         dPrevStartX, dPrevStartY, hasPrevStart);
+
+        if (hasStart && hasEnd && (!hasLastPhaseObservedFrameId_ || lastPhaseObservedFrameId_ != stamped.frameId))
+        {
+            float yawDeg = 0.0f;
+            float pitchDeg = 0.0f;
+            if (cameraTracker_.extractCameraDeltaDeg(prevCalibCam_, stamped, yawDeg, pitchDeg))
+            {
+                cameraTracker_.observeInputPhaseSample(yawDeg, pitchDeg, dStartX, dStartY, hasStart, dEndX, dEndY,
+                                                       hasEnd, dPrevStartX, dPrevStartY, hasPrevStart);
+                lastPhaseObservedFrameId_ = stamped.frameId;
+                hasLastPhaseObservedFrameId_ = true;
+            }
         }
-        else
+        else if (!hasEnd && prevCalibCam_.frameId > 0u &&
+                 (!hasLastPhaseObservedFrameId_ || lastPhaseObservedFrameId_ != prevCalibCam_.frameId))
         {
-            dx = arrivedDx;
-            dy = arrivedDy;
+            // Support single-threaded games that call slSetConstants(N) before eSimulationEnd(N)
+            // by observing the just-completed pair (N-2, N-1) once eSimulationEnd(N-1) is available.
+            CameraConstants prevPrevCam {};
+            CameraConstants prevCamPair {};
+            if (cameraTracker_.findCameraPair(prevCalibCam_.frameId, prevPrevCam, prevCamPair))
+            {
+                int32_t pStartX = 0;
+                int32_t pStartY = 0;
+                bool pHasStart = false;
+                int32_t pEndX = 0;
+                int32_t pEndY = 0;
+                bool pHasEnd = false;
+                int32_t pPrevX = 0;
+                int32_t pPrevY = 0;
+                bool pHasPrev = false;
+                lookupPairDeltas(prevPrevCam.frameId, prevCamPair.frameId, pStartX, pStartY, pHasStart, pEndX, pEndY,
+                                 pHasEnd, pPrevX, pPrevY, pHasPrev);
+                if (pHasStart && pHasEnd)
+                {
+                    float yawDeg = 0.0f;
+                    float pitchDeg = 0.0f;
+                    if (cameraTracker_.extractCameraDeltaDeg(prevPrevCam, prevCamPair, yawDeg, pitchDeg))
+                    {
+                        cameraTracker_.observeInputPhaseSample(yawDeg, pitchDeg, pStartX, pStartY, pHasStart, pEndX,
+                                                               pEndY, pHasEnd, pPrevX, pPrevY, pHasPrev);
+                        lastPhaseObservedFrameId_ = prevCamPair.frameId;
+                        hasLastPhaseObservedFrameId_ = true;
+                    }
+                }
+            }
+        }
+
+        const bool phaseLocked = cameraTracker_.isInputAnchorPhaseLocked();
+        const InputAnchorPhase phase = cameraTracker_.detectedInputAnchorPhase();
+        if (phaseLocked && (!loggedInputPhaseLock_ || phase != lastLoggedInputPhase_))
+        {
+            float cStart = 0.0f;
+            float cEnd = 0.0f;
+            float cPrev = 0.0f;
+            cameraTracker_.inputPhaseCorrelations(cStart, cEnd, cPrev);
+            char buf[160] {};
+            std::snprintf(buf, sizeof(buf), "Input anchor phase %s: %s (corr start=%.2f end=%.2f prev=%.2f)",
+                          loggedInputPhaseLock_ ? "switched" : "locked", inputAnchorPhaseName(phase), cStart, cEnd,
+                          cPrev);
+            logMessage(LogLevel::Info, buf);
+            loggedInputPhaseLock_ = true;
+            lastLoggedInputPhase_ = phase;
+        }
+
+        int32_t dx = arrivedDx;
+        int32_t dy = arrivedDy;
+        if (phase == InputAnchorPhase::SimEnd && hasEnd)
+        {
+            dx = dEndX;
+            dy = dEndY;
+        }
+        else if (phase == InputAnchorPhase::PrevSimStart && hasPrevStart)
+        {
+            dx = dPrevStartX;
+            dy = dPrevStartY;
+        }
+        else if (hasStart)
+        {
+            dx = dStartX;
+            dy = dStartY;
         }
         cameraTracker_.updateCalibration(prevCalibCam_, stamped, dx, dy, arrivedDx, arrivedDy);
     }
@@ -478,10 +630,40 @@ void FrameWarpEngine::onSimulationStart(uint32_t frameId)
     }
     {
         std::scoped_lock simLock(simLeadMutex_);
-        simLeadRing_[frameId % CameraTracker::kSimStartRingSize] = SimLeadEntry { frameId, leadX, leadY, true };
+        const size_t slot = frameId % CameraTracker::kSimStartRingSize;
+        if (!(simLeadRing_[slot].valid && simLeadRing_[slot].frameId == frameId))
+            simLeadRing_[slot] = SimLeadEntry { frameId, leadX, leadY, true };
     }
     // Include injected Draw Ahead lead in the frame's baseline so calibration and warp match the drawn view.
     cameraTracker_.recordSimulationStart(frameId, RawMouseInput::nowUs(), mx + leadX, my + leadY, true, seq, tx, ty);
+}
+
+void FrameWarpEngine::onSimulationEnd(uint32_t frameId)
+{
+    int64_t mx = 0;
+    int64_t my = 0;
+    uint64_t seq = 0;
+    uint64_t tx = 0;
+    uint64_t ty = 0;
+    int64_t leadX = 0;
+    int64_t leadY = 0;
+    if (liveMouseActive_.load(std::memory_order_acquire))
+    {
+        rawInput_.ring().consumedTravelAndLeadSnapshot(seq, mx, my, tx, ty, leadX, leadY);
+    }
+    else
+    {
+        rawInput_.ring().currentTotalsAndTravel(mx, my, tx, ty);
+        seq = rawInput_.ring().currentSeq();
+    }
+    {
+        std::scoped_lock simLock(simLeadMutex_);
+        const size_t slot = frameId % CameraTracker::kSimStartRingSize;
+        if (!(simEndLeadRing_[slot].valid && simEndLeadRing_[slot].frameId == frameId))
+            simEndLeadRing_[slot] = SimLeadEntry { frameId, leadX, leadY, true };
+    }
+    // Include injected Draw Ahead lead in the frame's baseline so calibration and warp match the drawn view.
+    cameraTracker_.recordSimulationEnd(frameId, RawMouseInput::nowUs(), mx + leadX, my + leadY, true, seq, tx, ty);
 }
 
 void FrameWarpEngine::onPresentStart(uint32_t frameId)
@@ -963,6 +1145,11 @@ bool FrameWarpEngine::onBeforePresent(ID3D12CommandQueue* queue, ID3D12Resource*
     status_.hasDepth = false;
     status_.hasPresentMarkers = false;
     status_.detectedPivotMeters = cameraTracker_.estimatedPivotDistance();
+    const InputAnchorPhase activeInputPhase = cameraTracker_.detectedInputAnchorPhase();
+    status_.inputAnchorPhase = activeInputPhase;
+    status_.inputAnchorPhaseLocked = cameraTracker_.isInputAnchorPhaseLocked();
+    cameraTracker_.inputPhaseCorrelations(status_.inputPhaseCorrStart, status_.inputPhaseCorrEnd,
+                                          status_.inputPhaseCorrPrevStart);
 
     const auto skipAndPause = [this](WarpPauseReason reason, WarpSkipBucket bucket) -> bool
     {
@@ -1006,7 +1193,14 @@ bool FrameWarpEngine::onBeforePresent(ID3D12CommandQueue* queue, ID3D12Resource*
         {
             uint64_t simUs = 0;
             uint64_t anchorUs = cam.timestampUs;
-            if (cameraTracker_.findSimulationStart(cam.frameId, simUs))
+            bool foundSimUs = false;
+            if (activeInputPhase == InputAnchorPhase::SimEnd)
+                foundSimUs = cameraTracker_.findSimulationEnd(cam.frameId, simUs);
+            else if (activeInputPhase == InputAnchorPhase::PrevSimStart && cam.frameId > 0u)
+                foundSimUs = cameraTracker_.findSimulationStart(cam.frameId - 1u, simUs);
+            if (!foundSimUs)
+                foundSimUs = cameraTracker_.findSimulationStart(cam.frameId, simUs);
+            if (foundSimUs)
                 anchorUs = simUs;
             const uint64_t nowUs = RawMouseInput::nowUs();
             if (nowUs > anchorUs && (nowUs - anchorUs) <= 150000ull)
@@ -1306,6 +1500,57 @@ bool FrameWarpEngine::onBeforePresent(ID3D12CommandQueue* queue, ID3D12Resource*
     int64_t anchorLeadX = 0;
     int64_t anchorLeadY = 0;
     bool haveAnchorMouse = false;
+    const auto findStreamlineAnchor = [&](uint32_t fid, uint64_t& outUs, int64_t& outMx, int64_t& outMy, bool& outHasM,
+                                          uint64_t& outSeq, uint64_t& outTrvX, uint64_t& outTrvY, int64_t& outLeadX,
+                                          int64_t& outLeadY) -> bool
+    {
+        const auto lookupStart = [&](uint32_t lookupFid) -> bool
+        {
+            if (!cameraTracker_.findSimulationStart(lookupFid, outUs, &outMx, &outMy, &outHasM, &outSeq, &outTrvX,
+                                                    &outTrvY))
+                return false;
+            outLeadX = 0;
+            outLeadY = 0;
+            if (outHasM)
+            {
+                std::scoped_lock simLock(simLeadMutex_);
+                const SimLeadEntry& le = simLeadRing_[lookupFid % CameraTracker::kSimStartRingSize];
+                if (le.valid && le.frameId == lookupFid)
+                {
+                    outLeadX = le.leadX;
+                    outLeadY = le.leadY;
+                }
+            }
+            return true;
+        };
+
+        const auto lookupEnd = [&](uint32_t lookupFid) -> bool
+        {
+            if (!cameraTracker_.findSimulationEnd(lookupFid, outUs, &outMx, &outMy, &outHasM, &outSeq, &outTrvX,
+                                                  &outTrvY))
+                return false;
+            outLeadX = 0;
+            outLeadY = 0;
+            if (outHasM)
+            {
+                std::scoped_lock simLock(simLeadMutex_);
+                const SimLeadEntry& le = simEndLeadRing_[lookupFid % CameraTracker::kSimStartRingSize];
+                if (le.valid && le.frameId == lookupFid)
+                {
+                    outLeadX = le.leadX;
+                    outLeadY = le.leadY;
+                }
+            }
+            return true;
+        };
+
+        if (activeInputPhase == InputAnchorPhase::SimEnd)
+            return lookupEnd(fid) || lookupStart(fid);
+        if (activeInputPhase == InputAnchorPhase::PrevSimStart)
+            return (fid > 0u && lookupStart(fid - 1u)) || lookupStart(fid);
+        return lookupStart(fid);
+    };
+
     if (useUniversalPath)
     {
         const UpscalerFrameState& fs = upscalerFrameRing_[upscalerFrameSlot];
@@ -1330,9 +1575,11 @@ bool FrameWarpEngine::onBeforePresent(ID3D12CommandQueue* queue, ID3D12Resource*
         uint64_t simSeq = 0;
         uint64_t simTrvX = 0;
         uint64_t simTrvY = 0;
+        int64_t simLeadX = 0;
+        int64_t simLeadY = 0;
         bool simHasM = false;
-        if (cameraTracker_.findSimulationStart(anchorCam.frameId, simUs, &simMx, &simMy, &simHasM, &simSeq, &simTrvX,
-                                               &simTrvY))
+        if (findStreamlineAnchor(anchorCam.frameId, simUs, simMx, simMy, simHasM, simSeq, simTrvX, simTrvY, simLeadX,
+                                 simLeadY))
         {
             anchorMouseUs = simUs;
             if (simHasM)
@@ -1342,14 +1589,9 @@ bool FrameWarpEngine::onBeforePresent(ID3D12CommandQueue* queue, ID3D12Resource*
                 anchorMouseSeq = simSeq;
                 anchorTravelX = simTrvX;
                 anchorTravelY = simTrvY;
+                anchorLeadX = simLeadX;
+                anchorLeadY = simLeadY;
                 haveAnchorMouse = true;
-                std::scoped_lock simLock(simLeadMutex_);
-                const SimLeadEntry& le = simLeadRing_[anchorCam.frameId % CameraTracker::kSimStartRingSize];
-                if (le.valid && le.frameId == anchorCam.frameId)
-                {
-                    anchorLeadX = le.leadX;
-                    anchorLeadY = le.leadY;
-                }
             }
         }
     }
@@ -1367,9 +1609,13 @@ bool FrameWarpEngine::onBeforePresent(ID3D12CommandQueue* queue, ID3D12Resource*
             int64_t prevMx = 0;
             int64_t prevMy = 0;
             uint64_t prevSeq = 0;
+            uint64_t prevTrvX = 0;
+            uint64_t prevTrvY = 0;
+            int64_t prevLeadX = 0;
+            int64_t prevLeadY = 0;
             bool prevHasM = false;
-            if (cameraTracker_.findSimulationStart(targetFrameId - 1u, prevSimUs, &prevMx, &prevMy, &prevHasM,
-                                                   &prevSeq) &&
+            if (findStreamlineAnchor(targetFrameId - 1u, prevSimUs, prevMx, prevMy, prevHasM, prevSeq, prevTrvX,
+                                     prevTrvY, prevLeadX, prevLeadY) &&
                 prevHasM && prevSeq <= anchorMouseSeq && prevSimUs <= anchorMouseUs)
             {
                 floorSeq = prevSeq;

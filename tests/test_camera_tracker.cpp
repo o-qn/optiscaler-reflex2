@@ -2423,6 +2423,316 @@ bool testSoftCapMonotonicityAndPivotSpikeRejection()
     return true;
 }
 
+bool testSimulationEndRingAndDuplicates()
+{
+    CameraTracker tracker;
+    // Before any SimulationEnd marker is recorded, default phase is SimStart (unlocked).
+    if (tracker.detectedInputAnchorPhase() != InputAnchorPhase::SimStart || tracker.isInputAnchorPhaseLocked())
+    {
+        std::fprintf(stderr, "initial inputAnchorPhase should be unlocked SimStart\n");
+        return false;
+    }
+
+    // Zero timestamp is ignored and does not mark SimEnd observed.
+    tracker.recordSimulationEnd(10, 0, 5, 5, true, 1, 5, 5);
+    uint64_t ts = 0;
+    if (tracker.findSimulationEnd(10, ts) || tracker.detectedInputAnchorPhase() != InputAnchorPhase::SimStart)
+    {
+        std::fprintf(stderr, "zero-timestamp recordSimulationEnd should be ignored\n");
+        return false;
+    }
+
+    // Record valid SimulationEnd: default unlocked phase switches to SimEnd immediately.
+    tracker.recordSimulationEnd(42, 200000, 120, -35, true, 88, 300, 90);
+    // Duplicate frameId must NOT overwrite first capture.
+    tracker.recordSimulationEnd(42, 205000, 999, 999, true, 99, 999, 999);
+    tracker.recordSimulationEnd(43, 216667, 130, -30, true, 92, 310, 95);
+
+    if (tracker.detectedInputAnchorPhase() != InputAnchorPhase::SimEnd || tracker.isInputAnchorPhaseLocked())
+    {
+        std::fprintf(stderr, "unlocked phase should default to SimEnd once SimEnd is recorded\n");
+        return false;
+    }
+
+    int64_t mx = 0;
+    int64_t my = 0;
+    bool hasMouse = false;
+    uint64_t seq = 0;
+    uint64_t trvX = 0;
+    uint64_t trvY = 0;
+    if (!tracker.findSimulationEnd(42, ts, &mx, &my, &hasMouse, &seq, &trvX, &trvY) || ts != 200000 || mx != 120 ||
+        my != -35 || !hasMouse || seq != 88 || trvX != 300 || trvY != 90)
+    {
+        std::fprintf(stderr, "findSimulationEnd(42) mismatch or duplicate overwrite occurred\n");
+        return false;
+    }
+    if (tracker.findSimulationEnd(999, ts))
+    {
+        std::fprintf(stderr, "findSimulationEnd(999) unexpectedly succeeded\n");
+        return false;
+    }
+
+    // reset() clears simEnd ring and returns phase to unlocked SimStart.
+    tracker.reset();
+    if (tracker.findSimulationEnd(42, ts) || tracker.detectedInputAnchorPhase() != InputAnchorPhase::SimStart ||
+        tracker.isInputAnchorPhaseLocked())
+    {
+        std::fprintf(stderr, "reset() did not clear SimulationEnd state\n");
+        return false;
+    }
+    return true;
+}
+
+bool testInputPhaseDetectorPatternsAndHysteresis()
+{
+    constexpr float kSens = 0.08f;
+
+    // 1. Pattern A: game polls input between SimStart and SimEnd (start/stop & micro-moves).
+    //    Includes stop frames where dCam == 0, dEnd == 0, while dStart != 0 (zero-lag discrimination).
+    {
+        CameraTracker tracker;
+        const int32_t preStart[] = { 0, 2, 0, 0, 3, 0, 0, 1, 0, 0, 2, 0, 0, 3, 0, 0 };
+        const int32_t midSim[] = { 6, 0, -5, 0, 7, 0, -6, 0, 5, 0, -4, 0, 6, 0, -5, 0 };
+        int32_t prevStart = 0;
+        int32_t prevMid = 0;
+        for (size_t i = 0; i < 16; ++i)
+        {
+            // Mouse delta consumed by frame i is preStart[i] + midSim[i] == dEnd.
+            // Delta between SimStart(i-1) and SimStart(i) is prevMid + preStart[i] == dStart.
+            const int32_t dEnd = preStart[i] + midSim[i];
+            const int32_t dStart = prevMid + preStart[i];
+            const int32_t dPrev = prevStart;
+            const float yawDeg = static_cast<float>(dEnd) * kSens;
+            tracker.observeInputPhaseSample(yawDeg, 0.0f, dStart, 0, true, dEnd, 0, true, dPrev, 0, i >= 1);
+            prevStart = dStart;
+            prevMid = midSim[i];
+        }
+
+        float cStart = 0.0f;
+        float cEnd = 0.0f;
+        float cPrev = 0.0f;
+        tracker.inputPhaseCorrelations(cStart, cEnd, cPrev);
+        if (!tracker.isInputAnchorPhaseLocked() || tracker.detectedInputAnchorPhase() != InputAnchorPhase::SimEnd ||
+            cEnd < 0.98f || cStart > 0.70f)
+        {
+            std::fprintf(stderr, "Pattern A (SimEnd) failed: locked=%d phase=%d corr=(%.3f, %.3f, %.3f)\n",
+                         tracker.isInputAnchorPhaseLocked() ? 1 : 0,
+                         static_cast<int>(tracker.detectedInputAnchorPhase()), cStart, cEnd, cPrev);
+            return false;
+        }
+    }
+
+    // 1b. Pure start/stop micro-taps: verify denominator sum(dM^2) penalizes non-zero wrong candidate on still frames.
+    {
+        CameraTracker tracker;
+        for (int i = 0; i < 10; ++i)
+        {
+            // Start frame: camera moves +0.4 deg, dEnd = +5, dStart = 0, dPrev = 0
+            tracker.observeInputPhaseSample(0.4f, 0.0f, 0, 0, true, 5, 0, true, 0, 0, true);
+            // Stop frame: camera still (0.0 deg), dEnd = 0, dStart = +5, dPrev = 0
+            tracker.observeInputPhaseSample(0.0f, 0.0f, 5, 0, true, 0, 0, true, 0, 0, true);
+        }
+        float cStart = 0.0f;
+        float cEnd = 0.0f;
+        float cPrev = 0.0f;
+        tracker.inputPhaseCorrelations(cStart, cEnd, cPrev);
+        if (!tracker.isInputAnchorPhaseLocked() || tracker.detectedInputAnchorPhase() != InputAnchorPhase::SimEnd ||
+            cEnd < 0.99f || cStart > 0.05f)
+        {
+            std::fprintf(stderr, "Start/stop discrimination failed: locked=%d phase=%d corr=(%.3f, %.3f, %.3f)\n",
+                         tracker.isInputAnchorPhaseLocked() ? 1 : 0,
+                         static_cast<int>(tracker.detectedInputAnchorPhase()), cStart, cEnd, cPrev);
+            return false;
+        }
+    }
+
+    // 2. Pattern B: game polls before SimStart so SimEnd == SimStart on every frame.
+    //    No crash, no false switch away from SimEnd (which equals SimStart), and correlations tie near 1.0.
+    {
+        CameraTracker tracker;
+        const int32_t seq[] = { 10, 0, -8, 12, 0, -6, 9, 0, -10, 8, 0, -7, 11, 0 };
+        int32_t prev = 0;
+        for (size_t i = 0; i < 14; ++i)
+        {
+            const int32_t d = seq[i];
+            const float yawDeg = static_cast<float>(d) * kSens;
+            tracker.observeInputPhaseSample(yawDeg, 0.0f, d, 0, true, d, 0, true, prev, 0, i >= 1);
+            prev = d;
+        }
+        float cStart = 0.0f;
+        float cEnd = 0.0f;
+        float cPrev = 0.0f;
+        tracker.inputPhaseCorrelations(cStart, cEnd, cPrev);
+        if (tracker.isInputAnchorPhaseLocked() || tracker.detectedInputAnchorPhase() != InputAnchorPhase::SimEnd ||
+            std::fabs(cStart - cEnd) > 1e-4f || cEnd < 0.98f)
+        {
+            std::fprintf(stderr, "Pattern B (SimEnd==SimStart) failed: locked=%d phase=%d corr=(%.3f, %.3f, %.3f)\n",
+                         tracker.isInputAnchorPhaseLocked() ? 1 : 0,
+                         static_cast<int>(tracker.detectedInputAnchorPhase()), cStart, cEnd, cPrev);
+            return false;
+        }
+    }
+
+    // 3. Pattern C: 1-frame buffered engine where camera matches SimStart (while SimEnd has next-frame input).
+    {
+        CameraTracker tracker;
+        const int32_t preStart[] = { 4, 0, -5, 2, 0, 6, -4, 0, 5, -3, 0, 4, -6, 0 };
+        const int32_t midSim[] = { 8, -7, 0, 9, -6, 0, 7, -8, 0, 6, -5, 0, 8, -4 };
+        int32_t prevStart = 0;
+        int32_t prevMid = 0;
+        for (size_t i = 0; i < 14; ++i)
+        {
+            const int32_t dStart = prevMid + preStart[i];
+            const int32_t dEnd = preStart[i] + midSim[i];
+            const int32_t dPrev = prevStart;
+            const float yawDeg = static_cast<float>(dStart) * kSens;
+            tracker.observeInputPhaseSample(yawDeg, 0.0f, dStart, 0, true, dEnd, 0, true, dPrev, 0, i >= 1);
+            prevStart = dStart;
+            prevMid = midSim[i];
+        }
+        float cStart = 0.0f;
+        float cEnd = 0.0f;
+        float cPrev = 0.0f;
+        tracker.inputPhaseCorrelations(cStart, cEnd, cPrev);
+        if (!tracker.isInputAnchorPhaseLocked() || tracker.detectedInputAnchorPhase() != InputAnchorPhase::SimStart ||
+            cStart < 0.98f || cEnd > 0.75f)
+        {
+            std::fprintf(stderr, "Pattern C (SimStart) failed: locked=%d phase=%d corr=(%.3f, %.3f, %.3f)\n",
+                         tracker.isInputAnchorPhaseLocked() ? 1 : 0,
+                         static_cast<int>(tracker.detectedInputAnchorPhase()), cStart, cEnd, cPrev);
+            return false;
+        }
+    }
+
+    // 4. 2-frame buffered engine: PrevSimStart wins.
+    {
+        CameraTracker tracker;
+        const int32_t startSeq[] = { 12, 0, -10, 8, 0, 14, -9, 0, 11, -12, 0, 9, -8, 0, 10, -7 };
+        const int32_t endSeq[] = { 6, 6, -5, -5, 4, 10, -4, -5, 6, -7, 0, 5, -4, -4, 5, -2 };
+        int32_t prevStart = 0;
+        for (size_t i = 0; i < 16; ++i)
+        {
+            const int32_t dStart = startSeq[i];
+            const int32_t dEnd = endSeq[i];
+            const int32_t dPrev = prevStart;
+            const float yawDeg = static_cast<float>(dPrev) * kSens;
+            tracker.observeInputPhaseSample(yawDeg, 0.0f, dStart, 0, true, dEnd, 0, true, dPrev, 0, i >= 1);
+            prevStart = dStart;
+        }
+        float cStart = 0.0f;
+        float cEnd = 0.0f;
+        float cPrev = 0.0f;
+        tracker.inputPhaseCorrelations(cStart, cEnd, cPrev);
+        if (!tracker.isInputAnchorPhaseLocked() ||
+            tracker.detectedInputAnchorPhase() != InputAnchorPhase::PrevSimStart || cPrev < 0.98f || cStart > 0.65f)
+        {
+            std::fprintf(stderr, "PrevSimStart test failed: locked=%d phase=%d corr=(%.3f, %.3f, %.3f)\n",
+                         tracker.isInputAnchorPhaseLocked() ? 1 : 0,
+                         static_cast<int>(tracker.detectedInputAnchorPhase()), cStart, cEnd, cPrev);
+            return false;
+        }
+    }
+
+    // 5. Inverted and non-inverted pitch Y: scale-invariant & sign-invariant per axis.
+    for (float pitchSign : { -1.0f, +1.0f })
+    {
+        CameraTracker tracker;
+        const int32_t endY[] = { 8, 0, -9, 0, 7, 0, -6, 0, 10, 0, -8, 0 };
+        const int32_t startY[] = { 0, 8, 0, -9, 0, 7, 0, -6, 0, 10, 0, -8 };
+        for (size_t i = 0; i < 12; ++i)
+        {
+            const float pitchDeg = pitchSign * static_cast<float>(endY[i]) * kSens;
+            tracker.observeInputPhaseSample(0.0f, pitchDeg, 0, startY[i], true, 0, endY[i], true, 0, 0, false);
+        }
+        float cStart = 0.0f;
+        float cEnd = 0.0f;
+        float cPrev = 0.0f;
+        tracker.inputPhaseCorrelations(cStart, cEnd, cPrev);
+        if (!tracker.isInputAnchorPhaseLocked() || tracker.detectedInputAnchorPhase() != InputAnchorPhase::SimEnd ||
+            cEnd < 0.98f || cStart > 0.15f)
+        {
+            std::fprintf(stderr, "Pitch sign %.0f test failed: locked=%d phase=%d corr=(%.3f, %.3f, %.3f)\n", pitchSign,
+                         tracker.isInputAnchorPhaseLocked() ? 1 : 0,
+                         static_cast<int>(tracker.detectedInputAnchorPhase()), cStart, cEnd, cPrev);
+            return false;
+        }
+    }
+
+    // 6. Hysteresis against isolated noise after lock, followed by clean switch on sustained phase change.
+    {
+        CameraTracker tracker;
+        // Lock cleanly to SimEnd with 12 differentiating frames.
+        for (int i = 0; i < 6; ++i)
+        {
+            tracker.observeInputPhaseSample(0.8f, 0.0f, 0, 0, true, 10, 0, true, 0, 0, true);
+            tracker.observeInputPhaseSample(0.0f, 0.0f, 10, 0, true, 0, 0, true, 0, 0, true);
+        }
+        if (!tracker.isInputAnchorPhaseLocked() || tracker.detectedInputAnchorPhase() != InputAnchorPhase::SimEnd)
+        {
+            std::fprintf(stderr, "hysteresis setup failed to lock SimEnd\n");
+            return false;
+        }
+
+        // Inject 6 isolated noisy frames favoring SimStart: must NOT thrash away from SimEnd.
+        for (int i = 0; i < 3; ++i)
+        {
+            tracker.observeInputPhaseSample(0.8f, 0.0f, 10, 0, true, 0, 0, true, 0, 0, true);
+            tracker.observeInputPhaseSample(0.0f, 0.0f, 0, 0, true, 10, 0, true, 0, 0, true);
+        }
+        if (tracker.detectedInputAnchorPhase() != InputAnchorPhase::SimEnd)
+        {
+            std::fprintf(stderr, "isolated noise caused premature phase switch\n");
+            return false;
+        }
+
+        // Sustained phase change (>= 40 frames of SimStart matching): must switch cleanly to SimStart.
+        for (int i = 0; i < 20; ++i)
+        {
+            tracker.observeInputPhaseSample(0.8f, 0.0f, 10, 0, true, 0, 0, true, 0, 0, true);
+            tracker.observeInputPhaseSample(0.0f, 0.0f, 0, 0, true, 10, 0, true, 0, 0, true);
+        }
+        if (tracker.detectedInputAnchorPhase() != InputAnchorPhase::SimStart)
+        {
+            std::fprintf(stderr, "sustained phase change failed to switch to SimStart\n");
+            return false;
+        }
+    }
+
+    // 7. extractCameraDeltaDeg rejects FOV zoom transitions & >100 ms hitches, and extracts accurate angles.
+    {
+        CameraTracker tracker;
+        CameraConstants c0 = makeCam(1, 0.0f, 0.0f);
+        c0.timestampUs = 100000;
+        CameraConstants c1 = makeCam(2, 3.0f, -1.5f);
+        c1.timestampUs = 116000;
+        float yawDeg = 0.0f;
+        float pitchDeg = 0.0f;
+        if (!tracker.extractCameraDeltaDeg(c0, c1, yawDeg, pitchDeg) || std::fabs(yawDeg - 3.0f) > 0.05f ||
+            std::fabs(pitchDeg - (-1.5f)) > 0.05f)
+        {
+            std::fprintf(stderr, "extractCameraDeltaDeg normal turn mismatch: yaw=%.3f pitch=%.3f\n", yawDeg, pitchDeg);
+            return false;
+        }
+
+        CameraConstants cZoom = c1;
+        cZoom.fovYRad = math::degToRad(50.0f);
+        if (tracker.extractCameraDeltaDeg(c0, cZoom, yawDeg, pitchDeg))
+        {
+            std::fprintf(stderr, "extractCameraDeltaDeg should reject FOV zoom transitions\n");
+            return false;
+        }
+
+        CameraConstants cHitch = c1;
+        cHitch.timestampUs = 250000;
+        if (tracker.extractCameraDeltaDeg(c0, cHitch, yawDeg, pitchDeg))
+        {
+            std::fprintf(stderr, "extractCameraDeltaDeg should reject >100 ms hitches\n");
+            return false;
+        }
+    }
+    return true;
+}
+
 } // namespace
 
 int main()
@@ -2486,6 +2796,10 @@ int main()
     if (!testComputeTargetCameraRightHanded())
         return 1;
     if (!testSoftCapMonotonicityAndPivotSpikeRejection())
+        return 1;
+    if (!testSimulationEndRingAndDuplicates())
+        return 1;
+    if (!testInputPhaseDetectorPatternsAndHysteresis())
         return 1;
     std::printf("test_camera_tracker: all tests passed\n");
     return 0;

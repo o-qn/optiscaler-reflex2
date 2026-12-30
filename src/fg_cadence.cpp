@@ -54,6 +54,7 @@ void FgWarpGateSmoother::reset()
     trustScale_ = 0.0f;
     capScale_ = 1.0f;
     ageScale_ = 1.0f;
+    smoothedAgeMs_ = 0.0f;
     lastScale_ = 1.0f;
 }
 
@@ -67,12 +68,20 @@ FgWarpGateResult FgWarpGateSmoother::evaluate(const FgWarpGateInput& input)
         trustScale_ = axesReady ? 1.0f : 0.0f;
         capScale_ = 1.0f;
         ageScale_ = 1.0f;
+        smoothedAgeMs_ = 0.0f;
         lastScale_ = 1.0f;
         return res;
     }
 
+    const float safeAge = (std::isfinite(input.anchorAgeMs) && input.anchorAgeMs > 0.0f) ? input.anchorAgeMs : 0.0f;
+
     if (!input.liveMouse)
     {
+        if (!fgInitialized_)
+        {
+            smoothedAgeMs_ = safeAge;
+            ageScale_ = computeFgAnchorAgeScale(smoothedAgeMs_);
+        }
         fgInitialized_ = true;
         trustScale_ = 0.0f;
         lastScale_ = 0.0f;
@@ -94,7 +103,8 @@ FgWarpGateResult FgWarpGateSmoother::evaluate(const FgWarpGateInput& input)
         fgInitialized_ = true;
         trustScale_ = axesReady ? 1.0f : 0.0f;
         capScale_ = 1.0f;
-        ageScale_ = computeFgAnchorAgeScale(input.anchorAgeMs);
+        smoothedAgeMs_ = safeAge;
+        ageScale_ = computeFgAnchorAgeScale(smoothedAgeMs_);
     }
     else
     {
@@ -102,6 +112,9 @@ FgWarpGateResult FgWarpGateSmoother::evaluate(const FgWarpGateInput& input)
             trustScale_ = std::min(1.0f, trustScale_ + rampStep);
         else
             trustScale_ = std::max(0.0f, trustScale_ - rampStep);
+
+        const float ageAlpha = 1.0f / (4.0f * mult);
+        smoothedAgeMs_ += ageAlpha * (safeAge - smoothedAgeMs_);
     }
 
     // Keep capScale_ at 1.0: monotonic soft-knee saturation in CameraTracker bounds edge
@@ -110,9 +123,9 @@ FgWarpGateResult FgWarpGateSmoother::evaluate(const FgWarpGateInput& input)
     (void) input.maxAngleDeg;
     capScale_ = 1.0f;
 
-    const float targetAgeScale = computeFgAnchorAgeScale(input.anchorAgeMs);
+    const float targetAgeScale = computeFgAnchorAgeScale(smoothedAgeMs_);
     if (targetAgeScale < ageScale_)
-        ageScale_ = targetAgeScale;
+        ageScale_ = std::max(targetAgeScale, ageScale_ - rampStep);
     else
         ageScale_ = std::min(targetAgeScale, ageScale_ + rampStep);
 

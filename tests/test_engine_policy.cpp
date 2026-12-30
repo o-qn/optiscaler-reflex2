@@ -388,12 +388,21 @@ void testSnapshotInFlightGuardAndVersion()
 
     CHECK(kVersionMajor == 0u);
     CHECK(kVersionMinor == 7u);
-    CHECK(kVersionPatch == 1u);
-    CHECK(std::strcmp(kVersionString, "0.7.1") == 0);
+    CHECK(kVersionPatch == 2u);
+    CHECK(std::strcmp(kVersionString, "0.7.2") == 0);
+
+    CHECK(std::strcmp(inputAnchorPhaseName(InputAnchorPhase::SimStart), "simStart") == 0);
+    CHECK(std::strcmp(inputAnchorPhaseName(InputAnchorPhase::SimEnd), "simEnd") == 0);
+    CHECK(std::strcmp(inputAnchorPhaseName(InputAnchorPhase::PrevSimStart), "prevSimStart") == 0);
 
     WarpStatus st {};
     CHECK(std::fabs(st.fgWarpScale - 1.0f) < 1e-6f);
     CHECK(std::fabs(st.fgEffectiveMultiplier - 1.0f) < 1e-6f);
+    CHECK(st.inputAnchorPhase == InputAnchorPhase::SimStart);
+    CHECK(!st.inputAnchorPhaseLocked);
+    CHECK(std::fabs(st.inputPhaseCorrStart) < 1e-6f);
+    CHECK(std::fabs(st.inputPhaseCorrEnd) < 1e-6f);
+    CHECK(std::fabs(st.inputPhaseCorrPrevStart) < 1e-6f);
 }
 
 void testTemporalHudRightHandedProjection()

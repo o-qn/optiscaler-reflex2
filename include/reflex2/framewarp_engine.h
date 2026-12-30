@@ -78,6 +78,7 @@ class FrameWarpEngine
 
     // Called from Streamline slReflexSetMarker / slPCLSetMarker hooks.
     void onSimulationStart(uint32_t frameId);
+    void onSimulationEnd(uint32_t frameId);
     void onPresentStart(uint32_t frameId);
 
     // Called when a non-WM_INPUT API (e.g. DirectInput8 GetDeviceState/GetDeviceData)
@@ -316,6 +317,12 @@ class FrameWarpEngine
     };
     mutable std::mutex simLeadMutex_;
     SimLeadEntry simLeadRing_[CameraTracker::kSimStartRingSize] {};
+    SimLeadEntry simEndLeadRing_[CameraTracker::kSimStartRingSize] {};
+
+    bool loggedInputPhaseLock_ = false;
+    InputAnchorPhase lastLoggedInputPhase_ = InputAnchorPhase::SimStart;
+    uint32_t lastPhaseObservedFrameId_ = 0;
+    bool hasLastPhaseObservedFrameId_ = false;
 
     CameraConstants prevCalibCam_ {};
     bool hasPrevCalibCam_ = false;
