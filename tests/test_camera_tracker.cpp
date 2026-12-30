@@ -1,4 +1,5 @@
 #include "reflex2/camera_tracker.h"
+#include "reflex2/engine_policy.h"
 #include "reflex2/math.h"
 
 #include <cmath>
@@ -2733,6 +2734,274 @@ bool testInputPhaseDetectorPatternsAndHysteresis()
     return true;
 }
 
+bool testAnchorPreservesSmallSourceDiff()
+{
+    CameraTracker tracker;
+    WarpConfig cfg {};
+    cfg.autoSensitivity = false;
+    cfg.sensitivityYawDegPerCount = 0.05f;
+    cfg.sensitivityPitchDegPerCount = 0.05f;
+    cfg.latencyReduction = 1.0f;
+    cfg.maxAngleDeg = 20.0f;
+    cfg.fovScaledMaxAngle = false;
+
+    const CameraConstants anchor = makeCam(100, 0.0f, 0.0f);
+    CameraConstants target {};
+    float yawOut = 0.0f;
+    float pitchOut = 0.0f;
+    WarpPauseReason pause = WarpPauseReason::None;
+
+    // R1: Interpolated FG renderedFrom differing by 0.05, 0.10, and 0.20 deg all have dot > 0.99999f,
+    // yet MUST preserve sDiff (-deltaDeg) instead of taking the same-basis fast path.
+    for (float deltaDeg : { 0.05f, 0.10f, 0.20f })
+    {
+        const CameraConstants renderedFrom = makeCam(100, deltaDeg, 0.0f);
+        const float dotFwd = math::vec3Dot(math::vec3Normalize(renderedFrom.fwd), math::vec3Normalize(anchor.fwd));
+        const float dotRight =
+            math::vec3Dot(math::vec3Normalize(renderedFrom.right), math::vec3Normalize(anchor.right));
+        if (dotFwd <= 0.99999f || dotRight <= 0.99999f)
+        {
+            std::fprintf(stderr, "R1 test setup expected dot > 0.99999 at %.2f deg (fwd=%.7f right=%.7f)\n", deltaDeg,
+                         dotFwd, dotRight);
+            return false;
+        }
+        if (!tracker.computeTargetCameraFromAnchor(renderedFrom, anchor, 0, 0, cfg, target, yawOut, pitchOut, pause) ||
+            pause != WarpPauseReason::None || std::fabs(yawOut - (-deltaDeg)) > 1e-3f)
+        {
+            std::fprintf(stderr, "R1 sDiff dropped at %.2f deg: yawOut=%.5f expected=%.5f pause=%d\n", deltaDeg, yawOut,
+                         -deltaDeg, static_cast<int>(pause));
+            return false;
+        }
+    }
+
+    // Identical renderedFrom == anchorCam still follows the fast path cleanly.
+    CameraConstants fastTarget {};
+    float fastYaw = 0.0f;
+    float fastPitch = 0.0f;
+    WarpPauseReason fastPause = WarpPauseReason::None;
+    if (!tracker.computeTargetCameraFromAnchor(anchor, anchor, 20, 0, cfg, target, yawOut, pitchOut, pause) ||
+        !tracker.computeTargetCamera(anchor, 20, 0, cfg, fastTarget, fastYaw, fastPitch, fastPause) ||
+        std::fabs(yawOut - fastYaw) > 1e-5f || std::fabs(yawOut - 1.0f) > 1e-4f)
+    {
+        std::fprintf(stderr, "R1 same-basis fast path mismatch: anchorYaw=%.5f directYaw=%.5f\n", yawOut, fastYaw);
+        return false;
+    }
+    return true;
+}
+
+bool testSoftCapPerAxisDecouplingAndNarrowFovCap()
+{
+    // 1. R3: narrow TLOU2 FOV (73 deg hFOV, 1.274 rad vFOV) under FG avoids double-scaling via
+    // buildEffectiveWarpConfig.
+    CameraConstants narrowCam = math::buildViewSpaceCamera(1u, 1.274f, 1.0f, 0.1f, 1000.0f, true);
+    narrowCam.viewToClip.m[0] = 1.0f / std::tan(math::degToRad(73.0f) * 0.5f);
+    narrowCam.viewToClip.m[5] = 1.0f / std::tan(1.274f * 0.5f);
+    const float expectedEdgeCap =
+        (std::min) (math::edgeBudgetAngleDeg(1.0f / std::fabs(narrowCam.viewToClip.m[0]), 0.06f),
+                    math::edgeBudgetAngleDeg(1.0f / std::fabs(narrowCam.viewToClip.m[5]), 0.06f));
+
+    WarpConfig baseCfg {};
+    baseCfg.maxAngleDeg = 20.0f;
+    baseCfg.fovScaledMaxAngle = true;
+    const WarpConfig effCfg = buildEffectiveWarpConfig(baseCfg, narrowCam, true, 1.0f);
+    if (effCfg.fovScaledMaxAngle ||
+        std::fabs(CameraTracker::effectiveMaxAngleDeg(narrowCam, effCfg, 1.0f) - expectedEdgeCap) > 1e-4f)
+    {
+        std::fprintf(stderr, "R3 narrow FOV double-scaling check failed: eff=%.4f expected=%.4f fovScaled=%d\n",
+                     CameraTracker::effectiveMaxAngleDeg(narrowCam, effCfg, 1.0f), expectedEdgeCap,
+                     effCfg.fovScaledMaxAngle ? 1 : 0);
+        return false;
+    }
+
+    // 2. R3: Per-axis softCap decoupling matching Cyberpunk pIdx 8019-8022:
+    //    fixed yaw -1.17 deg (< 0.70 * 2.954 deg) with growing pitch (-3.2 -> -5.1 deg)
+    //    must keep outYawDeg == -1.17 deg with zero pull-back in both computeTargetCamera and
+    //    computeTargetCameraFromAnchor.
+    CameraTracker tracker;
+    WarpConfig capCfg {};
+    capCfg.autoSensitivity = false;
+    capCfg.sensitivityYawDegPerCount = 0.01f;
+    capCfg.sensitivityPitchDegPerCount = 0.01f;
+    capCfg.invertY = false;
+    capCfg.latencyReduction = 1.0f;
+    capCfg.maxAngleDeg = 2.954f;
+    capCfg.fovScaledMaxAngle = false;
+
+    const CameraConstants anchor = makeCam(10, 0.0f, 0.0f);
+    const CameraConstants renderedFrom = makeCam(10, 0.20f, 0.0f);
+    CameraConstants target {};
+    float yawOut = 0.0f;
+    float pitchOut = 0.0f;
+    WarpPauseReason pause = WarpPauseReason::None;
+
+    const int32_t pitchCounts[] = { 320, 420, 490, 510 }; // -3.20, -4.20, -4.90, -5.10 deg
+    float prevPitchOut = 0.0f;
+    for (int32_t dy : pitchCounts)
+    {
+        if (!tracker.computeTargetCamera(anchor, -117, dy, capCfg, target, yawOut, pitchOut, pause) ||
+            std::fabs(yawOut - (-1.17f)) > 1e-4f || pitchOut > prevPitchOut + 1e-5f ||
+            pitchOut < -capCfg.maxAngleDeg - 1e-5f)
+        {
+            std::fprintf(stderr, "R3 direct per-axis softCap coupling at dy=%d: yaw=%.4f pitch=%.4f\n", dy, yawOut,
+                         pitchOut);
+            return false;
+        }
+
+        // Anchor target yaw = -0.97 deg relative to anchor(0) -> -1.17 deg relative to renderedFrom(+0.20 deg).
+        float ancYawOut = 0.0f;
+        float ancPitchOut = 0.0f;
+        if (!tracker.computeTargetCameraFromAnchor(renderedFrom, anchor, -97, dy, capCfg, target, ancYawOut,
+                                                   ancPitchOut, pause) ||
+            std::fabs(ancYawOut - (-1.17f)) > 1e-3f || ancPitchOut > prevPitchOut + 1e-4f ||
+            ancPitchOut < -capCfg.maxAngleDeg - 1e-5f)
+        {
+            std::fprintf(stderr, "R3 anchor per-axis softCap coupling at dy=%d: yaw=%.4f pitch=%.4f\n", dy, ancYawOut,
+                         ancPitchOut);
+            return false;
+        }
+        prevPitchOut = pitchOut;
+    }
+    return true;
+}
+
+bool testInputPhasePrevMidAndPrev2AndTransition()
+{
+    constexpr float kSens = 0.08f;
+
+    // 1. R4: PrevMidSimStart (~1.5-frame lag) locks cleanly even when PrevSimStart correlation is ~0.99
+    //    and PrevMidSimStart is ~0.998.
+    {
+        CameraTracker tracker;
+        const int32_t seq[] = { 4, 8, 12, 16, 20, 22, 20, 16, 12, 8, 4, 0, -4, -8, -12, -16, -20, -22, -20, -16 };
+        for (size_t i = 2; i < sizeof(seq) / sizeof(seq[0]); ++i)
+        {
+            const int32_t dStart = seq[i];
+            const int32_t dEnd = dStart + ((i % 2 == 0) ? 2 : -2);
+            const int32_t dPrev = seq[i - 1];
+            const int32_t dPrev2 = seq[i - 2];
+            const float jitterDeg = (i % 2 == 0) ? 0.04f : -0.04f;
+            const float yawDeg = 0.5f * static_cast<float>(dPrev + dPrev2) * kSens + jitterDeg;
+            tracker.observeInputPhaseSample(yawDeg, 0.0f, dStart, 0, true, dEnd, 0, true, dPrev, 0, true, dPrev2, 0,
+                                            true);
+        }
+        float cStart = 0.0f, cEnd = 0.0f, cPrev = 0.0f, cPrevMid = 0.0f, cPrev2 = 0.0f;
+        tracker.inputPhaseCorrelations(cStart, cEnd, cPrev, cPrevMid, cPrev2);
+        if (!tracker.isInputAnchorPhaseLocked() ||
+            tracker.detectedInputAnchorPhase() != InputAnchorPhase::PrevMidSimStart || cPrevMid < 0.995f ||
+            cPrev < 0.97f)
+        {
+            std::fprintf(stderr,
+                         "R4 PrevMidSimStart lock failed: locked=%d phase=%d corr=(%.4f, %.4f, %.4f, %.4f, %.4f)\n",
+                         tracker.isInputAnchorPhaseLocked() ? 1 : 0,
+                         static_cast<int>(tracker.detectedInputAnchorPhase()), cStart, cEnd, cPrev, cPrevMid, cPrev2);
+            return false;
+        }
+    }
+
+    // 2. R4: Prev2SimStart (fid - 2 lag) locks cleanly.
+    {
+        CameraTracker tracker;
+        const int32_t seq[] = { 12, -10, 14, -8, 16, -12, 10, -14, 12, -8, 16, -10, 14, -12, 10, -16, 12, -10 };
+        for (size_t i = 2; i < sizeof(seq) / sizeof(seq[0]); ++i)
+        {
+            const int32_t dStart = seq[i];
+            const int32_t dEnd = dStart + ((i % 2 == 0) ? 3 : -3);
+            const int32_t dPrev = seq[i - 1];
+            const int32_t dPrev2 = seq[i - 2];
+            const float yawDeg = static_cast<float>(dPrev2) * kSens;
+            tracker.observeInputPhaseSample(yawDeg, 0.0f, dStart, 0, true, dEnd, 0, true, dPrev, 0, true, dPrev2, 0,
+                                            true);
+        }
+        float cStart = 0.0f, cEnd = 0.0f, cPrev = 0.0f, cPrevMid = 0.0f, cPrev2 = 0.0f;
+        tracker.inputPhaseCorrelations(cStart, cEnd, cPrev, cPrevMid, cPrev2);
+        if (!tracker.isInputAnchorPhaseLocked() ||
+            tracker.detectedInputAnchorPhase() != InputAnchorPhase::Prev2SimStart || cPrev2 < 0.99f)
+        {
+            std::fprintf(stderr,
+                         "R4 Prev2SimStart lock failed: locked=%d phase=%d corr=(%.4f, %.4f, %.4f, %.4f, %.4f)\n",
+                         tracker.isInputAnchorPhaseLocked() ? 1 : 0,
+                         static_cast<int>(tracker.detectedInputAnchorPhase()), cStart, cEnd, cPrev, cPrevMid, cPrev2);
+            return false;
+        }
+    }
+
+    // 3. R4: Simulated TLOU2 1x -> 4x transition switches cleanly from PrevMidSimStart to SimStart without thrashing.
+    {
+        CameraTracker tracker;
+        const int32_t wave1x[] = { 4, 8, 12, 16, 20, 22, 20, 16, 12, 8, 4, 0, -4, -8, -12, -16, -20, -22, -20, -16 };
+        for (size_t i = 2; i < sizeof(wave1x) / sizeof(wave1x[0]); ++i)
+        {
+            const int32_t dStart = wave1x[i];
+            const int32_t dEnd = dStart + ((i % 2 == 0) ? 2 : -2);
+            const int32_t dPrev = wave1x[i - 1];
+            const int32_t dPrev2 = wave1x[i - 2];
+            const float yawDeg = 0.5f * static_cast<float>(dPrev + dPrev2) * kSens;
+            tracker.observeInputPhaseSample(yawDeg, 0.0f, dStart, 0, true, dEnd, 0, true, dPrev, 0, true, dPrev2, 0,
+                                            true);
+        }
+        if (!tracker.isInputAnchorPhaseLocked() ||
+            tracker.detectedInputAnchorPhase() != InputAnchorPhase::PrevMidSimStart)
+        {
+            std::fprintf(stderr, "R4 1x->4x test failed to lock PrevMidSimStart during 1x (phase=%d)\n",
+                         static_cast<int>(tracker.detectedInputAnchorPhase()));
+            return false;
+        }
+
+        // Switch to 4x FG cadence where camera aligns with SimStart.
+        const int32_t wave4x[] = { 14, -12, 16, -14, 12, -16, 10, -10 };
+        int32_t prev1 = 0;
+        int32_t prev2 = 0;
+        int switches = 0;
+        InputAnchorPhase lastPhase = tracker.detectedInputAnchorPhase();
+        for (int i = 0; i < 64; ++i)
+        {
+            const int32_t dStart = wave4x[i % 8];
+            const int32_t dEnd = dStart + ((i % 2 == 0) ? 4 : -4);
+            const float yawDeg = static_cast<float>(dStart) * kSens;
+            tracker.observeInputPhaseSample(yawDeg, 0.0f, dStart, 0, true, dEnd, 0, true, prev1, 0, true, prev2, 0,
+                                            true);
+            prev2 = prev1;
+            prev1 = dStart;
+            const InputAnchorPhase curPhase = tracker.detectedInputAnchorPhase();
+            if (curPhase != lastPhase)
+            {
+                ++switches;
+                lastPhase = curPhase;
+            }
+        }
+        if (tracker.detectedInputAnchorPhase() != InputAnchorPhase::SimStart || switches != 1)
+        {
+            std::fprintf(stderr, "R4 1x->4x transition failed: finalPhase=%d switches=%d\n",
+                         static_cast<int>(tracker.detectedInputAnchorPhase()), switches);
+            return false;
+        }
+    }
+
+    // 4. R4: Tie-breaking stability when SimStart == SimEnd with 5-arg query.
+    {
+        CameraTracker tracker;
+        const int32_t seq[] = { 10, -8, 12, -6, 9, -10, 8, -7, 11, -9, 13, -11, 7, -8, 10, -12 };
+        for (size_t i = 2; i < sizeof(seq) / sizeof(seq[0]); ++i)
+        {
+            const int32_t d = seq[i];
+            const float yawDeg = static_cast<float>(d) * kSens;
+            tracker.observeInputPhaseSample(yawDeg, 0.0f, d, 0, true, d, 0, true, seq[i - 1], 0, true, seq[i - 2], 0,
+                                            true);
+        }
+        float cStart = 0.0f, cEnd = 0.0f, cPrev = 0.0f, cPrevMid = 0.0f, cPrev2 = 0.0f;
+        tracker.inputPhaseCorrelations(cStart, cEnd, cPrev, cPrevMid, cPrev2);
+        if (tracker.isInputAnchorPhaseLocked() || tracker.detectedInputAnchorPhase() != InputAnchorPhase::SimEnd ||
+            std::fabs(cStart - cEnd) > 1e-4f)
+        {
+            std::fprintf(stderr, "R4 tie-break failed: locked=%d phase=%d cStart=%.4f cEnd=%.4f\n",
+                         tracker.isInputAnchorPhaseLocked() ? 1 : 0,
+                         static_cast<int>(tracker.detectedInputAnchorPhase()), cStart, cEnd);
+            return false;
+        }
+    }
+    return true;
+}
+
 } // namespace
 
 int main()
@@ -2800,6 +3069,12 @@ int main()
     if (!testSimulationEndRingAndDuplicates())
         return 1;
     if (!testInputPhaseDetectorPatternsAndHysteresis())
+        return 1;
+    if (!testAnchorPreservesSmallSourceDiff())
+        return 1;
+    if (!testSoftCapPerAxisDecouplingAndNarrowFovCap())
+        return 1;
+    if (!testInputPhasePrevMidAndPrev2AndTransition())
         return 1;
     std::printf("test_camera_tracker: all tests passed\n");
     return 0;

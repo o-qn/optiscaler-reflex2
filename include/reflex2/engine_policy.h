@@ -1,10 +1,12 @@
 #pragma once
 
+#include "reflex2/math.h"
 #include "reflex2/types.h"
 
 #include <algorithm>
 #include <cmath>
 #include <cstdint>
+#include <limits>
 
 namespace reflex2
 {
@@ -236,6 +238,9 @@ inline ShiftedTargetResult resolveShiftedTargetFrameId(uint32_t effectiveFrameId
     return { effectiveFrameId + 1u, false };
 }
 
+inline constexpr double kReversalMinTravelCounts = 24.0;
+inline constexpr double kReversalDeadzoneCounts = 12.0;
+
 // Computes reversal scale comparing physical net mouse displacement against physical mouse travel.
 // Comparing like-for-like physical totals avoids falsely tripping reversalScale on unidirectional
 // turns when Draw Ahead lead is active.
@@ -247,11 +252,109 @@ inline float computePhysicalReversalScale(int64_t targetX, int64_t targetY, uint
         return 1.0f;
     const double trvMag = std::hypot(static_cast<double>(targetTravelX - anchorTravelX),
                                      static_cast<double>(targetTravelY - anchorTravelY));
+    if (trvMag <= kReversalMinTravelCounts)
+        return 1.0f;
     const double physNetMag =
         std::hypot(static_cast<double>(targetX - anchorPhysicalX), static_cast<double>(targetY - anchorPhysicalY));
-    if (trvMag > physNetMag + 4.0)
+    if (trvMag > physNetMag + kReversalDeadzoneCounts)
         return std::clamp(static_cast<float>(physNetMag / (std::max) (1.0, trvMag)), 0.35f, 1.0f);
     return 1.0f;
+}
+
+inline float smoothReversalScale(float prevScale, float rawScale)
+{
+    const float prev = std::isfinite(prevScale) ? std::clamp(prevScale, 0.35f, 1.0f) : 1.0f;
+    const float raw = std::isfinite(rawScale) ? std::clamp(rawScale, 0.35f, 1.0f) : 1.0f;
+    if (raw < prev)
+    {
+        constexpr float kDecayAlpha = 0.35f; // fast-ish decay on real whips, prevents 1.00 -> 0.35 single-frame snap
+        return std::clamp(prev * (1.0f - kDecayAlpha) + raw * kDecayAlpha, 0.35f, 1.0f);
+    }
+    constexpr float kRecoverAlpha = 0.18f; // gentle recovery
+    const float next = prev * (1.0f - kRecoverAlpha) + raw * kRecoverAlpha;
+    return (next >= 0.995f && raw >= 0.999f) ? 1.0f : std::clamp(next, 0.35f, 1.0f);
+}
+
+inline WarpConfig buildEffectiveWarpConfig(const WarpConfig& baseCfg, const CameraConstants& sourceCam, bool fgActive,
+                                           float fgScale, uint32_t padPxForCap = 0u, uint32_t widthForCap = 0u,
+                                           bool mirrorPadActive = false)
+{
+    WarpConfig eff = baseCfg;
+    eff.latencyReduction = std::clamp(baseCfg.latencyReduction, 0.0f, 1.0f) * std::clamp(fgScale, 0.0f, 1.0f);
+    if (fgActive)
+    {
+        float userScaledCap = std::clamp(baseCfg.maxAngleDeg, 0.5f, 45.0f);
+        if (baseCfg.fovScaledMaxAngle && std::isfinite(sourceCam.viewToClip.m[0]) &&
+            std::fabs(sourceCam.viewToClip.m[0]) > 1e-4f)
+        {
+            const float hFovDeg = 2.0f * math::radToDeg(std::atan(1.0f / std::fabs(sourceCam.viewToClip.m[0])));
+            userScaledCap *= std::clamp(hFovDeg / 90.0f, 0.4f, 1.0f);
+        }
+
+        const float tanX = (std::isfinite(sourceCam.viewToClip.m[0]) && std::fabs(sourceCam.viewToClip.m[0]) > 1e-4f)
+                               ? (1.0f / std::fabs(sourceCam.viewToClip.m[0]))
+                               : (std::tan(sourceCam.fovYRad * 0.5f) * sourceCam.aspectRatio);
+        const float tanY = (std::isfinite(sourceCam.viewToClip.m[5]) && std::fabs(sourceCam.viewToClip.m[5]) > 1e-4f)
+                               ? (1.0f / std::fabs(sourceCam.viewToClip.m[5]))
+                               : std::tan(sourceCam.fovYRad * 0.5f);
+        const float padBonus =
+            (mirrorPadActive && widthForCap > 0u)
+                ? (std::min) (0.06f, static_cast<float>(padPxForCap) / static_cast<float>(widthForCap))
+                : 0.0f;
+        const float edgeFraction = 0.06f + 0.5f * std::clamp(baseCfg.overscanZoomIn, 0.0f, 0.25f) + padBonus;
+        const float fgEdgeCapDeg =
+            (std::min) (math::edgeBudgetAngleDeg(tanX, edgeFraction), math::edgeBudgetAngleDeg(tanY, edgeFraction));
+        if (fgEdgeCapDeg > 0.5f && fgEdgeCapDeg < userScaledCap)
+        {
+            eff.maxAngleDeg = fgEdgeCapDeg;
+            eff.fovScaledMaxAngle = false;
+        }
+    }
+    return eff;
+}
+
+inline int32_t roundHalfCountSum(int32_t a, int32_t b)
+{
+    const int64_t sum = static_cast<int64_t>(a) + static_cast<int64_t>(b);
+    const int64_t rounded = (sum >= 0) ? ((sum + 1) / 2) : ((sum - 1) / 2);
+    return static_cast<int32_t>(std::clamp<int64_t>(rounded,
+                                                    static_cast<int64_t>((std::numeric_limits<int32_t>::min)()),
+                                                    static_cast<int64_t>((std::numeric_limits<int32_t>::max)())));
+}
+
+struct CalibrationCountPair
+{
+    int32_t dx = 0;
+    int32_t dy = 0;
+};
+
+inline CalibrationCountPair selectPhaseCalibrationCounts(InputAnchorPhase phase, int32_t dStartX, int32_t dStartY,
+                                                         bool hasStart, int32_t dEndX, int32_t dEndY, bool hasEnd,
+                                                         int32_t dPrevStartX, int32_t dPrevStartY, bool hasPrevStart,
+                                                         int32_t dPrev2StartX, int32_t dPrev2StartY, bool hasPrev2Start,
+                                                         int32_t arrivedDx, int32_t arrivedDy)
+{
+    if (phase == InputAnchorPhase::SimEnd && hasEnd)
+        return { dEndX, dEndY };
+    if (phase == InputAnchorPhase::PrevSimStart && hasPrevStart)
+        return { dPrevStartX, dPrevStartY };
+    if (phase == InputAnchorPhase::PrevMidSimStart)
+    {
+        if (hasPrevStart && hasPrev2Start)
+            return { roundHalfCountSum(dPrevStartX, dPrev2StartX), roundHalfCountSum(dPrevStartY, dPrev2StartY) };
+        if (hasPrevStart)
+            return { dPrevStartX, dPrevStartY };
+    }
+    if (phase == InputAnchorPhase::Prev2SimStart)
+    {
+        if (hasPrev2Start)
+            return { dPrev2StartX, dPrev2StartY };
+        if (hasPrevStart)
+            return { dPrevStartX, dPrevStartY };
+    }
+    if (hasStart)
+        return { dStartX, dStartY };
+    return { arrivedDx, arrivedDy };
 }
 
 inline float smoothDrawAheadReachSec(float prevReachSec, float anchorAgeMs, bool fgActive)

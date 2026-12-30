@@ -172,6 +172,7 @@ void FrameWarpEngine::shutdown()
     lastLoggedFgWarpScale_ = -1.0f;
     lastFgGateLogUs_ = 0;
     smoothedOrbitPivot_ = OrbitPivotParams {};
+    reversalScaleEma_ = 1.0f;
     deviceLost_ = false;
     prevBackbufferFrameId_ = 0;
     hasPrevBackbufferFrameId_ = false;
@@ -441,7 +442,8 @@ void FrameWarpEngine::onStreamlineConstants(const CameraConstants& cam)
 
         const auto lookupPairDeltas = [&](uint32_t prevId, uint32_t curId, int32_t& outDStartX, int32_t& outDStartY,
                                           bool& outHasStart, int32_t& outDEndX, int32_t& outDEndY, bool& outHasEnd,
-                                          int32_t& outDPrevStartX, int32_t& outDPrevStartY, bool& outHasPrevStart)
+                                          int32_t& outDPrevStartX, int32_t& outDPrevStartY, bool& outHasPrevStart,
+                                          int32_t& outDPrev2StartX, int32_t& outDPrev2StartY, bool& outHasPrev2Start)
         {
             outDStartX = 0;
             outDStartY = 0;
@@ -452,6 +454,9 @@ void FrameWarpEngine::onStreamlineConstants(const CameraConstants& cam)
             outDPrevStartX = 0;
             outDPrevStartY = 0;
             outHasPrevStart = false;
+            outDPrev2StartX = 0;
+            outDPrev2StartY = 0;
+            outHasPrev2Start = false;
 
             uint64_t prevStartTs = 0;
             int64_t prevStartMx = 0;
@@ -506,6 +511,22 @@ void FrameWarpEngine::onStreamlineConstants(const CameraConstants& cam)
                     outDPrevStartX = static_cast<int32_t>(prevStartMx - prevPrevStartMx);
                     outDPrevStartY = static_cast<int32_t>(prevStartMy - prevPrevStartMy);
                     outHasPrevStart = true;
+
+                    if (prevId >= 2u)
+                    {
+                        uint64_t prev3StartTs = 0;
+                        int64_t prev3StartMx = 0;
+                        int64_t prev3StartMy = 0;
+                        bool prev3StartHasM = false;
+                        if (cameraTracker_.findSimulationStart(prevId - 2u, prev3StartTs, &prev3StartMx, &prev3StartMy,
+                                                               &prev3StartHasM) &&
+                            prev3StartHasM)
+                        {
+                            outDPrev2StartX = static_cast<int32_t>(prevPrevStartMx - prev3StartMx);
+                            outDPrev2StartY = static_cast<int32_t>(prevPrevStartMy - prev3StartMy);
+                            outHasPrev2Start = true;
+                        }
+                    }
                 }
             }
         };
@@ -519,8 +540,11 @@ void FrameWarpEngine::onStreamlineConstants(const CameraConstants& cam)
         int32_t dPrevStartX = 0;
         int32_t dPrevStartY = 0;
         bool hasPrevStart = false;
+        int32_t dPrev2StartX = 0;
+        int32_t dPrev2StartY = 0;
+        bool hasPrev2Start = false;
         lookupPairDeltas(prevCalibCam_.frameId, stamped.frameId, dStartX, dStartY, hasStart, dEndX, dEndY, hasEnd,
-                         dPrevStartX, dPrevStartY, hasPrevStart);
+                         dPrevStartX, dPrevStartY, hasPrevStart, dPrev2StartX, dPrev2StartY, hasPrev2Start);
 
         if (hasStart && hasEnd && (!hasLastPhaseObservedFrameId_ || lastPhaseObservedFrameId_ != stamped.frameId))
         {
@@ -529,7 +553,8 @@ void FrameWarpEngine::onStreamlineConstants(const CameraConstants& cam)
             if (cameraTracker_.extractCameraDeltaDeg(prevCalibCam_, stamped, yawDeg, pitchDeg))
             {
                 cameraTracker_.observeInputPhaseSample(yawDeg, pitchDeg, dStartX, dStartY, hasStart, dEndX, dEndY,
-                                                       hasEnd, dPrevStartX, dPrevStartY, hasPrevStart);
+                                                       hasEnd, dPrevStartX, dPrevStartY, hasPrevStart, dPrev2StartX,
+                                                       dPrev2StartY, hasPrev2Start);
                 lastPhaseObservedFrameId_ = stamped.frameId;
                 hasLastPhaseObservedFrameId_ = true;
             }
@@ -552,8 +577,11 @@ void FrameWarpEngine::onStreamlineConstants(const CameraConstants& cam)
                 int32_t pPrevX = 0;
                 int32_t pPrevY = 0;
                 bool pHasPrev = false;
+                int32_t pPrev2X = 0;
+                int32_t pPrev2Y = 0;
+                bool pHasPrev2 = false;
                 lookupPairDeltas(prevPrevCam.frameId, prevCamPair.frameId, pStartX, pStartY, pHasStart, pEndX, pEndY,
-                                 pHasEnd, pPrevX, pPrevY, pHasPrev);
+                                 pHasEnd, pPrevX, pPrevY, pHasPrev, pPrev2X, pPrev2Y, pHasPrev2);
                 if (pHasStart && pHasEnd)
                 {
                     float yawDeg = 0.0f;
@@ -561,7 +589,8 @@ void FrameWarpEngine::onStreamlineConstants(const CameraConstants& cam)
                     if (cameraTracker_.extractCameraDeltaDeg(prevPrevCam, prevCamPair, yawDeg, pitchDeg))
                     {
                         cameraTracker_.observeInputPhaseSample(yawDeg, pitchDeg, pStartX, pStartY, pHasStart, pEndX,
-                                                               pEndY, pHasEnd, pPrevX, pPrevY, pHasPrev);
+                                                               pEndY, pHasEnd, pPrevX, pPrevY, pHasPrev, pPrev2X,
+                                                               pPrev2Y, pHasPrev2);
                         lastPhaseObservedFrameId_ = prevCamPair.frameId;
                         hasLastPhaseObservedFrameId_ = true;
                     }
@@ -576,34 +605,23 @@ void FrameWarpEngine::onStreamlineConstants(const CameraConstants& cam)
             float cStart = 0.0f;
             float cEnd = 0.0f;
             float cPrev = 0.0f;
-            cameraTracker_.inputPhaseCorrelations(cStart, cEnd, cPrev);
-            char buf[160] {};
-            std::snprintf(buf, sizeof(buf), "Input anchor phase %s: %s (corr start=%.2f end=%.2f prev=%.2f)",
+            float cPrevMid = 0.0f;
+            float cPrev2 = 0.0f;
+            cameraTracker_.inputPhaseCorrelations(cStart, cEnd, cPrev, cPrevMid, cPrev2);
+            char buf[200] {};
+            std::snprintf(buf, sizeof(buf),
+                          "Input anchor phase %s: %s (corr start=%.2f end=%.2f prev=%.2f mid=%.2f prev2=%.2f)",
                           loggedInputPhaseLock_ ? "switched" : "locked", inputAnchorPhaseName(phase), cStart, cEnd,
-                          cPrev);
+                          cPrev, cPrevMid, cPrev2);
             logMessage(LogLevel::Info, buf);
             loggedInputPhaseLock_ = true;
             lastLoggedInputPhase_ = phase;
         }
 
-        int32_t dx = arrivedDx;
-        int32_t dy = arrivedDy;
-        if (phase == InputAnchorPhase::SimEnd && hasEnd)
-        {
-            dx = dEndX;
-            dy = dEndY;
-        }
-        else if (phase == InputAnchorPhase::PrevSimStart && hasPrevStart)
-        {
-            dx = dPrevStartX;
-            dy = dPrevStartY;
-        }
-        else if (hasStart)
-        {
-            dx = dStartX;
-            dy = dStartY;
-        }
-        cameraTracker_.updateCalibration(prevCalibCam_, stamped, dx, dy, arrivedDx, arrivedDy);
+        const CalibrationCountPair calibCounts = selectPhaseCalibrationCounts(
+            phase, dStartX, dStartY, hasStart, dEndX, dEndY, hasEnd, dPrevStartX, dPrevStartY, hasPrevStart,
+            dPrev2StartX, dPrev2StartY, hasPrev2Start, arrivedDx, arrivedDy);
+        cameraTracker_.updateCalibration(prevCalibCam_, stamped, calibCounts.dx, calibCounts.dy, arrivedDx, arrivedDy);
     }
     prevCalibCam_ = stamped;
     prevCalibTimestampUs_ = stamped.timestampUs;
@@ -1154,6 +1172,7 @@ bool FrameWarpEngine::onBeforePresent(ID3D12CommandQueue* queue, ID3D12Resource*
     const auto skipAndPause = [this](WarpPauseReason reason, WarpSkipBucket bucket) -> bool
     {
         pauseDrawAhead();
+        reversalScaleEma_ = 1.0f;
         recordWarpSkip(status_, reason, bucket);
         return false;
     };
@@ -1195,9 +1214,33 @@ bool FrameWarpEngine::onBeforePresent(ID3D12CommandQueue* queue, ID3D12Resource*
             uint64_t anchorUs = cam.timestampUs;
             bool foundSimUs = false;
             if (activeInputPhase == InputAnchorPhase::SimEnd)
+            {
                 foundSimUs = cameraTracker_.findSimulationEnd(cam.frameId, simUs);
+            }
             else if (activeInputPhase == InputAnchorPhase::PrevSimStart && cam.frameId > 0u)
+            {
                 foundSimUs = cameraTracker_.findSimulationStart(cam.frameId - 1u, simUs);
+            }
+            else if (activeInputPhase == InputAnchorPhase::PrevMidSimStart)
+            {
+                uint64_t us1 = 0;
+                uint64_t us2 = 0;
+                if (cam.frameId >= 2u && cameraTracker_.findSimulationStart(cam.frameId - 1u, us1) &&
+                    cameraTracker_.findSimulationStart(cam.frameId - 2u, us2) && us1 >= us2)
+                {
+                    simUs = us2 + (us1 - us2) / 2ull;
+                    foundSimUs = true;
+                }
+                else if (cam.frameId > 0u)
+                {
+                    foundSimUs = cameraTracker_.findSimulationStart(cam.frameId - 1u, simUs);
+                }
+            }
+            else if (activeInputPhase == InputAnchorPhase::Prev2SimStart)
+            {
+                foundSimUs = (cam.frameId >= 2u && cameraTracker_.findSimulationStart(cam.frameId - 2u, simUs)) ||
+                             (cam.frameId > 0u && cameraTracker_.findSimulationStart(cam.frameId - 1u, simUs));
+            }
             if (!foundSimUs)
                 foundSimUs = cameraTracker_.findSimulationStart(cam.frameId, simUs);
             if (foundSimUs)
@@ -1216,6 +1259,7 @@ bool FrameWarpEngine::onBeforePresent(ID3D12CommandQueue* queue, ID3D12Resource*
         }
         temporalHud_.reset();
         fgWarpGate_.reset();
+        reversalScaleEma_ = 1.0f;
         drawAheadReachEmaSec_ = 0.0f;
         smoothedOrbitPivot_ = OrbitPivotParams {};
         lastLoggedFgWarpScale_ = -1.0f;
@@ -1504,24 +1548,30 @@ bool FrameWarpEngine::onBeforePresent(ID3D12CommandQueue* queue, ID3D12Resource*
                                           uint64_t& outSeq, uint64_t& outTrvX, uint64_t& outTrvY, int64_t& outLeadX,
                                           int64_t& outLeadY) -> bool
     {
-        const auto lookupStart = [&](uint32_t lookupFid) -> bool
+        const auto lookupStartAt = [&](uint32_t lookupFid, uint64_t& us, int64_t& mx, int64_t& my, bool& hasM,
+                                       uint64_t& seq, uint64_t& trvX, uint64_t& trvY, int64_t& leadX,
+                                       int64_t& leadY) -> bool
         {
-            if (!cameraTracker_.findSimulationStart(lookupFid, outUs, &outMx, &outMy, &outHasM, &outSeq, &outTrvX,
-                                                    &outTrvY))
+            if (!cameraTracker_.findSimulationStart(lookupFid, us, &mx, &my, &hasM, &seq, &trvX, &trvY))
                 return false;
-            outLeadX = 0;
-            outLeadY = 0;
-            if (outHasM)
+            leadX = 0;
+            leadY = 0;
+            if (hasM)
             {
                 std::scoped_lock simLock(simLeadMutex_);
                 const SimLeadEntry& le = simLeadRing_[lookupFid % CameraTracker::kSimStartRingSize];
                 if (le.valid && le.frameId == lookupFid)
                 {
-                    outLeadX = le.leadX;
-                    outLeadY = le.leadY;
+                    leadX = le.leadX;
+                    leadY = le.leadY;
                 }
             }
             return true;
+        };
+
+        const auto lookupStart = [&](uint32_t lookupFid) -> bool
+        {
+            return lookupStartAt(lookupFid, outUs, outMx, outMy, outHasM, outSeq, outTrvX, outTrvY, outLeadX, outLeadY);
         };
 
         const auto lookupEnd = [&](uint32_t lookupFid) -> bool
@@ -1548,6 +1598,46 @@ bool FrameWarpEngine::onBeforePresent(ID3D12CommandQueue* queue, ID3D12Resource*
             return lookupEnd(fid) || lookupStart(fid);
         if (activeInputPhase == InputAnchorPhase::PrevSimStart)
             return (fid > 0u && lookupStart(fid - 1u)) || lookupStart(fid);
+        if (activeInputPhase == InputAnchorPhase::PrevMidSimStart)
+        {
+            uint64_t us1 = 0;
+            uint64_t us2 = 0;
+            int64_t mx1 = 0;
+            int64_t my1 = 0;
+            int64_t mx2 = 0;
+            int64_t my2 = 0;
+            bool hasM1 = false;
+            bool hasM2 = false;
+            uint64_t seq1 = 0;
+            uint64_t seq2 = 0;
+            uint64_t trvX1 = 0;
+            uint64_t trvY1 = 0;
+            uint64_t trvX2 = 0;
+            uint64_t trvY2 = 0;
+            int64_t leadX1 = 0;
+            int64_t leadY1 = 0;
+            int64_t leadX2 = 0;
+            int64_t leadY2 = 0;
+            if (fid >= 2u && lookupStartAt(fid - 1u, us1, mx1, my1, hasM1, seq1, trvX1, trvY1, leadX1, leadY1) &&
+                lookupStartAt(fid - 2u, us2, mx2, my2, hasM2, seq2, trvX2, trvY2, leadX2, leadY2) && hasM1 && hasM2 &&
+                us1 >= us2 && seq1 >= seq2)
+            {
+                outUs = us2 + (us1 - us2) / 2ull;
+                int64_t rawMx = 0;
+                int64_t rawMy = 0;
+                rawInput_.ring().totalsAndTravelAt(outUs, seq2, rawMx, rawMy, outTrvX, outTrvY);
+                outLeadX = (leadX1 + leadX2) / 2;
+                outLeadY = (leadY1 + leadY2) / 2;
+                outMx = rawMx + outLeadX;
+                outMy = rawMy + outLeadY;
+                outSeq = seq2;
+                outHasM = true;
+                return true;
+            }
+            return (fid > 0u && lookupStart(fid - 1u)) || lookupStart(fid);
+        }
+        if (activeInputPhase == InputAnchorPhase::Prev2SimStart)
+            return (fid >= 2u && lookupStart(fid - 2u)) || (fid > 0u && lookupStart(fid - 1u)) || lookupStart(fid);
         return lookupStart(fid);
     };
 
@@ -1636,7 +1726,7 @@ bool FrameWarpEngine::onBeforePresent(ID3D12CommandQueue* queue, ID3D12Resource*
         uint64_t endUs = (nowUs > totalBackUs) ? (nowUs - totalBackUs) : nowUs;
         int64_t targetX = 0;
         int64_t targetY = 0;
-        float revScale = 1.0f;
+        float rawRevScale = 1.0f;
         if (haveAnchorMouse)
         {
             if (endUs < floorUs)
@@ -1647,7 +1737,7 @@ bool FrameWarpEngine::onBeforePresent(ID3D12CommandQueue* queue, ID3D12Resource*
             outDx = static_cast<int32_t>(targetX - anchorMouseX);
             outDy = static_cast<int32_t>(targetY - anchorMouseY);
             // Compare physical net displacement against physical travel so Draw Ahead lead never trips reversalScale.
-            revScale =
+            rawRevScale =
                 computePhysicalReversalScale(targetX, targetY, targetTravelX, targetTravelY, anchorMouseX - anchorLeadX,
                                              anchorMouseY - anchorLeadY, anchorTravelX, anchorTravelY);
         }
@@ -1662,6 +1752,7 @@ bool FrameWarpEngine::onBeforePresent(ID3D12CommandQueue* queue, ID3D12Resource*
             outDx = static_cast<int32_t>(targetX - fallbackAnchorX);
             outDy = static_cast<int32_t>(targetY - fallbackAnchorY);
         }
+        const float revScale = smoothReversalScale(reversalScaleEma_, rawRevScale);
         if (outEndUs)
             *outEndUs = endUs;
         if (outReversalScale)
@@ -1677,29 +1768,8 @@ bool FrameWarpEngine::onBeforePresent(ID3D12CommandQueue* queue, ID3D12Resource*
     const auto buildEffectiveConfig = [&](uint32_t padPxForCap, uint32_t widthForCap, bool mirrorPadActive,
                                           float fgScale) -> WarpConfig
     {
-        WarpConfig eff = config_;
-        eff.latencyReduction = std::clamp(config_.latencyReduction, 0.0f, 1.0f) * std::clamp(fgScale, 0.0f, 1.0f);
-        if (fgActive)
-        {
-            const float tanX =
-                (std::isfinite(sourceCam.viewToClip.m[0]) && std::fabs(sourceCam.viewToClip.m[0]) > 1e-4f)
-                    ? (1.0f / std::fabs(sourceCam.viewToClip.m[0]))
-                    : (std::tan(sourceCam.fovYRad * 0.5f) * sourceCam.aspectRatio);
-            const float tanY =
-                (std::isfinite(sourceCam.viewToClip.m[5]) && std::fabs(sourceCam.viewToClip.m[5]) > 1e-4f)
-                    ? (1.0f / std::fabs(sourceCam.viewToClip.m[5]))
-                    : std::tan(sourceCam.fovYRad * 0.5f);
-            const float padBonus =
-                (mirrorPadActive && widthForCap > 0u)
-                    ? (std::min) (0.06f, static_cast<float>(padPxForCap) / static_cast<float>(widthForCap))
-                    : 0.0f;
-            const float edgeFraction = 0.06f + 0.5f * std::clamp(config_.overscanZoomIn, 0.0f, 0.25f) + padBonus;
-            const float fgEdgeCapDeg =
-                (std::min) (math::edgeBudgetAngleDeg(tanX, edgeFraction), math::edgeBudgetAngleDeg(tanY, edgeFraction));
-            if (fgEdgeCapDeg > 0.5f)
-                eff.maxAngleDeg = (std::min) (eff.maxAngleDeg, fgEdgeCapDeg);
-        }
-        return eff;
+        return buildEffectiveWarpConfig(config_, sourceCam, fgActive, fgScale, padPxForCap, widthForCap,
+                                        mirrorPadActive);
     };
 
     // Smooth FG warp gate: fade in/out on trust, cap-pinning, and anchor age without hard snapping.
@@ -1725,7 +1795,7 @@ bool FrameWarpEngine::onBeforePresent(ID3D12CommandQueue* queue, ID3D12Resource*
             return skipAndPause(WarpPauseReason::CameraStillDuringMouse, WarpSkipBucket::Still);
         }
 
-        const float requestedAngleDeg = probeOk ? std::hypot(probeYawDeg, probePitchDeg) : 0.0f;
+        const float requestedAngleDeg = probeOk ? (std::max) (std::fabs(probeYawDeg), std::fabs(probePitchDeg)) : 0.0f;
         const float fgEdgeCapDeg = CameraTracker::effectiveMaxAngleDeg(sourceCam, preFgCapCfg, reversalScale);
         const bool yawTrustedForFov = cameraTracker_.isYawTrustedForFov(sourceCam.fovYRad);
         const bool pitchTrustedForFov = cameraTracker_.isPitchTrustedForFov(sourceCam.fovYRad);
@@ -2002,6 +2072,7 @@ bool FrameWarpEngine::onBeforePresent(ID3D12CommandQueue* queue, ID3D12Resource*
                                                      targetCam, yawDeltaDeg, pitchDeltaDeg, pauseReason, reversalScale);
     if (!refreshedTarget)
         return abortOpenCmdListAndSkip(pauseReason, bucketForPauseReason(pauseReason));
+    reversalScaleEma_ = reversalScale;
 
     const OrbitPivotParams rawPivot =
         resolveOrbitPivot(config_, useUniversalPath, cameraTracker_.pivotSampleCount(),
