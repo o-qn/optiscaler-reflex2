@@ -482,9 +482,7 @@ bool FrameWarpEngine::ensureAuxPipelines()
     }
     if (!mirrorPadRgbaPso_)
     {
-        // Keep 1-SRV root signature until Windows fxc regenerates mirror_pad_rgba_cs_bytecode.h
-        // via scripts/shader_bytecode.py compile.
-        d3d12::createComputePass(device_, serializeRootSig, 1u, kMirrorPadRgbaCsBytecode,
+        d3d12::createComputePass(device_, serializeRootSig, 2u, kMirrorPadRgbaCsBytecode,
                                  sizeof(kMirrorPadRgbaCsBytecode), mirrorPadRgbaRootSig_, mirrorPadRgbaPso_, 8u);
     }
     if (!mirrorPadRPso_)

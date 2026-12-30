@@ -10,6 +10,18 @@
 #include <string>
 #include <vector>
 
+#ifdef _WIN32
+#ifndef WIN32_LEAN_AND_MEAN
+#define WIN32_LEAN_AND_MEAN
+#endif
+#ifndef NOMINMAX
+#define NOMINMAX
+#endif
+#include <windows.h>
+#else
+#include <sys/wait.h>
+#endif
+
 using namespace reflex2;
 
 namespace
@@ -53,11 +65,151 @@ std::string readFileString(const fs::path& p)
     return oss.str();
 }
 
-int runCli(const std::string& exePath, const std::string& args, const fs::path& outFile, const fs::path& errFile)
+#ifdef _WIN32
+std::string quoteWindowsArg(const std::string& arg)
 {
-    std::string cmd = "\"" + exePath + "\" " + args + " > \"" + outFile.string() + "\" 2> \"" + errFile.string() + "\"";
-    return std::system(cmd.c_str());
+    if (!arg.empty() && arg.find_first_of(" \t\n\v\"") == std::string::npos)
+        return arg;
+
+    std::string out;
+    out.reserve(arg.size() + 2u);
+    out.push_back('"');
+    size_t backslashes = 0u;
+    for (char c : arg)
+    {
+        if (c == '\\')
+        {
+            ++backslashes;
+        }
+        else if (c == '"')
+        {
+            out.append(backslashes * 2u + 1u, '\\');
+            out.push_back('"');
+            backslashes = 0u;
+        }
+        else
+        {
+            out.append(backslashes, '\\');
+            out.push_back(c);
+            backslashes = 0u;
+        }
+    }
+    out.append(backslashes * 2u, '\\');
+    out.push_back('"');
+    return out;
 }
+
+int runCli(const std::string& exePath, const std::vector<std::string>& args, const fs::path& outFile,
+           const fs::path& errFile)
+{
+    SECURITY_ATTRIBUTES sa {};
+    sa.nLength = sizeof(sa);
+    sa.lpSecurityDescriptor = nullptr;
+    sa.bInheritHandle = TRUE;
+
+    const std::string outPathStr = outFile.string();
+    const std::string errPathStr = errFile.string();
+    HANDLE hOut = CreateFileA(outPathStr.c_str(), GENERIC_WRITE, FILE_SHARE_READ | FILE_SHARE_WRITE, &sa, CREATE_ALWAYS,
+                              FILE_ATTRIBUTE_NORMAL, nullptr);
+    if (hOut == INVALID_HANDLE_VALUE)
+    {
+        std::fprintf(stderr, "CreateFileA(stdout) failed for '%s': %lu\n", outPathStr.c_str(),
+                     static_cast<unsigned long>(GetLastError()));
+        return -1;
+    }
+
+    HANDLE hErr = CreateFileA(errPathStr.c_str(), GENERIC_WRITE, FILE_SHARE_READ | FILE_SHARE_WRITE, &sa, CREATE_ALWAYS,
+                              FILE_ATTRIBUTE_NORMAL, nullptr);
+    if (hErr == INVALID_HANDLE_VALUE)
+    {
+        std::fprintf(stderr, "CreateFileA(stderr) failed for '%s': %lu\n", errPathStr.c_str(),
+                     static_cast<unsigned long>(GetLastError()));
+        CloseHandle(hOut);
+        return -1;
+    }
+
+    HANDLE hIn = CreateFileA("NUL", GENERIC_READ, FILE_SHARE_READ | FILE_SHARE_WRITE, &sa, OPEN_EXISTING,
+                             FILE_ATTRIBUTE_NORMAL, nullptr);
+
+    std::string cmdLine = quoteWindowsArg(exePath);
+    for (const auto& arg : args)
+    {
+        cmdLine.push_back(' ');
+        cmdLine.append(quoteWindowsArg(arg));
+    }
+    std::vector<char> mutableCmd(cmdLine.begin(), cmdLine.end());
+    mutableCmd.push_back('\0');
+
+    STARTUPINFOA si {};
+    si.cb = sizeof(si);
+    si.dwFlags = STARTF_USESTDHANDLES;
+    si.hStdInput = (hIn != INVALID_HANDLE_VALUE) ? hIn : GetStdHandle(STD_INPUT_HANDLE);
+    si.hStdOutput = hOut;
+    si.hStdError = hErr;
+
+    PROCESS_INFORMATION pi {};
+    const BOOL created =
+        CreateProcessA(exePath.c_str(), mutableCmd.data(), nullptr, nullptr, TRUE, 0, nullptr, nullptr, &si, &pi);
+    const DWORD createErr = created ? 0ul : GetLastError();
+
+    if (hIn != INVALID_HANDLE_VALUE)
+        CloseHandle(hIn);
+    CloseHandle(hOut);
+    CloseHandle(hErr);
+
+    if (!created)
+    {
+        std::fprintf(stderr, "CreateProcessA failed for '%s': %lu\n", exePath.c_str(),
+                     static_cast<unsigned long>(createErr));
+        return -1;
+    }
+
+    const DWORD waitRes = WaitForSingleObject(pi.hProcess, INFINITE);
+    DWORD exitCode = 1ul;
+    const BOOL gotExit = (waitRes == WAIT_OBJECT_0) ? GetExitCodeProcess(pi.hProcess, &exitCode) : FALSE;
+    CloseHandle(pi.hThread);
+    CloseHandle(pi.hProcess);
+
+    if (!gotExit)
+        return -1;
+    return static_cast<int>(exitCode);
+}
+#else
+std::string quotePosixArg(const std::string& arg)
+{
+    std::string out;
+    out.reserve(arg.size() + 2u);
+    out.push_back('\'');
+    for (char c : arg)
+    {
+        if (c == '\'')
+            out.append("'\\''");
+        else
+            out.push_back(c);
+    }
+    out.push_back('\'');
+    return out;
+}
+
+int runCli(const std::string& exePath, const std::vector<std::string>& args, const fs::path& outFile,
+           const fs::path& errFile)
+{
+    std::string cmd = quotePosixArg(exePath);
+    for (const auto& arg : args)
+    {
+        cmd.push_back(' ');
+        cmd.append(quotePosixArg(arg));
+    }
+    cmd.append(" > ");
+    cmd.append(quotePosixArg(outFile.string()));
+    cmd.append(" 2> ");
+    cmd.append(quotePosixArg(errFile.string()));
+    const int rc = std::system(cmd.c_str());
+    if (rc == -1)
+        return -1;
+    return WIFEXITED(rc) ? WEXITSTATUS(rc) : -1;
+}
+#endif
 
 bool nearFloat(float a, float b, float tol = 1e-4f) { return std::fabs(a - b) <= tol; }
 
@@ -378,7 +530,7 @@ bool testCliEndToEnd(const std::string& exePath, const std::string& repoDir)
     for (const auto& sc : scenarios)
     {
         const fs::path tracePath = tmp.dir / (sc + ".jsonl");
-        if (runCli(exePath, "gen-trace " + sc + " -o \"" + tracePath.string() + "\"", outPath, errPath) != 0)
+        if (runCli(exePath, { "gen-trace", sc, "-o", tracePath.string() }, outPath, errPath) != 0)
         {
             std::fprintf(stderr, "gen-trace %s failed: %s\n", sc.c_str(), readFileString(errPath).c_str());
             return false;
@@ -390,7 +542,7 @@ bool testCliEndToEnd(const std::string& exePath, const std::string& repoDir)
         }
 
         // Replay JSON summary.
-        if (runCli(exePath, "replay \"" + tracePath.string() + "\" --format json --summary-only", outPath, errPath) !=
+        if (runCli(exePath, { "replay", tracePath.string(), "--format", "json", "--summary-only" }, outPath, errPath) !=
             0)
         {
             std::fprintf(stderr, "replay json %s failed: %s\n", sc.c_str(), readFileString(errPath).c_str());
@@ -439,9 +591,30 @@ bool testCliEndToEnd(const std::string& exePath, const std::string& repoDir)
         }
     }
 
+    // Paths containing spaces must work cleanly on both Windows and POSIX.
+    {
+        std::error_code ec;
+        const fs::path spacedDir = tmp.dir / "path with spaces";
+        fs::create_directories(spacedDir, ec);
+        const fs::path spacedTrace = spacedDir / "cold start.jsonl";
+        const fs::path spacedOut = spacedDir / "out file.txt";
+        const fs::path spacedErr = spacedDir / "err file.txt";
+        if (runCli(exePath, { "gen-trace", "cold-start", "-o", spacedTrace.string() }, spacedOut, spacedErr) != 0)
+        {
+            std::fprintf(stderr, "gen-trace with spaces failed: %s\n", readFileString(spacedErr).c_str());
+            return false;
+        }
+        if (runCli(exePath, { "replay", spacedTrace.string(), "--format", "json", "--summary-only" }, spacedOut,
+                   spacedErr) != 0)
+        {
+            std::fprintf(stderr, "replay with spaces failed: %s\n", readFileString(spacedErr).c_str());
+            return false;
+        }
+    }
+
     // Replay CSV and text modes on cold-start.
     const fs::path coldPath = tmp.dir / "cold-start.jsonl";
-    if (runCli(exePath, "replay \"" + coldPath.string() + "\" --format csv", outPath, errPath) != 0)
+    if (runCli(exePath, { "replay", coldPath.string(), "--format", "csv" }, outPath, errPath) != 0)
     {
         std::fprintf(stderr, "replay csv failed\n");
         return false;
@@ -451,7 +624,7 @@ bool testCliEndToEnd(const std::string& exePath, const std::string& repoDir)
         std::fprintf(stderr, "replay csv missing header\n");
         return false;
     }
-    if (runCli(exePath, "replay \"" + coldPath.string() + "\" --format text --summary-only", outPath, errPath) != 0)
+    if (runCli(exePath, { "replay", coldPath.string(), "--format", "text", "--summary-only" }, outPath, errPath) != 0)
     {
         std::fprintf(stderr, "replay text failed\n");
         return false;
@@ -463,7 +636,7 @@ bool testCliEndToEnd(const std::string& exePath, const std::string& repoDir)
     }
 
     // 2. bench (--scenario all --format json and text).
-    if (runCli(exePath, "bench --scenario all --format json", outPath, errPath) != 0)
+    if (runCli(exePath, { "bench", "--scenario", "all", "--format", "json" }, outPath, errPath) != 0)
     {
         std::fprintf(stderr, "bench --format json failed: %s\n", readFileString(errPath).c_str());
         return false;
@@ -485,16 +658,17 @@ bool testCliEndToEnd(const std::string& exePath, const std::string& repoDir)
             return false;
         }
     }
-    if (runCli(exePath, "bench --scenario cold-start --format text", outPath, errPath) != 0)
+    if (runCli(exePath, { "bench", "--scenario", "cold-start", "--format", "text" }, outPath, errPath) != 0)
     {
         std::fprintf(stderr, "bench text failed\n");
         return false;
     }
 
     // 3. inspect-proj (RH reversed-Z infinite + TAA jitter + mirror pad).
-    if (runCli(exePath,
-               "inspect-proj --m00 0.97427858 --m11 1.7320508 --m20 0.00052 --m21 -0.00092 --m22 0 --m23 -1 "
-               "--m32 0.1 --width 1920 --height 1080 --pad 32 --gun-dist 0.75 --format json",
+    if (runCli(exePath, { "inspect-proj", "--m00",    "0.97427858", "--m11",    "1.7320508", "--m20", "0.00052",
+                          "--m21",        "-0.00092", "--m22",      "0",        "--m23",     "-1",    "--m32",
+                          "0.1",          "--width",  "1920",       "--height", "1080",      "--pad", "32",
+                          "--gun-dist",   "0.75",     "--format",   "json" },
                outPath, errPath) != 0)
     {
         std::fprintf(stderr, "inspect-proj failed: %s\n", readFileString(errPath).c_str());
@@ -532,7 +706,8 @@ bool testCliEndToEnd(const std::string& exePath, const std::string& repoDir)
     }
 
     // 4. inspect-hud (PQ bleed-through detection + SDR healthy check).
-    if (runCli(exePath, "inspect-hud --mode pq --ui-nits 250 --bg-nits 20 --format json", outPath, errPath) != 0)
+    if (runCli(exePath, { "inspect-hud", "--mode", "pq", "--ui-nits", "250", "--bg-nits", "20", "--format", "json" },
+               outPath, errPath) != 0)
     {
         std::fprintf(stderr, "inspect-hud pq failed\n");
         return false;
@@ -559,19 +734,21 @@ bool testCliEndToEnd(const std::string& exePath, const std::string& repoDir)
             return false;
         }
     }
-    if (runCli(exePath, "inspect-hud --mode sdr --ui-nits 80 --bg-nits 10 --format text", outPath, errPath) != 0)
+    if (runCli(exePath, { "inspect-hud", "--mode", "sdr", "--ui-nits", "80", "--bg-nits", "10", "--format", "text" },
+               outPath, errPath) != 0)
     {
         std::fprintf(stderr, "inspect-hud sdr failed\n");
         return false;
     }
-    if (runCli(exePath, "inspect-hud --mode scrgb --ui-nits 250 --bg-nits 20 --format text", outPath, errPath) != 0)
+    if (runCli(exePath, { "inspect-hud", "--mode", "scrgb", "--ui-nits", "250", "--bg-nits", "20", "--format", "text" },
+               outPath, errPath) != 0)
     {
         std::fprintf(stderr, "inspect-hud scrgb failed\n");
         return false;
     }
 
     // 5. doctor (validating WarpConfig, MirrorPad, matrix health, and all 12 DXBC bytecode headers).
-    if (runCli(exePath, "doctor --repo \"" + repoDir + "\" --format json", outPath, errPath) != 0)
+    if (runCli(exePath, { "doctor", "--repo", repoDir, "--format", "json" }, outPath, errPath) != 0)
     {
         std::fprintf(stderr, "doctor failed:\n%s\n%s\n", readFileString(outPath).c_str(),
                      readFileString(errPath).c_str());
@@ -596,13 +773,12 @@ bool testCliEndToEnd(const std::string& exePath, const std::string& repoDir)
     }
 
     // 6. Error exit codes on invalid subcommands / arguments.
-    if (runCli(exePath, "nonexistent-cmd", outPath, errPath) == 0)
+    if (runCli(exePath, { "nonexistent-cmd" }, outPath, errPath) == 0)
     {
         std::fprintf(stderr, "unknown subcommand unexpectedly returned 0\n");
         return false;
     }
-    if (runCli(exePath, "gen-trace does-not-exist -o \"" + (tmp.dir / "x.jsonl").string() + "\"", outPath, errPath) ==
-        0)
+    if (runCli(exePath, { "gen-trace", "does-not-exist", "-o", (tmp.dir / "x.jsonl").string() }, outPath, errPath) == 0)
     {
         std::fprintf(stderr, "unknown scenario unexpectedly returned 0\n");
         return false;
