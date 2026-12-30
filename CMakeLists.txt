@@ -8,6 +8,7 @@ else()
 endif()
 
 option(REFLEX2_BUILD_TESTS "Build optiscaler-reflex2 unit tests" ${REFLEX2_TOP_LEVEL})
+option(REFLEX2_BUILD_TOOLS "Build optiscaler-reflex2 diagnostic CLI tools" ON)
 option(REFLEX2_WARNINGS_AS_ERRORS "Treat compiler warnings as errors" OFF)
 
 function(reflex2_apply_warnings target)
@@ -88,5 +89,24 @@ if(REFLEX2_BUILD_TESTS)
             COMMAND ${Python3_EXECUTABLE} ${CMAKE_CURRENT_SOURCE_DIR}/scripts/shader_bytecode.py self-check
                     --header-dir ${CMAKE_CURRENT_SOURCE_DIR}/include/reflex2
         )
+    endif()
+endif()
+
+if(REFLEX2_BUILD_TOOLS)
+    add_executable(reflex2_debug tools/reflex2_debug.cpp)
+    target_link_libraries(reflex2_debug PRIVATE reflex2)
+    set_target_properties(reflex2_debug PROPERTIES CXX_EXTENSIONS OFF)
+    reflex2_apply_warnings(reflex2_debug)
+
+    if(REFLEX2_BUILD_TESTS)
+        add_executable(test_debug_tool tests/test_debug_tool.cpp)
+        target_link_libraries(test_debug_tool PRIVATE reflex2)
+        set_target_properties(test_debug_tool PROPERTIES CXX_EXTENSIONS OFF)
+        reflex2_apply_warnings(test_debug_tool)
+        target_compile_definitions(test_debug_tool PRIVATE
+            REFLEX2_DEBUG_EXE_PATH="$<TARGET_FILE:reflex2_debug>"
+            REFLEX2_REPO_ROOT_PATH="${CMAKE_CURRENT_SOURCE_DIR}"
+        )
+        add_test(NAME test_debug_tool COMMAND test_debug_tool $<TARGET_FILE:reflex2_debug> ${CMAKE_CURRENT_SOURCE_DIR})
     endif()
 endif()
