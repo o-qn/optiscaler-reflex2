@@ -148,6 +148,15 @@ struct TracePresentEvent
     uint32_t height = 1080;
     bool hostFgActive = false;
     bool hasDepth = true;
+
+    // Optional Phase 2 telemetry (omitted when unset; Phase 1 JSONL traces stay 100% compatible).
+    bool hasLatchTelemetry = false;
+    uint32_t lateLatchMode = 0; // 0 = Off, 1 = QueueWait, 2 = BoundedPresentWait
+    uint64_t preWarpDoneUs = 0;
+    uint64_t cpuLatchUs = 0;
+    uint64_t gpuDoneUs = 0;
+    float translationLeadMeters = 0.0f;
+    float borderUncoveredPct = 0.0f;
 };
 
 struct TraceMvProbeEvent
@@ -1068,6 +1077,27 @@ inline std::string serializeTraceEvent(const TraceEvent& ev)
         out.append(ev.present.hostFgActive ? "true" : "false");
         out.append(",\"depth\":");
         out.append(ev.present.hasDepth ? "true" : "false");
+        if (ev.present.hasLatchTelemetry)
+        {
+            out.append(",\"latchMode\":");
+            out.append(std::to_string(ev.present.lateLatchMode));
+            out.append(",\"preWarpDoneUs\":");
+            out.append(std::to_string(ev.present.preWarpDoneUs));
+            out.append(",\"cpuLatchUs\":");
+            out.append(std::to_string(ev.present.cpuLatchUs));
+            out.append(",\"gpuDoneUs\":");
+            out.append(std::to_string(ev.present.gpuDoneUs));
+        }
+        if (ev.present.translationLeadMeters != 0.0f)
+        {
+            out.append(",\"transLeadM\":");
+            trace_detail::appendFloat(out, ev.present.translationLeadMeters);
+        }
+        if (ev.present.borderUncoveredPct != 0.0f)
+        {
+            out.append(",\"borderUncovPct\":");
+            trace_detail::appendFloat(out, ev.present.borderUncoveredPct);
+        }
         break;
     case TraceEventType::MvProbe:
     {
@@ -1279,9 +1309,22 @@ inline bool parseTraceEvent(std::string_view line, TraceEvent& out, std::string*
             !trace_detail::readOptUint32(root, "w", ev.present.width) ||
             !trace_detail::readOptUint32(root, "h", ev.present.height) ||
             !trace_detail::readOptBool(root, "fg", ev.present.hostFgActive) ||
-            !trace_detail::readOptBool(root, "depth", ev.present.hasDepth))
+            !trace_detail::readOptBool(root, "depth", ev.present.hasDepth) ||
+            !trace_detail::readOptUint32(root, "latchMode", ev.present.lateLatchMode) ||
+            !trace_detail::readOptUint64(root, "preWarpDoneUs", ev.present.preWarpDoneUs) ||
+            !trace_detail::readOptUint64(root, "cpuLatchUs", ev.present.cpuLatchUs) ||
+            !trace_detail::readOptUint64(root, "gpuDoneUs", ev.present.gpuDoneUs) ||
+            !trace_detail::readOptFloat(root, "transLeadM", ev.present.translationLeadMeters) ||
+            !trace_detail::readOptFloat(root, "borderUncovPct", ev.present.borderUncoveredPct))
         {
             return setErr("invalid field in present event");
+        }
+        if (ev.present.lateLatchMode > 2u)
+            return setErr("invalid 'latchMode' in present event (expected 0, 1, or 2)");
+        if (root.find("latchMode") != nullptr || root.find("preWarpDoneUs") != nullptr ||
+            root.find("cpuLatchUs") != nullptr || root.find("gpuDoneUs") != nullptr)
+        {
+            ev.present.hasLatchTelemetry = true;
         }
         break;
     case TraceEventType::MvProbe:
@@ -1521,6 +1564,17 @@ class TraceRecorder
         ev.type = TraceEventType::Present;
         ev.timestampUs = timestampUs;
         ev.present = { frameId, width, height, hostFgActive, hasDepth };
+        writeLocked(ev);
+    }
+
+    void recordPresentWithTelemetry(uint64_t timestampUs, const TracePresentEvent& present)
+    {
+        if (!isEnabled())
+            return;
+        TraceEvent ev {};
+        ev.type = TraceEventType::Present;
+        ev.timestampUs = timestampUs;
+        ev.present = present;
         writeLocked(ev);
     }
 

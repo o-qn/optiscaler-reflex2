@@ -130,12 +130,19 @@ struct ReplaySummary
     float maxWarpAngleDeg = 0.0f;
     float meanWarpAngleDeg = 0.0f;
     float maxErrorDeg = 0.0f;
+    float p95ErrorDeg = 0.0f;
     bool hasGroundTruth = false;
     float softCapClipPct = 0.0f;
     float fgLockRatePct = 100.0f;
     float meanAnchorAgeMs = 0.0f;
     float p95AnchorAgeMs = 0.0f;
     float meanLatencySavedMs = 0.0f;
+    bool hasLatchTelemetry = false;
+    float turnToGpuP50Ms = 0.0f;
+    float turnToGpuP95Ms = 0.0f;
+    float meanLateLatchGainMs = 0.0f;
+    bool hasBorderTelemetry = false;
+    float meanBorderUncoveredPct = 0.0f;
     float maxMatrixInvResidual = 0.0f;
     uint32_t mvProbeFrames = 0;
     uint32_t mvProbeValidFrames = 0;
@@ -198,6 +205,17 @@ bool parseUint32Arg(const char* str, uint32_t& out)
         return false;
     out = static_cast<uint32_t>(v);
     return true;
+}
+
+float computePercentile(std::vector<float> vals, double pct)
+{
+    if (vals.empty())
+        return 0.0f;
+    std::sort(vals.begin(), vals.end());
+    const double clamped = std::clamp(pct, 0.0, 100.0);
+    const size_t idx = std::min(vals.size() - 1u,
+                                static_cast<size_t>(std::floor((clamped / 100.0) * static_cast<double>(vals.size()))));
+    return vals[idx];
 }
 
 float computeMatrixInverseResidual(const float mat32[32])
@@ -686,6 +704,10 @@ ReplayResult runReplay(const std::vector<TraceEvent>& events, size_t skippedLine
 
     std::vector<float> anchorAgesMs;
     std::vector<float> latencySavedMsList;
+    std::vector<float> errorDegList;
+    std::vector<float> turnToGpuMsList;
+    std::vector<float> latchGainMsList;
+    std::vector<float> borderUncovList;
     double warpAngleSum = 0.0;
 
     auto lookupSimStart = [&](uint32_t fid, uint64_t& ts, int64_t& mx, int64_t& my, uint64_t& seq, uint64_t& tx,
@@ -1176,6 +1198,7 @@ ReplayResult runReplay(const std::vector<TraceEvent>& events, size_t skippedLine
                                 fr.errorDeg = std::hypot(outYaw - trueYaw, outPitch - truePitch);
                                 res.summary.hasGroundTruth = true;
                                 res.summary.maxErrorDeg = std::max(res.summary.maxErrorDeg, fr.errorDeg);
+                                errorDegList.push_back(fr.errorDeg);
                             }
 
                             const float mag = std::hypot(outYaw, outPitch);
@@ -1201,6 +1224,26 @@ ReplayResult runReplay(const std::vector<TraceEvent>& events, size_t skippedLine
             }
 
             anchorAgesMs.push_back(anchorAgeMs);
+            if (ev.present.hasLatchTelemetry)
+            {
+                res.summary.hasLatchTelemetry = true;
+                if (ev.present.gpuDoneUs >= anchorUs)
+                    turnToGpuMsList.push_back(static_cast<float>(ev.present.gpuDoneUs - anchorUs) * 0.001f);
+                if (ev.present.cpuLatchUs >= ev.timestampUs)
+                    latchGainMsList.push_back(static_cast<float>(ev.present.cpuLatchUs - ev.timestampUs) * 0.001f);
+                else
+                    latchGainMsList.push_back(0.0f);
+                if (ev.present.borderUncoveredPct > 0.0f)
+                {
+                    res.summary.hasBorderTelemetry = true;
+                    borderUncovList.push_back(ev.present.borderUncoveredPct);
+                }
+            }
+            else if (ev.present.borderUncoveredPct > 0.0f)
+            {
+                res.summary.hasBorderTelemetry = true;
+                borderUncovList.push_back(ev.present.borderUncoveredPct);
+            }
             res.frames.push_back(fr);
             break;
         }
@@ -1244,6 +1287,25 @@ ReplayResult runReplay(const std::vector<TraceEvent>& events, size_t skippedLine
     {
         const double sum = std::accumulate(latencySavedMsList.begin(), latencySavedMsList.end(), 0.0);
         res.summary.meanLatencySavedMs = static_cast<float>(sum / static_cast<double>(latencySavedMsList.size()));
+    }
+    if (!errorDegList.empty())
+    {
+        res.summary.p95ErrorDeg = computePercentile(errorDegList, 95.0);
+    }
+    if (!turnToGpuMsList.empty())
+    {
+        res.summary.turnToGpuP50Ms = computePercentile(turnToGpuMsList, 50.0);
+        res.summary.turnToGpuP95Ms = computePercentile(turnToGpuMsList, 95.0);
+    }
+    if (!latchGainMsList.empty())
+    {
+        const double sum = std::accumulate(latchGainMsList.begin(), latchGainMsList.end(), 0.0);
+        res.summary.meanLateLatchGainMs = static_cast<float>(sum / static_cast<double>(latchGainMsList.size()));
+    }
+    if (!borderUncovList.empty())
+    {
+        const double sum = std::accumulate(borderUncovList.begin(), borderUncovList.end(), 0.0);
+        res.summary.meanBorderUncoveredPct = static_cast<float>(sum / static_cast<double>(borderUncovList.size()));
     }
 
     // Anomaly checks.
@@ -1358,7 +1420,15 @@ void printReplayText(const ReplayResult& res, bool summaryOnly)
     std::cout << "\n";
     std::cout << "Latency               : anchorAge mean=" << fmtFloat(s.meanAnchorAgeMs, 2)
               << " ms, p95=" << fmtFloat(s.p95AnchorAgeMs, 2) << " ms, meanSaved=" << fmtFloat(s.meanLatencySavedMs, 2)
-              << " ms\n";
+              << " ms";
+    if (s.hasLatchTelemetry)
+    {
+        std::cout << ", turnToGpu p50=" << fmtFloat(s.turnToGpuP50Ms, 2) << " ms, p95=" << fmtFloat(s.turnToGpuP95Ms, 2)
+                  << " ms, latchGain=" << fmtFloat(s.meanLateLatchGainMs, 2) << " ms";
+    }
+    std::cout << "\n";
+    if (s.hasBorderTelemetry)
+        std::cout << "Border Uncovered      : mean=" << fmtFloat(s.meanBorderUncoveredPct, 2) << "%\n";
     std::cout << "Matrix Inv Residual   : max=" << fmtSci(s.maxMatrixInvResidual, 2) << "\n";
     if (s.mvProbeFrames > 0u)
         std::cout << "MV Probes             : " << s.mvProbeValidFrames << "/" << s.mvProbeFrames << " valid\n";
@@ -1471,9 +1541,16 @@ void printReplayJson(const ReplayResult& res, bool summaryOnly)
     std::cout << "    \"meanWarpAngleDeg\": " << fmtFloat(s.meanWarpAngleDeg, 4) << ",\n";
     std::cout << "    \"softCapClipPct\": " << fmtFloat(s.softCapClipPct, 2) << ",\n";
     std::cout << "    \"maxErrorDeg\": " << fmtFloat(s.maxErrorDeg, 4) << ",\n";
+    std::cout << "    \"p95ErrorDeg\": " << fmtFloat(s.p95ErrorDeg, 4) << ",\n";
     std::cout << "    \"meanAnchorAgeMs\": " << fmtFloat(s.meanAnchorAgeMs, 3) << ",\n";
     std::cout << "    \"p95AnchorAgeMs\": " << fmtFloat(s.p95AnchorAgeMs, 3) << ",\n";
     std::cout << "    \"meanLatencySavedMs\": " << fmtFloat(s.meanLatencySavedMs, 3) << ",\n";
+    std::cout << "    \"hasLatchTelemetry\": " << (s.hasLatchTelemetry ? "true" : "false") << ",\n";
+    std::cout << "    \"turnToGpuP50Ms\": " << fmtFloat(s.turnToGpuP50Ms, 3) << ",\n";
+    std::cout << "    \"turnToGpuP95Ms\": " << fmtFloat(s.turnToGpuP95Ms, 3) << ",\n";
+    std::cout << "    \"meanLateLatchGainMs\": " << fmtFloat(s.meanLateLatchGainMs, 3) << ",\n";
+    std::cout << "    \"hasBorderTelemetry\": " << (s.hasBorderTelemetry ? "true" : "false") << ",\n";
+    std::cout << "    \"meanBorderUncoveredPct\": " << fmtFloat(s.meanBorderUncoveredPct, 3) << ",\n";
     std::cout << "    \"maxMatrixInvResidual\": " << fmtSci(s.maxMatrixInvResidual, 3) << "\n";
     std::cout << "  },\n";
 
@@ -2699,6 +2776,993 @@ int cmdDoctor(int argc, char** argv)
     return allPassed ? 0 : 1;
 }
 
+// ============================================================================
+// Subcommand: simulate-latch (models Off vs QueueWait vs BoundedPresentWait)
+// ============================================================================
+
+struct LatchModeStats
+{
+    const char* modeName = "Off";
+    uint32_t samples = 0;
+    uint32_t misses = 0;
+    float p50TurnToGpuMs = 0.0f;
+    float p95TurnToGpuMs = 0.0f;
+    float p99TurnToGpuMs = 0.0f;
+    float avgRawGpuMs = 0.0f;
+    float avgGainMs = 0.0f;
+    float p95GainMs = 0.0f;
+    float p95ResidualDeg = 0.0f;
+    float maxResidualDeg = 0.0f;
+    float missPct = 0.0f;
+};
+
+struct LatchScenarioReport
+{
+    std::string name;
+    float avgFrameTimeMs = 16.667f;
+    float presentWaitCapMs = 12.0f;
+    std::array<LatchModeStats, 3> modes {};
+};
+
+LatchScenarioReport simulateLatchOnEvents(const std::string& name, const std::vector<TraceEvent>& events,
+                                          double queueMs, double preWarpMs, double watchdogMs, double presentWaitCapMs)
+{
+    LatchScenarioReport out {};
+    out.name = name;
+    out.modes[0].modeName = "Off";
+    out.modes[1].modeName = "QueueWait";
+    out.modes[2].modeName = "BoundedPresentWait";
+
+    // Build chronological mouse prefix sums and calibrate sensitivity via real CameraTracker.
+    MouseDeltaRing ring {};
+    CameraTracker tracker {};
+    WarpConfig cfg {};
+    int64_t lastArrX = 0;
+    int64_t lastArrY = 0;
+    bool haveLastArr = false;
+
+    struct MousePoint
+    {
+        uint64_t ts = 0;
+        int64_t totalX = 0;
+        int64_t totalY = 0;
+    };
+    std::vector<MousePoint> mouseLog;
+    mouseLog.reserve(events.size());
+    int64_t cumX = 0;
+    int64_t cumY = 0;
+
+    struct PresentObs
+    {
+        uint64_t submitUs = 0;
+        uint64_t anchorUs = 0;
+        float yawDegPerCnt = 0.06f;
+        float pitchDegPerCnt = -0.06f;
+        float maxAngleDeg = 20.0f;
+    };
+    std::vector<PresentObs> presents;
+    std::vector<float> frameIntervalsMs;
+    uint64_t prevPresentUs = 0;
+
+    auto lookupSimStart = [&](uint32_t fid, uint64_t& ts, int64_t& mx, int64_t& my) -> bool
+    {
+        bool hasM = false;
+        return tracker.findSimulationStart(fid, ts, &mx, &my, &hasM) && hasM;
+    };
+
+    for (const TraceEvent& ev : events)
+    {
+        switch (ev.type)
+        {
+        case TraceEventType::Config:
+            cfg = ev.config.config;
+            break;
+        case TraceEventType::RawMouse:
+            cumX += ev.rawMouse.dx;
+            cumY += ev.rawMouse.dy;
+            mouseLog.push_back({ ev.timestampUs, cumX, cumY });
+            ring.push(ev.rawMouse.dx, ev.rawMouse.dy, ev.timestampUs);
+            break;
+        case TraceEventType::SimStart:
+        {
+            int64_t mx = ev.simMarker.mouseX;
+            int64_t my = ev.simMarker.mouseY;
+            uint64_t tx = ev.simMarker.travelX;
+            uint64_t ty = ev.simMarker.travelY;
+            uint64_t seq = ring.currentSeq();
+            bool hasM = ev.simMarker.hasMouse;
+            if (seq > 0u)
+            {
+                ring.currentTotalsAndTravel(mx, my, tx, ty);
+                hasM = true;
+            }
+            tracker.recordSimulationStart(ev.simMarker.frameId, ev.timestampUs, mx, my, hasM, seq, tx, ty);
+            break;
+        }
+        case TraceEventType::SimEnd:
+        {
+            int64_t mx = ev.simMarker.mouseX;
+            int64_t my = ev.simMarker.mouseY;
+            uint64_t tx = ev.simMarker.travelX;
+            uint64_t ty = ev.simMarker.travelY;
+            uint64_t seq = ring.currentSeq();
+            bool hasM = ev.simMarker.hasMouse;
+            if (seq > 0u)
+            {
+                ring.currentTotalsAndTravel(mx, my, tx, ty);
+                hasM = true;
+            }
+            tracker.recordSimulationEnd(ev.simMarker.frameId, ev.timestampUs, mx, my, hasM, seq, tx, ty);
+            break;
+        }
+        case TraceEventType::Camera:
+        {
+            tracker.recordCamera(ev.camera.cam);
+            int64_t cx = 0, cy = 0;
+            ring.currentTotals(cx, cy);
+            const int32_t arrDx = haveLastArr ? static_cast<int32_t>(cx - lastArrX) : 0;
+            const int32_t arrDy = haveLastArr ? static_cast<int32_t>(cy - lastArrY) : 0;
+            lastArrX = cx;
+            lastArrY = cy;
+            haveLastArr = true;
+            CameraConstants prevCam {}, curCam {};
+            if (tracker.findCameraPair(ev.camera.cam.frameId, prevCam, curCam))
+            {
+                uint64_t ts0 = 0, ts1 = 0;
+                int64_t sx0 = 0, sy0 = 0, sx1 = 0, sy1 = 0;
+                const bool hasStart =
+                    lookupSimStart(prevCam.frameId, ts0, sx0, sy0) && lookupSimStart(curCam.frameId, ts1, sx1, sy1);
+                const int32_t dx = hasStart ? static_cast<int32_t>(sx1 - sx0) : arrDx;
+                const int32_t dy = hasStart ? static_cast<int32_t>(sy1 - sy0) : arrDy;
+                tracker.updateCalibration(prevCam, curCam, dx, dy, arrDx, arrDy);
+            }
+            break;
+        }
+        case TraceEventType::Present:
+        {
+            if (prevPresentUs > 0u && ev.timestampUs > prevPresentUs)
+            {
+                const float dtMs = static_cast<float>(ev.timestampUs - prevPresentUs) * 0.001f;
+                if (dtMs >= 1.0f && dtMs <= 100.0f)
+                    frameIntervalsMs.push_back(dtMs);
+            }
+            prevPresentUs = ev.timestampUs;
+
+            CameraConstants latestCam {};
+            if (!tracker.latestCamera(latestCam))
+                break;
+
+            uint64_t anchorUs = latestCam.timestampUs;
+            int64_t sx = 0, sy = 0;
+            lookupSimStart(latestCam.frameId, anchorUs, sx, sy);
+            const float yawSens =
+                tracker.isYawTrusted() ? tracker.signedYawDegPerCount() : cfg.sensitivityYawDegPerCount;
+            const float pitchSens = tracker.isPitchTrusted() ? tracker.signedPitchDegPerCount()
+                                                             : (cfg.invertY ? cfg.sensitivityPitchDegPerCount
+                                                                            : -cfg.sensitivityPitchDegPerCount);
+            const float maxAng = CameraTracker::effectiveMaxAngleDeg(latestCam, cfg, 1.0f);
+            presents.push_back({ ev.timestampUs, anchorUs, yawSens, pitchSens, maxAng });
+            break;
+        }
+        default:
+            break;
+        }
+    }
+
+    auto mouseTotalsAt = [&](uint64_t tUs, int64_t& outX, int64_t& outY)
+    {
+        if (mouseLog.empty())
+        {
+            outX = 0;
+            outY = 0;
+            return;
+        }
+        auto it = std::upper_bound(mouseLog.begin(), mouseLog.end(), tUs,
+                                   [](uint64_t val, const MousePoint& p) { return val < p.ts; });
+        if (it == mouseLog.begin())
+        {
+            outX = 0;
+            outY = 0;
+            return;
+        }
+        --it;
+        outX = it->totalX;
+        outY = it->totalY;
+    };
+
+    double avgFt = 16.667;
+    if (!frameIntervalsMs.empty())
+        avgFt = std::accumulate(frameIntervalsMs.begin(), frameIntervalsMs.end(), 0.0) /
+                static_cast<double>(frameIntervalsMs.size());
+    out.avgFrameTimeMs = static_cast<float>(avgFt);
+    const double boundedCapMs = std::clamp(avgFt * 0.75, 0.0, presentWaitCapMs);
+    out.presentWaitCapMs = static_cast<float>(boundedCapMs);
+
+    const uint64_t watchdogUs = static_cast<uint64_t>(std::max(0.0, watchdogMs) * 1000.0);
+    const uint64_t capUs = static_cast<uint64_t>(boundedCapMs * 1000.0);
+    constexpr uint64_t kWarpExecUs = 350ull; // ~0.35 ms Latewarp compute stage
+
+    std::array<std::vector<float>, 3> effLatMs;
+    std::array<std::vector<float>, 3> rawGpuMs;
+    std::array<std::vector<float>, 3> gainMs;
+    std::array<std::vector<float>, 3> resDeg;
+
+    for (size_t i = 0; i < presents.size(); ++i)
+    {
+        const PresentObs& p = presents[i];
+        // Deterministic render-queue jitter (+/-15%) with periodic mild hitch every 23rd frame.
+        const double jitter = 1.0 + 0.15 * std::sin(static_cast<double>(i) * 1.73);
+        const double hitch = (i > 0u && (i % 23u) == 0u) ? 1.35 : 1.0;
+        const double qUsD = std::max(0.0, queueMs * 1000.0 * jitter * hitch);
+        const double pwUsD = std::max(0.0, preWarpMs * 1000.0);
+        const uint64_t tSubmit = p.submitUs;
+        const uint64_t tPreWarpDone = tSubmit + static_cast<uint64_t>(std::llround(qUsD + pwUsD));
+        const uint64_t tGpuWarpDone = tPreWarpDone + kWarpExecUs;
+        const uint64_t waitNeededUs = tPreWarpDone - tSubmit;
+        const double anchorToGpuMs =
+            (tGpuWarpDone >= p.anchorUs) ? static_cast<double>(tGpuWarpDone - p.anchorUs) * 0.001 : 0.0;
+
+        int64_t gtX = 0, gtY = 0;
+        mouseTotalsAt(tGpuWarpDone, gtX, gtY);
+
+        for (int m = 0; m < 3; ++m)
+        {
+            uint64_t capturedUs = tSubmit;
+            bool missed = false;
+            if (m == 0)
+            {
+                capturedUs = tSubmit;
+            }
+            else if (m == 1)
+            {
+                // QueueWait: watchdog measures total wait for preWarpDoneFence_; on timeout falls back safely.
+                if (waitNeededUs <= watchdogUs)
+                {
+                    capturedUs = tPreWarpDone;
+                }
+                else
+                {
+                    capturedUs = tSubmit;
+                    missed = true;
+                }
+            }
+            else
+            {
+                // BoundedPresentWait: waits up to min(0.75 * avgFrameTime, cap) and refreshes matrix at timeout.
+                if (waitNeededUs <= capUs)
+                {
+                    capturedUs = tPreWarpDone;
+                }
+                else
+                {
+                    capturedUs = tSubmit + capUs;
+                    missed = true;
+                }
+            }
+
+            const double gMs = (capturedUs >= tSubmit) ? static_cast<double>(capturedUs - tSubmit) * 0.001 : 0.0;
+            const double effMs = std::max(0.0, anchorToGpuMs - gMs);
+
+            int64_t capX = 0, capY = 0;
+            mouseTotalsAt(capturedUs, capX, capY);
+            const float errYaw = std::fabs(static_cast<float>(gtX - capX) * p.yawDegPerCnt);
+            const float errPitch = std::fabs(static_cast<float>(gtY - capY) * p.pitchDegPerCnt);
+            const float errDeg = std::min(p.maxAngleDeg, std::hypot(errYaw, errPitch));
+
+            effLatMs[m].push_back(static_cast<float>(effMs));
+            rawGpuMs[m].push_back(static_cast<float>(anchorToGpuMs));
+            gainMs[m].push_back(static_cast<float>(gMs));
+            resDeg[m].push_back(errDeg);
+            ++out.modes[m].samples;
+            if (missed)
+                ++out.modes[m].misses;
+        }
+    }
+
+    for (int m = 0; m < 3; ++m)
+    {
+        LatchModeStats& st = out.modes[m];
+        if (st.samples == 0u)
+            continue;
+        st.p50TurnToGpuMs = computePercentile(effLatMs[m], 50.0);
+        st.p95TurnToGpuMs = computePercentile(effLatMs[m], 95.0);
+        st.p99TurnToGpuMs = computePercentile(effLatMs[m], 99.0);
+        st.avgRawGpuMs = static_cast<float>(std::accumulate(rawGpuMs[m].begin(), rawGpuMs[m].end(), 0.0) /
+                                            static_cast<double>(st.samples));
+        st.avgGainMs = static_cast<float>(std::accumulate(gainMs[m].begin(), gainMs[m].end(), 0.0) /
+                                          static_cast<double>(st.samples));
+        st.p95GainMs = computePercentile(gainMs[m], 95.0);
+        st.p95ResidualDeg = computePercentile(resDeg[m], 95.0);
+        st.maxResidualDeg = *std::max_element(resDeg[m].begin(), resDeg[m].end());
+        st.missPct = 100.0f * static_cast<float>(st.misses) / static_cast<float>(st.samples);
+    }
+
+    return out;
+}
+
+int cmdSimulateLatch(int argc, char** argv)
+{
+    std::string tracePath;
+    std::string scenario = "all";
+    double queueMs = 12.0;
+    double preWarpMs = 0.8;
+    double watchdogMs = 2.5;
+    double presentWaitCapMs = 12.0;
+    OutputFormat fmt = OutputFormat::Text;
+
+    for (int i = 0; i < argc; ++i)
+    {
+        const std::string_view arg(argv[i]);
+        auto nextDouble = [&](double& dst) -> bool
+        {
+            if (i + 1 >= argc || !parseDoubleArg(argv[i + 1], dst) || dst < 0.0)
+            {
+                std::cerr << "Invalid non-negative value for " << arg << "\n";
+                return false;
+            }
+            ++i;
+            return true;
+        };
+        if (arg == "--trace" && i + 1 < argc)
+        {
+            tracePath = argv[++i];
+        }
+        else if (arg == "--scenario" && i + 1 < argc)
+        {
+            scenario = argv[++i];
+        }
+        else if (arg == "--queue-ms")
+        {
+            if (!nextDouble(queueMs))
+                return 1;
+        }
+        else if (arg == "--pre-warp-ms")
+        {
+            if (!nextDouble(preWarpMs))
+                return 1;
+        }
+        else if (arg == "--watchdog-ms")
+        {
+            if (!nextDouble(watchdogMs))
+                return 1;
+        }
+        else if (arg == "--present-wait-cap-ms")
+        {
+            if (!nextDouble(presentWaitCapMs))
+                return 1;
+        }
+        else if (arg == "--format" && i + 1 < argc)
+        {
+            const std::string_view f(argv[++i]);
+            if (f == "text")
+                fmt = OutputFormat::Text;
+            else if (f == "json")
+                fmt = OutputFormat::Json;
+            else
+            {
+                std::cerr << "Unsupported --format for simulate-latch: " << f << " (expected text|json)\n";
+                return 1;
+            }
+        }
+        else
+        {
+            std::cerr << "Unknown or incomplete argument: " << arg << "\n";
+            return 1;
+        }
+    }
+
+    std::vector<LatchScenarioReport> reports;
+    if (!tracePath.empty())
+    {
+        std::vector<TraceEvent> events;
+        std::string err;
+        if (!readTraceFile(tracePath, events, nullptr, &err))
+        {
+            std::cerr << "Error: " << err << "\n";
+            return 1;
+        }
+        reports.push_back(simulateLatchOnEvents(tracePath, events, queueMs, preWarpMs, watchdogMs, presentWaitCapMs));
+    }
+    else
+    {
+        std::vector<std::string> names;
+        if (scenario == "all")
+        {
+            for (const auto& s : kScenarios)
+                names.emplace_back(s.name);
+        }
+        else
+        {
+            bool found = false;
+            for (const auto& s : kScenarios)
+            {
+                if (scenario == s.name)
+                {
+                    found = true;
+                    break;
+                }
+            }
+            if (!found)
+            {
+                std::cerr << "Unknown scenario: " << scenario << "\n";
+                return 1;
+            }
+            names.push_back(scenario);
+        }
+        for (const auto& name : names)
+        {
+            std::vector<TraceEvent> events;
+            generateScenarioTrace(name, events);
+            reports.push_back(simulateLatchOnEvents(name, events, queueMs, preWarpMs, watchdogMs, presentWaitCapMs));
+        }
+    }
+
+    if (fmt == OutputFormat::Json)
+    {
+        std::cout << "{\n";
+        std::cout << "  \"params\": {\"queueMs\": " << fmtFloat(queueMs, 2)
+                  << ", \"preWarpMs\": " << fmtFloat(preWarpMs, 2) << ", \"watchdogMs\": " << fmtFloat(watchdogMs, 2)
+                  << ", \"presentWaitCapMs\": " << fmtFloat(presentWaitCapMs, 2) << "},\n";
+        std::cout << "  \"reports\": [";
+        for (size_t i = 0; i < reports.size(); ++i)
+        {
+            const auto& r = reports[i];
+            if (i > 0u)
+                std::cout << ",";
+            std::cout << "\n    {\"name\": " << jsonEscape(r.name)
+                      << ", \"avgFrameTimeMs\": " << fmtFloat(r.avgFrameTimeMs, 3)
+                      << ", \"presentWaitCapMs\": " << fmtFloat(r.presentWaitCapMs, 3) << ", \"modes\": [";
+            for (int m = 0; m < 3; ++m)
+            {
+                const auto& st = r.modes[m];
+                if (m > 0)
+                    std::cout << ",";
+                std::cout << "\n      {\"mode\": " << jsonEscape(st.modeName) << ", \"samples\": " << st.samples
+                          << ", \"p50TurnToGpuMs\": " << fmtFloat(st.p50TurnToGpuMs, 3)
+                          << ", \"p95TurnToGpuMs\": " << fmtFloat(st.p95TurnToGpuMs, 3)
+                          << ", \"p99TurnToGpuMs\": " << fmtFloat(st.p99TurnToGpuMs, 3)
+                          << ", \"avgRawGpuMs\": " << fmtFloat(st.avgRawGpuMs, 3)
+                          << ", \"avgGainMs\": " << fmtFloat(st.avgGainMs, 3)
+                          << ", \"p95GainMs\": " << fmtFloat(st.p95GainMs, 3)
+                          << ", \"p95ResidualDeg\": " << fmtFloat(st.p95ResidualDeg, 4)
+                          << ", \"maxResidualDeg\": " << fmtFloat(st.maxResidualDeg, 4)
+                          << ", \"watchdogMissPct\": " << fmtFloat(st.missPct, 2) << "}";
+            }
+            std::cout << "\n    ]}";
+        }
+        std::cout << "\n  ]\n}\n";
+        return 0;
+    }
+
+    std::cout << "=== Reflex 2 Late-Latch Simulation (queue=" << fmtFloat(queueMs, 1)
+              << " ms, preWarp=" << fmtFloat(preWarpMs, 1) << " ms, watchdog=" << fmtFloat(watchdogMs, 1)
+              << " ms, presentWaitCap=" << fmtFloat(presentWaitCapMs, 1) << " ms) ===\n";
+    std::cout << "Scenario          Mode                P50ms   P95ms   P99ms   GainAvg  GainP95  ErrMaxDeg  Miss%\n";
+    std::cout << "----------------  ------------------  ------  ------  ------  -------  -------  ---------  ------\n";
+    bool anyTightWatchdog = false;
+    for (const auto& r : reports)
+    {
+        for (int m = 0; m < 3; ++m)
+        {
+            const auto& st = r.modes[m];
+            std::cout << std::left << std::setw(16) << (m == 0 ? r.name : std::string("")) << "  " << std::setw(18)
+                      << st.modeName << std::right << "  " << std::setw(6) << fmtFloat(st.p50TurnToGpuMs, 2) << "  "
+                      << std::setw(6) << fmtFloat(st.p95TurnToGpuMs, 2) << "  " << std::setw(6)
+                      << fmtFloat(st.p99TurnToGpuMs, 2) << "  " << std::setw(7) << fmtFloat(st.avgGainMs, 2) << "  "
+                      << std::setw(7) << fmtFloat(st.p95GainMs, 2) << "  " << std::setw(9)
+                      << fmtFloat(st.maxResidualDeg, 3) << "  " << std::setw(6) << fmtFloat(st.missPct, 1) << "\n";
+            if (m == 1 && st.missPct > 25.0f)
+                anyTightWatchdog = true;
+        }
+    }
+    if (anyTightWatchdog)
+    {
+        std::cout << "\n[hint] QueueWait watchdog (" << fmtFloat(watchdogMs, 1) << " ms) timed out frequently at "
+                  << fmtFloat(queueMs + preWarpMs, 1)
+                  << " ms render+pre-warp queue depth. Raise --watchdog-ms or use BoundedPresentWait.\n";
+    }
+    return 0;
+}
+
+// ============================================================================
+// Subcommand: inspect-border (raw crop vs mirror_pad vs temporal_border)
+// ============================================================================
+
+struct BorderCaseMetrics
+{
+    const char* name = "";
+    float prevYawDeg = 0.0f;
+    float targetYawDeg = 0.0f;
+    float rawUncoveredPct = 0.0f;
+    float mirrorPadUncoveredPct = 0.0f;
+    float mirrorPadMarginPct = 0.0f;
+    float temporalRecoveredPct = 0.0f;
+    float temporalFallbackPct = 0.0f;
+    float peakBorderPx = 0.0f;
+    float peakAfterMirrorPadPx = 0.0f;
+};
+
+BorderCaseMetrics evalBorderCase(const char* name, uint32_t width, uint32_t height, float vFovDeg, uint32_t padPx,
+                                 float prevYawDeg, float targetYawDeg)
+{
+    BorderCaseMetrics m {};
+    m.name = name;
+    m.prevYawDeg = prevYawDeg;
+    m.targetYawDeg = targetYawDeg;
+
+    const float aspect = static_cast<float>(width) / static_cast<float>(height);
+    const float fovYRad = math::degToRad(vFovDeg);
+    const Mat4 proj = math::buildPerspectiveProjection(fovYRad, aspect, 0.1f, 10000.0f, true);
+
+    const Vec3 pos { 0.0f, 0.0f, 0.0f };
+    const Vec3 r0 { 1.0f, 0.0f, 0.0f };
+    const Vec3 u0 { 0.0f, 1.0f, 0.0f };
+    const Vec3 f0 { 0.0f, 0.0f, 1.0f };
+
+    Vec3 rp {}, up {}, fp {};
+    Vec3 rt {}, ut {}, ft {};
+    math::rotateCameraBasis(r0, u0, f0, math::degToRad(prevYawDeg), 0.0f, rp, up, fp);
+    math::rotateCameraBasis(r0, u0, f0, math::degToRad(targetYawDeg), 0.0f, rt, ut, ft);
+
+    const Mat4 srcW2V = math::buildWorldToView(pos, r0, u0, f0, false);
+    const Mat4 prevW2V = math::buildWorldToView(pos, rp, up, fp, false);
+    const Mat4 tgtW2V = math::buildWorldToView(pos, rt, ut, ft, false);
+
+    float toDrawnBuf[32] {};
+    float toPrevBuf[32] {};
+    math::buildLatewarpMatrixBuffer(toDrawnBuf, tgtW2V, proj, srcW2V, proj);
+    math::buildLatewarpMatrixBuffer(toPrevBuf, tgtW2V, proj, prevW2V, proj);
+
+    Mat4 toDrawn {};
+    Mat4 toPrev {};
+    std::memcpy(toDrawn.m, toDrawnBuf, sizeof(float) * 16);
+    std::memcpy(toPrev.m, toPrevBuf, sizeof(float) * 16);
+
+    const float padFracX = (width > 0u) ? (static_cast<float>(padPx) / static_cast<float>(width)) : 0.0f;
+    const float padFracY = (height > 0u) ? (static_cast<float>(padPx) / static_cast<float>(height)) : 0.0f;
+    constexpr float kPrevSafeMargin = 0.005f;
+
+    constexpr int kGridW = 160;
+    constexpr int kGridH = 90;
+    uint32_t total = 0u;
+    uint32_t rawUncov = 0u;
+    uint32_t mirrorUncov = 0u;
+    uint32_t mirrorMargin = 0u;
+    uint32_t tempRecov = 0u;
+    uint32_t tempFallback = 0u;
+    float maxEdgePx = 0.0f;
+    float maxAfterPadPx = 0.0f;
+
+    for (int iy = 0; iy < kGridH; ++iy)
+    {
+        const float v = (static_cast<float>(iy) + 0.5f) / static_cast<float>(kGridH);
+        const float ndcY = 1.0f - 2.0f * v;
+        for (int ix = 0; ix < kGridW; ++ix)
+        {
+            const float u = (static_cast<float>(ix) + 0.5f) / static_cast<float>(kGridW);
+            const float ndcX = 2.0f * u - 1.0f;
+            const float clipIn[4] = { ndcX, ndcY, 0.5f, 1.0f };
+            float srcClip[4] {};
+            float prevClip[4] {};
+            math::mat4TransformRowVec4(clipIn, toDrawn, srcClip);
+            math::mat4TransformRowVec4(clipIn, toPrev, prevClip);
+
+            const bool srcValidW = (srcClip[3] > 1e-4f);
+            const float srcU = srcValidW ? (0.5f + 0.5f * (srcClip[0] / srcClip[3])) : -10.0f;
+            const float srcV = srcValidW ? (0.5f - 0.5f * (srcClip[1] / srcClip[3])) : -10.0f;
+            const bool insideRaw = srcValidW && srcU >= 0.0f && srcU <= 1.0f && srcV >= 0.0f && srcV <= 1.0f;
+            const bool insideMirror = srcValidW && srcU >= -padFracX && srcU <= (1.0f + padFracX) &&
+                                      srcV >= -padFracY && srcV <= (1.0f + padFracY);
+
+            const float edgeDistX = std::min(u, 1.0f - u) * static_cast<float>(width);
+            const float edgeDistY = std::min(v, 1.0f - v) * static_cast<float>(height);
+            const float edgePx = std::min(edgeDistX, edgeDistY);
+
+            ++total;
+            if (!insideRaw)
+            {
+                ++rawUncov;
+                maxEdgePx = std::max(maxEdgePx, edgePx);
+
+                if (insideMirror)
+                {
+                    ++mirrorMargin;
+                }
+                else
+                {
+                    ++mirrorUncov;
+                    maxAfterPadPx = std::max(maxAfterPadPx, edgePx);
+                }
+
+                const bool prevValidW = (prevClip[3] > 1e-4f);
+                const float prevU = prevValidW ? (0.5f + 0.5f * (prevClip[0] / prevClip[3])) : -10.0f;
+                const float prevV = prevValidW ? (0.5f - 0.5f * (prevClip[1] / prevClip[3])) : -10.0f;
+                const bool insidePrev = prevValidW && prevU >= kPrevSafeMargin && prevU <= (1.0f - kPrevSafeMargin) &&
+                                        prevV >= kPrevSafeMargin && prevV <= (1.0f - kPrevSafeMargin);
+                if (insidePrev)
+                    ++tempRecov;
+                else
+                    ++tempFallback;
+            }
+        }
+    }
+
+    if (total > 0u)
+    {
+        m.rawUncoveredPct = 100.0f * static_cast<float>(rawUncov) / static_cast<float>(total);
+        m.mirrorPadUncoveredPct = 100.0f * static_cast<float>(mirrorUncov) / static_cast<float>(total);
+        m.mirrorPadMarginPct = 100.0f * static_cast<float>(mirrorMargin) / static_cast<float>(total);
+    }
+    if (rawUncov > 0u)
+    {
+        m.temporalRecoveredPct = 100.0f * static_cast<float>(tempRecov) / static_cast<float>(rawUncov);
+        m.temporalFallbackPct = 100.0f * static_cast<float>(tempFallback) / static_cast<float>(rawUncov);
+    }
+    m.peakBorderPx = maxEdgePx;
+    m.peakAfterMirrorPadPx = maxAfterPadPx;
+    return m;
+}
+
+int cmdInspectBorder(int argc, char** argv)
+{
+    uint32_t width = 1920u;
+    uint32_t height = 1080u;
+    uint32_t padPx = 32u;
+    double vFovDeg = 70.0;
+    double yawDps = 360.0;
+    double reversalDeg = 8.0;
+    double fps = 60.0;
+    OutputFormat fmt = OutputFormat::Text;
+
+    for (int i = 0; i < argc; ++i)
+    {
+        const std::string_view arg(argv[i]);
+        auto nextUint = [&](uint32_t& dst) -> bool
+        {
+            if (i + 1 >= argc || !parseUint32Arg(argv[i + 1], dst))
+            {
+                std::cerr << "Invalid unsigned integer for " << arg << "\n";
+                return false;
+            }
+            ++i;
+            return true;
+        };
+        auto nextDouble = [&](double& dst) -> bool
+        {
+            if (i + 1 >= argc || !parseDoubleArg(argv[i + 1], dst))
+            {
+                std::cerr << "Invalid number for " << arg << "\n";
+                return false;
+            }
+            ++i;
+            return true;
+        };
+        if (arg == "--width")
+        {
+            if (!nextUint(width))
+                return 1;
+        }
+        else if (arg == "--height")
+        {
+            if (!nextUint(height))
+                return 1;
+        }
+        else if (arg == "--pad")
+        {
+            if (!nextUint(padPx))
+                return 1;
+        }
+        else if (arg == "--fov-deg")
+        {
+            if (!nextDouble(vFovDeg))
+                return 1;
+        }
+        else if (arg == "--yaw-dps")
+        {
+            if (!nextDouble(yawDps))
+                return 1;
+        }
+        else if (arg == "--reversal-deg")
+        {
+            if (!nextDouble(reversalDeg))
+                return 1;
+        }
+        else if (arg == "--fps")
+        {
+            if (!nextDouble(fps))
+                return 1;
+        }
+        else if (arg == "--format" && i + 1 < argc)
+        {
+            const std::string_view f(argv[++i]);
+            if (f == "text")
+                fmt = OutputFormat::Text;
+            else if (f == "json")
+                fmt = OutputFormat::Json;
+            else
+            {
+                std::cerr << "Unsupported --format for inspect-border: " << f << " (expected text|json)\n";
+                return 1;
+            }
+        }
+        else
+        {
+            std::cerr << "Unknown or incomplete argument: " << arg << "\n";
+            return 1;
+        }
+    }
+
+    if (width == 0u || height == 0u || fps <= 0.1 || vFovDeg <= 5.0 || vFovDeg >= 165.0)
+    {
+        std::cerr << "Error: invalid resolution, fps, or fov-deg.\n";
+        return 1;
+    }
+
+    const float aspect = static_cast<float>(width) / static_cast<float>(height);
+    const float hFovDeg =
+        2.0f * math::radToDeg(std::atan(std::tan(math::degToRad(static_cast<float>(vFovDeg)) * 0.5f) * aspect));
+    const float steadyStepDeg = static_cast<float>(yawDps / fps);
+    const float revDeg = static_cast<float>(std::fabs(reversalDeg));
+
+    const std::array<BorderCaseMetrics, 2> cases = { {
+        evalBorderCase("steady-turn", width, height, static_cast<float>(vFovDeg), padPx, -steadyStepDeg, steadyStepDeg),
+        // Real reversal: camera moved from -revDeg (prev) to 0 (src), then player snapped back to -revDeg (target).
+        evalBorderCase("turn-reversal", width, height, static_cast<float>(vFovDeg), padPx, -revDeg, -revDeg),
+    } };
+
+    if (fmt == OutputFormat::Json)
+    {
+        std::cout << "{\n";
+        std::cout << "  \"width\": " << width << ", \"height\": " << height << ", \"padPx\": " << padPx
+                  << ", \"vFovDeg\": " << fmtFloat(vFovDeg, 2) << ", \"hFovDeg\": " << fmtFloat(hFovDeg, 2)
+                  << ", \"yawDps\": " << fmtFloat(yawDps, 2) << ", \"fps\": " << fmtFloat(fps, 2)
+                  << ", \"reversalDeg\": " << fmtFloat(revDeg, 2) << ",\n";
+        std::cout << "  \"cases\": [";
+        for (size_t i = 0; i < cases.size(); ++i)
+        {
+            const auto& c = cases[i];
+            if (i > 0u)
+                std::cout << ",";
+            std::cout << "\n    {\"case\": " << jsonEscape(c.name) << ", \"prevYawDeg\": " << fmtFloat(c.prevYawDeg, 3)
+                      << ", \"targetYawDeg\": " << fmtFloat(c.targetYawDeg, 3)
+                      << ", \"rawUncoveredPct\": " << fmtFloat(c.rawUncoveredPct, 3)
+                      << ", \"mirrorPadMarginPct\": " << fmtFloat(c.mirrorPadMarginPct, 3)
+                      << ", \"mirrorPadUncoveredPct\": " << fmtFloat(c.mirrorPadUncoveredPct, 3)
+                      << ", \"temporalRecoveredPct\": " << fmtFloat(c.temporalRecoveredPct, 2)
+                      << ", \"temporalFallbackPct\": " << fmtFloat(c.temporalFallbackPct, 2)
+                      << ", \"peakBorderPx\": " << fmtFloat(c.peakBorderPx, 1)
+                      << ", \"peakAfterMirrorPadPx\": " << fmtFloat(c.peakAfterMirrorPadPx, 1) << "}";
+        }
+        std::cout << "\n  ]\n}\n";
+        return 0;
+    }
+
+    std::cout << "=== Reflex 2 Border Reprojection Inspector (" << width << "x" << height
+              << ", vFOV=" << fmtFloat(vFovDeg, 1) << " deg / hFOV=" << fmtFloat(hFovDeg, 1) << " deg, pad=" << padPx
+              << " px, " << fmtFloat(fps, 0) << " fps) ===\n";
+    std::cout << "Case           RawUncov%  MirrMargin%  MirrUncov%  PrevRecov%  2DFallback%  PeakPx  AfterPadPx\n";
+    std::cout << "-------------  ---------  -----------  ----------  ----------  -----------  ------  ----------\n";
+    for (const auto& c : cases)
+    {
+        std::cout << std::left << std::setw(13) << c.name << std::right << "  " << std::setw(9)
+                  << fmtFloat(c.rawUncoveredPct, 2) << "  " << std::setw(11) << fmtFloat(c.mirrorPadMarginPct, 2)
+                  << "  " << std::setw(10) << fmtFloat(c.mirrorPadUncoveredPct, 2) << "  " << std::setw(10)
+                  << fmtFloat(c.temporalRecoveredPct, 1) << "  " << std::setw(11) << fmtFloat(c.temporalFallbackPct, 1)
+                  << "  " << std::setw(6) << fmtFloat(c.peakBorderPx, 1) << "  " << std::setw(10)
+                  << fmtFloat(c.peakAfterMirrorPadPx, 1) << "\n";
+    }
+    return 0;
+}
+
+// ============================================================================
+// Subcommand: diff-traces (regression diff gate between two JSONL traces)
+// ============================================================================
+
+struct DiffMetricRow
+{
+    std::string metric;
+    std::string beforeStr;
+    std::string afterStr;
+    std::string deltaStr;
+    std::string status; // "IMPROVED", "REGRESSED", "UNCHANGED", "N/A"
+};
+
+int cmdDiffTraces(int argc, char** argv)
+{
+    std::string beforePath;
+    std::string afterPath;
+    OutputFormat fmt = OutputFormat::Text;
+    bool failOnRegression = false;
+
+    for (int i = 0; i < argc; ++i)
+    {
+        const std::string_view arg(argv[i]);
+        if (arg == "--fail-on-regression")
+        {
+            failOnRegression = true;
+        }
+        else if (arg == "--format" && i + 1 < argc)
+        {
+            const std::string_view f(argv[++i]);
+            if (f == "text")
+                fmt = OutputFormat::Text;
+            else if (f == "json")
+                fmt = OutputFormat::Json;
+            else
+            {
+                std::cerr << "Unsupported --format for diff-traces: " << f << " (expected text|json)\n";
+                return 1;
+            }
+        }
+        else if (!arg.empty() && arg[0] != '-' && beforePath.empty())
+        {
+            beforePath = std::string(arg);
+        }
+        else if (!arg.empty() && arg[0] != '-' && afterPath.empty())
+        {
+            afterPath = std::string(arg);
+        }
+        else
+        {
+            std::cerr << "Unknown or unexpected argument: " << arg << "\n";
+            return 1;
+        }
+    }
+
+    if (beforePath.empty() || afterPath.empty())
+    {
+        std::cerr << "Usage: reflex2_debug diff-traces <before.jsonl> <after.jsonl> [--format text|json] "
+                     "[--fail-on-regression]\n";
+        return 1;
+    }
+
+    std::vector<TraceEvent> beforeEv, afterEv;
+    size_t skipBefore = 0, skipAfter = 0;
+    std::string err;
+    if (!readTraceFile(beforePath, beforeEv, &skipBefore, &err) || !readTraceFile(afterPath, afterEv, &skipAfter, &err))
+    {
+        std::cerr << "Error: " << err << "\n";
+        return 1;
+    }
+
+    const ReplaySummary b = runReplay(beforeEv, skipBefore).summary;
+    const ReplaySummary a = runReplay(afterEv, skipAfter).summary;
+
+    std::vector<DiffMetricRow> rows;
+    bool anyRegressed = false;
+    bool anyImproved = false;
+
+    auto addDoubleMetric =
+        [&](const char* name, double bv, double av, bool lowerIsBetter, double tol, int prec, bool sci = false)
+    {
+        const double delta = av - bv;
+        const char* st = "UNCHANGED";
+        if (std::fabs(delta) > tol)
+        {
+            const bool improved = lowerIsBetter ? (delta < 0.0) : (delta > 0.0);
+            st = improved ? "IMPROVED" : "REGRESSED";
+            if (improved)
+                anyImproved = true;
+            else
+                anyRegressed = true;
+        }
+        const std::string bs = sci ? fmtSci(bv, prec) : fmtFloat(bv, prec);
+        const std::string as = sci ? fmtSci(av, prec) : fmtFloat(av, prec);
+        const std::string ds = (delta >= 0.0 ? "+" : "") + (sci ? fmtSci(delta, prec) : fmtFloat(delta, prec));
+        rows.push_back({ name, bs, as, ds, st });
+    };
+
+    // Convergence frames (special handling for unconverged -1).
+    {
+        const char* st = "UNCHANGED";
+        std::string ds = "0";
+        if (b.convergenceBothFrame != a.convergenceBothFrame)
+        {
+            if (b.convergenceBothFrame < 0 && a.convergenceBothFrame >= 0)
+            {
+                st = "IMPROVED";
+                anyImproved = true;
+                ds = "locked";
+            }
+            else if (b.convergenceBothFrame >= 0 && a.convergenceBothFrame < 0)
+            {
+                st = "REGRESSED";
+                anyRegressed = true;
+                ds = "lost";
+            }
+            else
+            {
+                const int d = a.convergenceBothFrame - b.convergenceBothFrame;
+                ds = (d >= 0 ? "+" : "") + std::to_string(d);
+                if (std::abs(d) > 1)
+                {
+                    st = (d < 0) ? "IMPROVED" : "REGRESSED";
+                    if (d < 0)
+                        anyImproved = true;
+                    else
+                        anyRegressed = true;
+                }
+            }
+        }
+        rows.push_back({ "convergenceBothFrame", std::to_string(b.convergenceBothFrame),
+                         std::to_string(a.convergenceBothFrame), ds, st });
+    }
+
+    if (b.hasGroundTruth && a.hasGroundTruth)
+    {
+        addDoubleMetric("maxErrorDeg", b.maxErrorDeg, a.maxErrorDeg, true, 0.02, 4);
+        addDoubleMetric("p95ErrorDeg", b.p95ErrorDeg, a.p95ErrorDeg, true, 0.01, 4);
+    }
+    else
+    {
+        rows.push_back({ "maxErrorDeg", b.hasGroundTruth ? fmtFloat(b.maxErrorDeg, 4) : "n/a",
+                         a.hasGroundTruth ? fmtFloat(a.maxErrorDeg, 4) : "n/a", "n/a", "N/A" });
+        rows.push_back({ "p95ErrorDeg", b.hasGroundTruth ? fmtFloat(b.p95ErrorDeg, 4) : "n/a",
+                         a.hasGroundTruth ? fmtFloat(a.p95ErrorDeg, 4) : "n/a", "n/a", "N/A" });
+    }
+
+    addDoubleMetric("softCapClipPct", b.softCapClipPct, a.softCapClipPct, true, 1.0, 2);
+    addDoubleMetric("fgLockRatePct", b.fgLockRatePct, a.fgLockRatePct, false, 1.0, 2);
+    addDoubleMetric("pausedFrames", static_cast<double>(b.pausedFrames), static_cast<double>(a.pausedFrames), true, 1.0,
+                    0);
+    addDoubleMetric("maxMatrixInvResidual", b.maxMatrixInvResidual, a.maxMatrixInvResidual, true, 1e-6, 2, true);
+
+    if (b.hasLatchTelemetry && a.hasLatchTelemetry)
+    {
+        addDoubleMetric("turnToGpuP50Ms", b.turnToGpuP50Ms, a.turnToGpuP50Ms, true, 0.25, 2);
+        addDoubleMetric("turnToGpuP95Ms", b.turnToGpuP95Ms, a.turnToGpuP95Ms, true, 0.25, 2);
+    }
+    else
+    {
+        addDoubleMetric("anchorAgeMeanMs", b.meanAnchorAgeMs, a.meanAnchorAgeMs, true, 0.25, 2);
+        addDoubleMetric("anchorAgeP95Ms", b.p95AnchorAgeMs, a.p95AnchorAgeMs, true, 0.25, 2);
+    }
+    addDoubleMetric("anomalyCount", static_cast<double>(b.anomalies.size()), static_cast<double>(a.anomalies.size()),
+                    true, 0.0, 0);
+
+    const char* overall = anyRegressed ? "REGRESSED" : (anyImproved ? "IMPROVED" : "UNCHANGED");
+
+    if (fmt == OutputFormat::Json)
+    {
+        std::cout << "{\n";
+        std::cout << "  \"before\": " << jsonEscape(beforePath) << ",\n";
+        std::cout << "  \"after\": " << jsonEscape(afterPath) << ",\n";
+        std::cout << "  \"verdict\": " << jsonEscape(overall) << ",\n";
+        std::cout << "  \"regressed\": " << (anyRegressed ? "true" : "false") << ",\n";
+        std::cout << "  \"improved\": " << (anyImproved ? "true" : "false") << ",\n";
+        std::cout << "  \"metrics\": [";
+        for (size_t i = 0; i < rows.size(); ++i)
+        {
+            const auto& r = rows[i];
+            if (i > 0u)
+                std::cout << ",";
+            std::cout << "\n    {\"metric\": " << jsonEscape(r.metric) << ", \"before\": " << jsonEscape(r.beforeStr)
+                      << ", \"after\": " << jsonEscape(r.afterStr) << ", \"delta\": " << jsonEscape(r.deltaStr)
+                      << ", \"status\": " << jsonEscape(r.status) << "}";
+        }
+        std::cout << "\n  ]\n}\n";
+    }
+    else
+    {
+        std::cout << "=== Reflex 2 Trace Diff ===\n";
+        std::cout << "Before: " << beforePath << "\n";
+        std::cout << "After : " << afterPath << "\n\n";
+        std::cout << "Metric                Before      After       Delta       Status\n";
+        std::cout << "--------------------  ----------  ----------  ----------  ---------\n";
+        for (const auto& r : rows)
+        {
+            std::cout << std::left << std::setw(20) << r.metric << "  " << std::right << std::setw(10) << r.beforeStr
+                      << "  " << std::setw(10) << r.afterStr << "  " << std::setw(10) << r.deltaStr << "  " << std::left
+                      << r.status << "\n";
+        }
+        std::cout << "\nVerdict: " << overall << "\n";
+    }
+
+    if (failOnRegression && anyRegressed)
+        return 2;
+    return 0;
+}
+
 void printUsage()
 {
     std::cout << "reflex2_debug v" << kVersionString
@@ -2711,7 +3775,12 @@ void printUsage()
                  "--pad P --gun-dist D --format text|json]\n"
                  "  inspect-hud --mode sdr|pq|scrgb --ui-nits N --bg-nits B [--threshold T --ui-peak-nits P "
                  "--format text|json]\n"
-                 "  doctor [--repo <path>] [--format text|json]\n";
+                 "  doctor [--repo <path>] [--format text|json]\n"
+                 "  simulate-latch [--trace <path> | --scenario all|<name>] [--queue-ms Q --pre-warp-ms P "
+                 "--watchdog-ms W --present-wait-cap-ms C --format text|json]\n"
+                 "  inspect-border [--width W --height H --fov-deg F --pad P --yaw-dps Y --reversal-deg R --fps N "
+                 "--format text|json]\n"
+                 "  diff-traces <before.jsonl> <after.jsonl> [--format text|json] [--fail-on-regression]\n";
 }
 
 } // namespace
@@ -2741,6 +3810,12 @@ int main(int argc, char** argv)
         return cmdInspectHud(argc - 2, argv + 2);
     if (cmd == "doctor")
         return cmdDoctor(argc - 2, argv + 2);
+    if (cmd == "simulate-latch")
+        return cmdSimulateLatch(argc - 2, argv + 2);
+    if (cmd == "inspect-border")
+        return cmdInspectBorder(argc - 2, argv + 2);
+    if (cmd == "diff-traces")
+        return cmdDiffTraces(argc - 2, argv + 2);
 
     std::cerr << "Unknown subcommand: " << cmd << "\n\n";
     printUsage();
