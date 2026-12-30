@@ -4,6 +4,7 @@
 
 #include "d3d12_helpers.h"
 #include "reflex2/math.h"
+#include "reflex2/trace_log.h"
 
 #include <algorithm>
 #include <cmath>
@@ -57,6 +58,9 @@ bool FrameWarpEngine::initialize(ID3D12Device* device, const NgxD3D12Callbacks& 
 
     ensureAuxPipelines(); // Optional HUD separation and gun mask passes.
 
+    rawInput_.setLiveMouseCallback(
+        [](void* ctx) { static_cast<FrameWarpEngine*>(ctx)->liveMouseActive_.store(true, std::memory_order_release); },
+        this);
     if (startOwnRawInput)
         rawInput_.start();
     deviceLost_.store(false, std::memory_order_release);
@@ -70,6 +74,7 @@ void FrameWarpEngine::shutdown()
 {
     std::scoped_lock gpuLock(presentGpuMutex_);
     initialized_.store(false, std::memory_order_release);
+    rawInput_.setLiveMouseCallback(nullptr, nullptr);
     rawInput_.stop();
 
     waitForGpuFence(fenceValue_.load(std::memory_order_acquire), 2000u);
@@ -128,6 +133,7 @@ void FrameWarpEngine::shutdown()
         drawAheadHand_ = DrawAheadHand {};
         drawAheadLeadX_ = 0;
         drawAheadLeadY_ = 0;
+        drawAheadLastSettleUs_ = 0;
     }
     drawAheadReachEmaSec_ = 0.0f;
     prevUpscalerConsumedX_ = 0;
@@ -261,6 +267,11 @@ void FrameWarpEngine::setLogCallback(LogCallback callback, void* userContext)
     logUserContext_ = userContext;
 }
 
+void FrameWarpEngine::setTraceRecorder(TraceRecorder* recorder)
+{
+    traceRecorder_.store(recorder, std::memory_order_release);
+}
+
 void FrameWarpEngine::logMessage(LogLevel level, const char* message) const
 {
     if (logCallback_ && message)
@@ -314,7 +325,8 @@ WarpStatus FrameWarpEngine::status() const
     out.liveMouseActive = liveMouseActive_.load(std::memory_order_acquire);
     out.inputAnchorPhase = cameraTracker_.detectedInputAnchorPhase();
     out.inputAnchorPhaseLocked = cameraTracker_.isInputAnchorPhaseLocked();
-    cameraTracker_.inputPhaseCorrelations(out.inputPhaseCorrStart, out.inputPhaseCorrEnd, out.inputPhaseCorrPrevStart);
+    cameraTracker_.inputPhaseCorrelations(out.inputPhaseCorrStart, out.inputPhaseCorrEnd, out.inputPhaseCorrPrevStart,
+                                          out.inputPhaseCorrPrevMidSimStart, out.inputPhaseCorrPrev2SimStart);
     out.featureCreated = latewarp_.hasFeature();
     out.outputWidth = latewarp_.outputWidth();
     out.outputHeight = latewarp_.outputHeight();
@@ -330,7 +342,10 @@ void FrameWarpEngine::onRawMouseDelta(int32_t dx, int32_t dy)
 {
     if (dx == 0 && dy == 0)
         return;
-    const uint64_t seq = rawInput_.ring().push(dx, dy, RawMouseInput::nowUs());
+    const uint64_t nowUs = RawMouseInput::nowUs();
+    if (TraceRecorder* tr = traceRecorder_.load(std::memory_order_acquire); tr && tr->isEnabled())
+        tr->recordRawMouse(nowUs, dx, dy);
+    const uint64_t seq = rawInput_.ring().push(dx, dy, nowUs);
     rawInput_.ring().markConsumed(seq);
 }
 
@@ -339,7 +354,10 @@ uint64_t FrameWarpEngine::onRawMouseArrived(int32_t dx, int32_t dy)
     liveMouseActive_.store(true, std::memory_order_release);
     if (dx == 0 && dy == 0)
         return rawInput_.ring().currentSeq();
-    return rawInput_.ring().push(dx, dy, RawMouseInput::nowUs());
+    const uint64_t nowUs = RawMouseInput::nowUs();
+    if (TraceRecorder* tr = traceRecorder_.load(std::memory_order_acquire); tr && tr->isEnabled())
+        tr->recordRawMouse(nowUs, dx, dy);
+    return rawInput_.ring().push(dx, dy, nowUs);
 }
 
 void FrameWarpEngine::onRawMouseConsumed(uint64_t seq, int64_t leadTotalX, int64_t leadTotalY)
@@ -365,14 +383,29 @@ void FrameWarpEngine::computeDrawAheadPacketDelta(int32_t rawDx, int32_t rawDy, 
         active ? (std::max) (0.0, static_cast<double>(st.reachSec * st.share) - static_cast<double>(st.inputDelaySec))
                : 0.0;
 
+    const auto settleBounded = [&](int32_t& stepX, int32_t& stepY)
+    {
+        constexpr double kMaxSettleDegPerSec = 45.0;
+        const double dtSec = (drawAheadLastSettleUs_ != 0u && nowUs > drawAheadLastSettleUs_)
+                                 ? std::clamp(static_cast<double>(nowUs - drawAheadLastSettleUs_) * 1e-6, 0.0005, 0.050)
+                                 : 0.004;
+        drawAheadLastSettleUs_ = nowUs;
+        const double absYawDeg = (std::isfinite(st.signedYawDegPerCount) && std::fabs(st.signedYawDegPerCount) > 1e-4f)
+                                     ? std::fabs(static_cast<double>(st.signedYawDegPerCount))
+                                     : 0.06;
+        const double absPitchDeg =
+            (std::isfinite(st.signedPitchDegPerCount) && std::fabs(st.signedPitchDegPerCount) > 1e-4f)
+                ? std::fabs(static_cast<double>(st.signedPitchDegPerCount))
+                : 0.06;
+        stepX = stepDrawAheadSettleAxisTimed(drawAheadLeadX_, dtSec, kMaxSettleDegPerSec, absYawDeg, 1);
+        stepY = stepDrawAheadSettleAxisTimed(drawAheadLeadY_, dtSec, kMaxSettleDegPerSec, absPitchDeg, 1);
+    };
+
     if (!active || horizonSec <= 0.0)
     {
-        outAddDx = static_cast<int32_t>(-drawAheadLeadX_);
-        outAddDy = static_cast<int32_t>(-drawAheadLeadY_);
-        drawAheadLeadX_ = 0;
-        drawAheadLeadY_ = 0;
-        outLeadTotalX = 0;
-        outLeadTotalY = 0;
+        settleBounded(outAddDx, outAddDy);
+        outLeadTotalX = drawAheadLeadX_;
+        outLeadTotalY = drawAheadLeadY_;
         return;
     }
 
@@ -390,14 +423,12 @@ void FrameWarpEngine::computeDrawAheadPacketDelta(int32_t rawDx, int32_t rawDy, 
         (nowUs > drawAheadHand_.latestUs) ? (static_cast<double>(nowUs - drawAheadHand_.latestUs) * 1e-6) : 0.0;
     if (drawAheadRests(drawAheadHand_, sinceSec))
     {
-        outAddDx = static_cast<int32_t>(-drawAheadLeadX_);
-        outAddDy = static_cast<int32_t>(-drawAheadLeadY_);
-        drawAheadLeadX_ = 0;
-        drawAheadLeadY_ = 0;
-        outLeadTotalX = 0;
-        outLeadTotalY = 0;
+        settleBounded(outAddDx, outAddDy);
+        outLeadTotalX = drawAheadLeadX_;
+        outLeadTotalY = drawAheadLeadY_;
         return;
     }
+    drawAheadLastSettleUs_ = nowUs;
 
     const auto computeAxisTarget = [&](const DrawAheadAxis& axis, float signedDegPerCount) -> int64_t
     {
@@ -443,13 +474,23 @@ bool FrameWarpEngine::pollDrawAheadSettle(int32_t& outSettleDx, int32_t& outSett
         (nowUs > drawAheadHand_.latestUs) ? (static_cast<double>(nowUs - drawAheadHand_.latestUs) * 1e-6) : 0.0;
     if (!active || drawAheadRests(drawAheadHand_, sinceSec))
     {
-        outSettleDx = static_cast<int32_t>(-drawAheadLeadX_);
-        outSettleDy = static_cast<int32_t>(-drawAheadLeadY_);
-        drawAheadLeadX_ = 0;
-        drawAheadLeadY_ = 0;
-        outLeadTotalX = 0;
-        outLeadTotalY = 0;
-        return true;
+        constexpr double kMaxSettleDegPerSec = 45.0;
+        const double dtSec = (drawAheadLastSettleUs_ != 0u && nowUs > drawAheadLastSettleUs_)
+                                 ? std::clamp(static_cast<double>(nowUs - drawAheadLastSettleUs_) * 1e-6, 0.0005, 0.050)
+                                 : 0.004;
+        drawAheadLastSettleUs_ = nowUs;
+        const double absYawDeg = (std::isfinite(st.signedYawDegPerCount) && std::fabs(st.signedYawDegPerCount) > 1e-4f)
+                                     ? std::fabs(static_cast<double>(st.signedYawDegPerCount))
+                                     : 0.06;
+        const double absPitchDeg =
+            (std::isfinite(st.signedPitchDegPerCount) && std::fabs(st.signedPitchDegPerCount) > 1e-4f)
+                ? std::fabs(static_cast<double>(st.signedPitchDegPerCount))
+                : 0.06;
+        outSettleDx = stepDrawAheadSettleAxisTimed(drawAheadLeadX_, dtSec, kMaxSettleDegPerSec, absYawDeg, 1);
+        outSettleDy = stepDrawAheadSettleAxisTimed(drawAheadLeadY_, dtSec, kMaxSettleDegPerSec, absPitchDeg, 1);
+        outLeadTotalX = drawAheadLeadX_;
+        outLeadTotalY = drawAheadLeadY_;
+        return (outSettleDx != 0 || outSettleDy != 0);
     }
 
     outLeadTotalX = drawAheadLeadX_;
@@ -462,6 +503,7 @@ void FrameWarpEngine::resetDrawAheadLead()
     std::scoped_lock lock(drawAheadMutex_);
     drawAheadLeadX_ = 0;
     drawAheadLeadY_ = 0;
+    drawAheadLastSettleUs_ = 0;
     drawAheadHand_ = DrawAheadHand {};
 }
 
@@ -482,6 +524,9 @@ void FrameWarpEngine::onStreamlineConstants(const CameraConstants& cam)
     CameraConstants stamped = cam;
     if (stamped.timestampUs == 0)
         stamped.timestampUs = RawMouseInput::nowUs();
+
+    if (TraceRecorder* tr = traceRecorder_.load(std::memory_order_acquire); tr && tr->isEnabled())
+        tr->recordCamera(stamped.timestampUs, stamped, true);
 
     cameraTracker_.recordCamera(stamped);
 
@@ -616,7 +661,8 @@ void FrameWarpEngine::onStreamlineConstants(const CameraConstants& cam)
         lookupPairDeltas(prevCalibCam_.frameId, stamped.frameId, dStartX, dStartY, hasStart, dEndX, dEndY, hasEnd,
                          dPrevStartX, dPrevStartY, hasPrevStart, dPrev2StartX, dPrev2StartY, hasPrev2Start);
 
-        if (hasStart && hasEnd && (!hasLastPhaseObservedFrameId_ || lastPhaseObservedFrameId_ != stamped.frameId))
+        if (hasStart && (hasEnd || hasPrevStart) &&
+            (!hasLastPhaseObservedFrameId_ || lastPhaseObservedFrameId_ != stamped.frameId))
         {
             float yawDeg = 0.0f;
             float pitchDeg = 0.0f;
@@ -723,7 +769,10 @@ void FrameWarpEngine::onSimulationStart(uint32_t frameId)
             simLeadRing_[slot] = SimLeadEntry { frameId, leadX, leadY, true };
     }
     // Include injected Draw Ahead lead in the frame's baseline so calibration and warp match the drawn view.
-    cameraTracker_.recordSimulationStart(frameId, RawMouseInput::nowUs(), mx + leadX, my + leadY, true, seq, tx, ty);
+    const uint64_t nowUs = RawMouseInput::nowUs();
+    if (TraceRecorder* tr = traceRecorder_.load(std::memory_order_acquire); tr && tr->isEnabled())
+        tr->recordSimStart(nowUs, frameId, mx + leadX, my + leadY, true, tx, ty);
+    cameraTracker_.recordSimulationStart(frameId, nowUs, mx + leadX, my + leadY, true, seq, tx, ty);
 }
 
 void FrameWarpEngine::onSimulationEnd(uint32_t frameId)
@@ -751,12 +800,17 @@ void FrameWarpEngine::onSimulationEnd(uint32_t frameId)
             simEndLeadRing_[slot] = SimLeadEntry { frameId, leadX, leadY, true };
     }
     // Include injected Draw Ahead lead in the frame's baseline so calibration and warp match the drawn view.
-    cameraTracker_.recordSimulationEnd(frameId, RawMouseInput::nowUs(), mx + leadX, my + leadY, true, seq, tx, ty);
+    const uint64_t nowUs = RawMouseInput::nowUs();
+    if (TraceRecorder* tr = traceRecorder_.load(std::memory_order_acquire); tr && tr->isEnabled())
+        tr->recordSimEnd(nowUs, frameId, mx + leadX, my + leadY, true, tx, ty);
+    cameraTracker_.recordSimulationEnd(frameId, nowUs, mx + leadX, my + leadY, true, seq, tx, ty);
 }
 
 void FrameWarpEngine::onPresentStart(uint32_t frameId)
 {
     const uint64_t nowUs = RawMouseInput::nowUs();
+    if (TraceRecorder* tr = traceRecorder_.load(std::memory_order_acquire); tr && tr->isEnabled())
+        tr->recordPresentStart(nowUs, frameId, hostFgActive_.load(std::memory_order_acquire));
     std::scoped_lock lock(stateMutex_);
     lastPresentStartUs_ = nowUs;
     if (hasPresentingFrameId_ && presentingFrameId_ == frameId)
@@ -1249,8 +1303,9 @@ bool FrameWarpEngine::onBeforePresent(ID3D12CommandQueue* queue, ID3D12Resource*
     const InputAnchorPhase activeInputPhase = cameraTracker_.detectedInputAnchorPhase();
     presentStatus_.inputAnchorPhase = activeInputPhase;
     presentStatus_.inputAnchorPhaseLocked = cameraTracker_.isInputAnchorPhaseLocked();
-    cameraTracker_.inputPhaseCorrelations(presentStatus_.inputPhaseCorrStart, presentStatus_.inputPhaseCorrEnd,
-                                          presentStatus_.inputPhaseCorrPrevStart);
+    cameraTracker_.inputPhaseCorrelations(
+        presentStatus_.inputPhaseCorrStart, presentStatus_.inputPhaseCorrEnd, presentStatus_.inputPhaseCorrPrevStart,
+        presentStatus_.inputPhaseCorrPrevMidSimStart, presentStatus_.inputPhaseCorrPrev2SimStart);
 
     int depthSlot = -1;
     bool depthFromUpscaler = false;
@@ -1786,6 +1841,24 @@ bool FrameWarpEngine::onBeforePresent(ID3D12CommandQueue* queue, ID3D12Resource*
     (void) streamlineDepthFresh;
 
     presentStatus_.hasDepth = (depthTex != nullptr);
+    if (TraceRecorder* tr = traceRecorder_.load(std::memory_order_acquire); tr && tr->isEnabled())
+    {
+        const D3D12_RESOURCE_DESC traceBbDesc = backbuffer->GetDesc();
+        tr->recordPresent(presentNowUs, targetFrameId, static_cast<uint32_t>(traceBbDesc.Width), traceBbDesc.Height,
+                          hostFgActive, depthTex != nullptr);
+    }
+#ifdef _WIN32
+    if (presentConfig_.pauseOnVisibleCursor)
+    {
+        CURSORINFO ci {};
+        ci.cbSize = sizeof(ci);
+        cameraTracker_.setExternalCursorVisible(GetCursorInfo(&ci) != FALSE && (ci.flags & CURSOR_SHOWING) != 0);
+    }
+    else
+    {
+        cameraTracker_.setExternalCursorVisible(false);
+    }
+#endif
     if (!depthTex)
         return skipAndPause(WarpPauseReason::NoDepthBuffer, WarpSkipBucket::NoDepth);
 
