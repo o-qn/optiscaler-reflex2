@@ -82,9 +82,11 @@ inline uint64_t computeBoundedPresentWaitUs(float avgFrameTimeMs, float maxWaitM
     if (!std::isfinite(avgFrameTimeMs) || !std::isfinite(maxWaitMs) || avgFrameTimeMs <= 0.0f || maxWaitMs <= 0.0f)
         return 0ull;
     const float clampedMs = std::clamp(avgFrameTimeMs * 0.75f, 0.0f, maxWaitMs);
-    const double us = std::llround(static_cast<double>(clampedMs) * 1000.0);
+    const double us = std::round(static_cast<double>(clampedMs) * 1000.0);
     if (!std::isfinite(us) || us <= 0.0)
         return 0ull;
+    if (us >= static_cast<double>((std::numeric_limits<uint64_t>::max)()))
+        return (std::numeric_limits<uint64_t>::max)();
     return static_cast<uint64_t>(us);
 }
 
