@@ -21,7 +21,28 @@ void writeIdentityPair(float out32[32])
     std::memcpy(out32 + 16, id.m, sizeof(float) * 16);
 }
 
+Mat4 stripProjectionJitter(const Mat4& proj)
+{
+    Mat4 clean = proj;
+    clean.m[8] = 0.0f;
+    clean.m[9] = 0.0f;
+    return clean;
+}
+
 } // namespace
+
+void temporalHudThresholdsForColorMode(uint32_t colorMode, float& outStillTol, float& outBgMoveMin)
+{
+    if (colorMode >= 1u)
+    {
+        // ST.2084 PQ compresses SDR [0, 250 nits] into [0, ~0.602] with 10-bit+ precision.
+        outStillTol = 0.012f;
+        outBgMoveMin = 0.032f;
+        return;
+    }
+    outStillTol = 0.020f;
+    outBgMoveMin = 0.055f;
+}
 
 void TemporalHudTracker::reset()
 {
@@ -87,8 +108,10 @@ TemporalHudStep TemporalHudTracker::prepareFrame(uint32_t frameId, const CameraC
     const Mat4 centeredPrevW2V = math::buildWorldToView(zeroPos, prevCam_.right, prevCam_.up, prevCam_.fwd,
                                                         math::isRightHandedViewToClip(prevCam_.viewToClip));
 
-    if (!outMatrix32 || !math::buildLatewarpMatrixBuffer(outMatrix32, centeredCurW2V, curCam.viewToClip,
-                                                         centeredPrevW2V, prevCam_.viewToClip))
+    const Mat4 cleanCurProj = stripProjectionJitter(curCam.viewToClip);
+    const Mat4 cleanPrevProj = stripProjectionJitter(prevCam_.viewToClip);
+    if (!outMatrix32 ||
+        !math::buildLatewarpMatrixBuffer(outMatrix32, centeredCurW2V, cleanCurProj, centeredPrevW2V, cleanPrevProj))
     {
         writeIdentityPair(outMatrix32);
         prevCam_ = curCam;
@@ -157,8 +180,9 @@ TemporalHudStep TemporalHudTracker::prepareFrameFromAngles(uint32_t frameId, con
     const Mat4 centeredCurW2V = math::buildWorldToView(zeroPos, curCam.right, curCam.up, curCam.fwd, rhView);
     const Mat4 centeredPrevW2V = math::buildWorldToView(zeroPos, prevRight, prevUp, prevFwd, rhView);
 
-    if (!outMatrix32 || !math::buildLatewarpMatrixBuffer(outMatrix32, centeredCurW2V, curCam.viewToClip,
-                                                         centeredPrevW2V, curCam.viewToClip))
+    const Mat4 cleanCurProj = stripProjectionJitter(curCam.viewToClip);
+    if (!outMatrix32 ||
+        !math::buildLatewarpMatrixBuffer(outMatrix32, centeredCurW2V, cleanCurProj, centeredPrevW2V, cleanCurProj))
     {
         writeIdentityPair(outMatrix32);
         prevCam_ = curCam;

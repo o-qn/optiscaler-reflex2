@@ -14,6 +14,10 @@ struct TemporalHudStep
     float turnDeg = 0.0f;
 };
 
+// Computes color-space-scaled TemporalHudUpdate thresholds so HDR10 PQ / PQ-encoded scRGB
+// match SDR perceptual sensitivity (colorMode: 0 = SDR UNORM, 1 = HDR10 PQ, 2 = FP16 scRGB).
+void temporalHudThresholdsForColorMode(uint32_t colorMode, float& outStillTol, float& outBgMoveMin);
+
 // Tracks previous rendered frame camera state to build ToPrev/FromPrev matrices
 // and gate temporal static-HUD confidence updates.
 class TemporalHudTracker

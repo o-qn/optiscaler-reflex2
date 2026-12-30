@@ -223,8 +223,12 @@ MirrorPadLayout computeMirrorPadLayout(uint32_t width, uint32_t height, uint32_t
 
     layout.paddedW = width + 2u * padPx;
     layout.paddedH = height + 2u * padPx;
-    const uint32_t rawDepthPadX = (padPx * depthSubW + width / 2u) / width;
-    const uint32_t rawDepthPadY = (padPx * depthSubH + height / 2u) / height;
+    // Use ceiling rounding so paddedDepthW / depthSubW >= paddedW / width holds at every
+    // DLSS/FSR upscaling ratio, keeping interior depth sampling step <= 1.0 (zero skipped columns/rows).
+    const uint32_t rawDepthPadX =
+        static_cast<uint32_t>((static_cast<uint64_t>(padPx) * static_cast<uint64_t>(depthSubW) + width - 1ull) / width);
+    const uint32_t rawDepthPadY = static_cast<uint32_t>(
+        (static_cast<uint64_t>(padPx) * static_cast<uint64_t>(depthSubH) + height - 1ull) / height);
     const uint32_t depthPadX = (std::max) (1u, rawDepthPadX);
     const uint32_t depthPadY = (std::max) (1u, rawDepthPadY);
     layout.paddedDepthW = depthSubW + 2u * depthPadX;

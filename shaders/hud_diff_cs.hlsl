@@ -49,14 +49,23 @@ void main(uint3 dtid : SV_DispatchThreadID)
     const float3 apart = abs(b - h);
     const float3 bClamped = saturate(b);
     const float3 hClamped = saturate(h);
-    const float3 lit = (bClamped - hClamped) / max(1.0f - hClamped, 1.0f / 255.0f);
+    const bool isPq = (ColorMode > 0.5f);
+    // In ST.2084 PQ (HDR10 / PQ-encoded scRGB), 1.0 is 10,000 nits whereas real game HUDs target
+    // ~250-300 nits (PQ(250/10000) ~= 0.6020). Dividing by (1.0 - h) caps opaque 250-nit HDR HUDs
+    // at ~0.43-0.60 alpha. Use a smooth UI peak ceiling that transitions from 250-nit PQ to 1.0
+    // only when the underlying scene itself approaches or exceeds UI white.
+    const float kHdrUiPeakPq = 0.6020f;
+    const float3 litCeiling = isPq
+                                  ? lerp(float3(kHdrUiPeakPq, kHdrUiPeakPq, kHdrUiPeakPq), float3(1.0f, 1.0f, 1.0f),
+                                         smoothstep(kHdrUiPeakPq * 0.75f, 1.0f, hClamped))
+                                  : float3(1.0f, 1.0f, 1.0f);
+    const float3 lit = (bClamped - hClamped) / max(litCeiling - hClamped, 1.0f / 255.0f);
     const float3 dimmed = (hClamped - bClamped) / max(hClamped, 1.0f / 255.0f);
     // Preserve signed out-of-gamut scRGB deltas without dividing by negative/tiny h;
     // for in-gamut [0, 1] values max(lit, dimmed) is already >= abs(b - h).
     const float3 each = max(max(lit, dimmed), apart);
 
     const float gap = max(apart.r, max(apart.g, apart.b));
-    const bool isPq = (ColorMode > 0.5f);
     const float baseLo = isPq ? (2.0f / 1023.0f) : (1.5f / 255.0f);
     const float baseHi = isPq ? (8.0f / 1023.0f) : (4.0f / 255.0f);
     const float scale = (DiffThreshold > 0.0f) ? clamp(DiffThreshold / 0.03f, 0.1f, 10.0f) : 1.0f;
