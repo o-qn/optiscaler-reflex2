@@ -70,9 +70,11 @@ float coverSample(float2 uv)
 
 float perceptualLuma(float3 rgb)
 {
-    // Scale-invariant compressed Rec.709 luminance works consistently across SDR, PQ, and scRGB.
+    // Preserves full [0, 1] contrast for already-perceptual SDR sRGB and HDR10 PQ without
+    // double-compression, while switching to logarithmic Weber-Fechner compression above 1.0
+    // so FP16 linear scRGB highlights (>80 nits) never saturate bilateral edge weights.
     const float y = max(0.0f, dot(rgb, float3(0.2126f, 0.7152f, 0.0722f)));
-    return y / (1.0f + y);
+    return (y <= 1.0f) ? y : (1.0f + 0.25f * log2(y));
 }
 
 [numthreads(8, 8, 1)]
@@ -93,8 +95,12 @@ void main(uint3 dtid : SV_DispatchThreadID)
     {
         if (coverAt(coord) <= 0.001f && maskAt(coord, size) < 0.5f)
         {
-            // One-pixel inset keeps reflected taps cleanly inside the valid border at corners.
-            const float2 limit = (1.0f - 2.0f / size) * from.w;
+            const float2 overPx = max(abs(from.xy) / from.w - 1.0f, 0.0f) * (0.5f * size);
+            const float borderDistPx = max(overPx.x, overPx.y);
+            const float borderFade = smoothstep(0.0f, 5.0f, borderDistPx);
+
+            // Half-texel inset keeps reflected taps cleanly inside the valid border without a hard seam jump.
+            const float2 limit = (1.0f - 1.0f / size) * from.w;
             const float2 reflected = 2.0f * clamp(from.xy, -limit, limit) - from.xy;
             const float4 back = mul(float4(reflected, from.zw), FromDrawn);
             if (back.w > 1e-6f)
@@ -107,13 +113,16 @@ void main(uint3 dtid : SV_DispatchThreadID)
                                              : 0.0f;
                 const float2 delta = centre - at;
                 const float dLen = max(length(delta), 1.0f);
+                const float2 dir = delta / dLen;
+                const float2 perp = float2(-dir.y, dir.x) * min(dLen * 0.08f * Strength, 3.0f);
                 const float2 span = delta * min(0.2f * Strength, 32.0f / dLen);
 
                 float3 sum = float3(0.0f, 0.0f, 0.0f);
                 float weight = 0.0f;
                 [unroll] for (int i = 0; i < 8; ++i)
                 {
-                    const float2 q = centre + span * ((float(i) + 0.5f) * 0.25f - 1.0f);
+                    const float side = ((i & 1) != 0) ? 0.5f : -0.5f;
+                    const float2 q = centre + span * ((float(i) + 0.5f) * 0.25f - 1.0f) + perp * side;
                     const bool inBounds = all(q >= float2(0.0f, 0.0f)) && all(q < size);
                     const float2 uv = saturate(q / size);
                     const bool validTap = inBounds && coverSample(uv) <= 0.001f && maskSample(uv) < 0.05f;
@@ -122,7 +131,7 @@ void main(uint3 dtid : SV_DispatchThreadID)
                     if (validTap)
                     {
                         const float dl = perceptualLuma(tapCol) - refLuma;
-                        w = hasRef ? max(exp(-32.0f * dl * dl), 1e-4f) : 1.0f;
+                        w = hasRef ? max(exp(-16.0f * dl * dl), 1e-4f) : 1.0f;
                     }
                     sum += tapCol * w;
                     weight += w;
@@ -130,7 +139,7 @@ void main(uint3 dtid : SV_DispatchThreadID)
 
                 [branch] if (weight <= 1e-5f)
                 {
-                    const float2 qFallback = clamp(centre + 2.0f * delta / dLen, float2(0.5f, 0.5f), size - 0.5f);
+                    const float2 qFallback = clamp(centre + 2.0f * dir, float2(0.5f, 0.5f), size - 0.5f);
                     const float2 uvFallback = qFallback / size;
                     if (coverSample(uvFallback) <= 0.001f && maskSample(uvFallback) < 0.05f)
                     {
@@ -140,7 +149,7 @@ void main(uint3 dtid : SV_DispatchThreadID)
                 }
 
                 if (weight > 1e-5f)
-                    result = sum / weight;
+                    result = lerp(here.rgb, sum / weight, borderFade);
             }
         }
     }

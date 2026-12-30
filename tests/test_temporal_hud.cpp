@@ -146,6 +146,69 @@ void testPrepareFromAnglesMatchesPose()
         assert(approxEq(matA[i], matB[i], 1e-3f));
 }
 
+void testStripsTaaProjectionJitter()
+{
+    TemporalHudTracker cleanTracker;
+    TemporalHudTracker jitteredTracker;
+    float cleanMat[32] {};
+    float jitteredMat[32] {};
+
+    const CameraConstants clean0 = makeCam(1u, 0.0f);
+    const CameraConstants clean1 = makeCam(2u, 2.5f);
+
+    CameraConstants jit0 = clean0;
+    jit0.viewToClip.m[8] = 0.0025f;
+    jit0.viewToClip.m[9] = -0.0030f;
+
+    CameraConstants jit1 = clean1;
+    jit1.viewToClip.m[8] = -0.0035f;
+    jit1.viewToClip.m[9] = 0.0020f;
+
+    cleanTracker.prepareFrame(1u, clean0, cleanMat);
+    const TemporalHudStep cleanStep = cleanTracker.prepareFrame(2u, clean1, cleanMat);
+
+    jitteredTracker.prepareFrame(1u, jit0, jitteredMat);
+    const TemporalHudStep jitStep = jitteredTracker.prepareFrame(2u, jit1, jitteredMat);
+
+    assert(!cleanStep.reset && !jitStep.reset);
+    assert(cleanStep.hasTurn && jitStep.hasTurn);
+    for (int i = 0; i < 32; ++i)
+        assert(approxEq(cleanMat[i], jitteredMat[i], 1e-5f));
+
+    // Also verify prepareFrameFromAngles strips jitter from curCam.viewToClip.
+    TemporalHudTracker angleClean;
+    TemporalHudTracker angleJit;
+    float matAC[32] {};
+    float matAJ[32] {};
+    angleClean.prepareFrameFromAngles(1u, clean0, 0.0f, 0.0f, matAC);
+    angleClean.prepareFrameFromAngles(2u, clean1, 2.5f, 0.0f, matAC);
+    angleJit.prepareFrameFromAngles(1u, jit0, 0.0f, 0.0f, matAJ);
+    angleJit.prepareFrameFromAngles(2u, jit1, 2.5f, 0.0f, matAJ);
+    for (int i = 0; i < 32; ++i)
+        assert(approxEq(matAC[i], matAJ[i], 1e-5f));
+}
+
+void testColorModeThresholds()
+{
+    float sdrStill = 0.0f;
+    float sdrBg = 0.0f;
+    temporalHudThresholdsForColorMode(0u, sdrStill, sdrBg);
+    assert(approxEq(sdrStill, 0.020f, 1e-5f));
+    assert(approxEq(sdrBg, 0.055f, 1e-5f));
+
+    float pqStill = 0.0f;
+    float pqBg = 0.0f;
+    temporalHudThresholdsForColorMode(1u, pqStill, pqBg);
+    assert(pqStill > 0.0f && pqStill < sdrStill);
+    assert(pqBg > pqStill && pqBg < sdrBg);
+
+    float scrgbStill = 0.0f;
+    float scrgbBg = 0.0f;
+    temporalHudThresholdsForColorMode(2u, scrgbStill, scrgbBg);
+    assert(approxEq(scrgbStill, pqStill, 1e-6f));
+    assert(approxEq(scrgbBg, pqBg, 1e-6f));
+}
+
 } // namespace
 
 int main()
@@ -156,6 +219,8 @@ int main()
     testTurnReprojectsToPrev();
     testSceneCutAndGapReset();
     testPrepareFromAnglesMatchesPose();
+    testStripsTaaProjectionJitter();
+    testColorModeThresholds();
     std::printf("test_temporal_hud: ALL PASSED\n");
     return 0;
 }

@@ -85,23 +85,31 @@ void main(uint3 dtid : SV_DispatchThreadID)
         const float3 cPrevQ = normalizeColor(PrevBackbuffer.SampleLevel(LinearClamp, prevUv, 0.0f).rgb, ColorMode);
         const float bgChange = maxRgb(abs(cPrevQ - cPrev));
         const float reprojErr = maxRgb(abs(cNow - cPrevQ));
+        const bool tracksWorld = (reprojErr < stillErr * 0.85f && reprojErr < StillTol * 1.6f);
+        const bool largeUnexplainedShift = (stillErr > max(StillTol * 2.5f, bgChange * 0.72f));
 
-        if (stillErr > StillTol * 1.8f || (reprojErr < stillErr * 0.85f && reprojErr < StillTol * 1.4f))
+        if (tracksWorld || largeUnexplainedShift)
         {
-            // Pixel changed in screen space or tracks the reprojected world: fast decay.
+            // Pixel tracks the reprojected world or changed abruptly without matching a static overlay: fast decay.
             conf = max(0.0f, conf * 0.25f - 0.20f);
         }
         else if (stillErr <= StillTol && bgChange >= BgMoveMin &&
                  reprojErr >= max(BgMoveMin * 0.85f, stillErr * 2.0f + 0.02f))
         {
-            // Strong static HUD evidence: world texture scrolled past while pixel stayed frozen.
+            // Strong opaque static HUD evidence: world texture scrolled past while pixel stayed frozen.
             conf = min(1.0f, conf + 0.34f);
         }
-        else if (stillErr <= StillTol * 1.35f && bgChange >= BgMoveMin * 1.5f &&
-                 reprojErr >= stillErr * 2.6f + 0.035f)
+        else if (bgChange >= BgMoveMin * 1.4f && stillErr <= min(bgChange * 0.58f, StillTol * 4.0f) &&
+                 reprojErr >= stillErr * 1.65f + StillTol)
         {
-            // Semi-transparent static HUD evidence.
+            // Semi-transparent static HUD evidence: background scrolled behind a translucent overlay so
+            // stillErr scales with (1 - alpha) * bgChange while remaining well below both bgChange and reprojErr.
             conf = min(1.0f, conf + 0.14f);
+        }
+        else if (stillErr > StillTol * 1.8f && stillErr < bgChange * 0.72f && reprojErr > stillErr)
+        {
+            // High-contrast background behind a translucent overlay: hold gently instead of wiping confidence.
+            conf *= 0.92f;
         }
         else
         {

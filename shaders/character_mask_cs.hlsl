@@ -57,8 +57,9 @@ float2 mvAtDepthUv(float2 uv)
 bool isForeground(int2 dp, float d, float z)
 {
     const float zThresh = z * 1.09f;
-    // Cap probe stride so 1440p/4K depth taps stay within L1/L2 cache lines.
-    const int dx = clamp(int(float(DepthH) * 0.05f), 2, 72);
+    // Scale probe stride proportionally through 4K/5K (at 4K 2160*0.05 = 108, 4*dx = 20% screen height)
+    // so wide 3rd-person character torsos do not develop hollow interior holes.
+    const int dx = clamp(int(float(DepthH) * 0.05f), 2, 160);
     float left = distanceAt(dp - int2(dx, 0));
     if (left <= zThresh)
         left = max(left, distanceAt(dp - int2(2 * dx, 0)));
@@ -75,7 +76,7 @@ bool isForeground(int2 dp, float d, float z)
 
     // Vertical silhouette check (head/arms/feet overhangs); short-circuits on floors (down <= z)
     // and flat walls (up <= z).
-    const int dy = clamp(int(float(DepthH) * 0.045f), 2, 64);
+    const int dy = clamp(int(float(DepthH) * 0.045f), 2, 144);
     if (!silhouette)
     {
         float up = distanceAt(dp - int2(0, dy));
