@@ -135,8 +135,9 @@ struct WarpConfig
     bool fovScaledMaxAngle = true;       // Scale max warp angle by horizontal FOV relative to 90 deg
     FgTimingMode fgTimingMode = FgTimingMode::Auto;
     CameraSourceMode cameraSource = CameraSourceMode::Auto;
-    float manualFovDeg = 0.0f;       // 0 = auto from Streamline/FSR/XeSS (60 deg fallback)
-    bool skipWhenCameraStill = true; // Pause in menus/dialogue when mouse moves but camera doesn't
+    float manualFovDeg = 0.0f;        // 0 = auto from Streamline/FSR/XeSS (60 deg fallback)
+    bool skipWhenCameraStill = true;  // Pause in menus/dialogue when mouse moves but camera doesn't
+    bool pauseOnVisibleCursor = true; // Frame-0 menu pause when host reports a visible OS cursor
     DepthInversionOverride depthInvertedOverride = DepthInversionOverride::Auto;
 };
 
@@ -207,6 +208,8 @@ struct WarpStatus
     float inputPhaseCorrStart = 0.0f;
     float inputPhaseCorrEnd = 0.0f;
     float inputPhaseCorrPrevStart = 0.0f;
+    float inputPhaseCorrPrevMidSimStart = 0.0f;
+    float inputPhaseCorrPrev2SimStart = 0.0f;
 
     float turnLatencyMs = 0.0f;
     float nativeTurnLatencyMs = 0.0f;
@@ -234,6 +237,8 @@ struct WarpStatus
 };
 
 inline constexpr uint64_t kStreamlineFreshWindowUs = 500000ull;
+inline constexpr uint32_t kUnknownResourceState = UINT32_MAX;
+inline constexpr uint32_t kUnspecifiedColorSpace = UINT32_MAX;
 
 inline void recordWarpSkip(WarpStatus& status, WarpPauseReason reason, WarpSkipBucket bucket)
 {
@@ -350,12 +355,12 @@ struct UpscalerFrameInputs
     void* depth = nullptr;
     uint32_t depthW = 0;
     uint32_t depthH = 0;
-    uint32_t depthState = 0;
+    uint32_t depthState = kUnknownResourceState;
 
     void* mv = nullptr;
     uint32_t mvW = 0;
     uint32_t mvH = 0;
-    uint32_t mvState = 0;
+    uint32_t mvState = kUnknownResourceState;
     float mvScaleX = 1.0f;
     float mvScaleY = 1.0f;
 

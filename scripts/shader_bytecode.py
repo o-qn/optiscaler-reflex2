@@ -4,8 +4,10 @@
 from __future__ import annotations
 
 import argparse
+import math
 from pathlib import Path
 import re
+import struct
 import subprocess
 import sys
 import tempfile
@@ -167,6 +169,94 @@ def cmd_verify(args: argparse.Namespace) -> int:
     return 1 if failed else 0
 
 
+_MD5_SHIFTS = (
+    7, 12, 17, 22, 7, 12, 17, 22, 7, 12, 17, 22, 7, 12, 17, 22,
+    5, 9, 14, 20, 5, 9, 14, 20, 5, 9, 14, 20, 5, 9, 14, 20,
+    4, 11, 16, 23, 4, 11, 16, 23, 4, 11, 16, 23, 4, 11, 16, 23,
+    6, 10, 15, 21, 6, 10, 15, 21, 6, 10, 15, 21, 6, 10, 15, 21,
+)
+_MD5_K = tuple(int(abs(math.sin(i + 1)) * (1 << 32)) & 0xFFFFFFFF for i in range(64))
+
+
+def _md5_compress(state: tuple[int, int, int, int], block: bytes) -> tuple[int, int, int, int]:
+    a, b, c, d = state
+    words = struct.unpack("<16I", block)
+    for i in range(64):
+        if i < 16:
+            f = (b & c) | (~b & d)
+            g = i
+        elif i < 32:
+            f = (d & b) | (~d & c)
+            g = (5 * i + 1) % 16
+        elif i < 48:
+            f = b ^ c ^ d
+            g = (3 * i + 5) % 16
+        else:
+            f = c ^ (b | ~d)
+            g = (7 * i) % 16
+        f = (f + a + _MD5_K[i] + words[g]) & 0xFFFFFFFF
+        a, d, c = d, c, b
+        rot = _MD5_SHIFTS[i]
+        b = (b + (((f << rot) | (f >> (32 - rot))) & 0xFFFFFFFF)) & 0xFFFFFFFF
+    return (
+        (state[0] + a) & 0xFFFFFFFF,
+        (state[1] + b) & 0xFFFFFFFF,
+        (state[2] + c) & 0xFFFFFFFF,
+        (state[3] + d) & 0xFFFFFFFF,
+    )
+
+
+def compute_dxbc_checksum(data: bytes) -> bytes:
+    """Compute the standard DXBC container MD5 checksum covering bytes [20:]."""
+    payload = data[20:]
+    n = len(payload)
+    state = (0x67452301, 0xEFCDAB89, 0x98BADCFE, 0x10325476)
+    full = (n // 64) * 64
+    for off in range(0, full, 64):
+        state = _md5_compress(state, payload[off : off + 64])
+    rem = payload[full:]
+    rem_len = len(rem)
+    bit_len = (n * 8) & 0xFFFFFFFF
+    word_len_tag = ((n << 1) | 1) & 0xFFFFFFFF
+    if rem_len >= 56:
+        blk1 = rem + b"\x80" + b"\x00" * (63 - rem_len)
+        state = _md5_compress(state, blk1)
+        blk2 = struct.pack("<I", bit_len) + b"\x00" * 56 + struct.pack("<I", word_len_tag)
+        state = _md5_compress(state, blk2)
+    else:
+        blk = bytearray(64)
+        blk[0:4] = struct.pack("<I", bit_len)
+        blk[4 : 4 + rem_len] = rem
+        blk[4 + rem_len] = 0x80
+        blk[60:64] = struct.pack("<I", word_len_tag)
+        state = _md5_compress(state, bytes(blk))
+    return struct.pack("<4I", *state)
+
+
+def validate_dxbc_container(data: bytes) -> str | None:
+    """Validate DXBC header magic, container size, and embedded MD5 checksum."""
+    if len(data) < 32 or data[:4] != b"DXBC":
+        return f"invalid DXBC magic or truncated container ({len(data)} bytes)"
+    total_size = struct.unpack_from("<I", data, 24)[0]
+    if total_size != len(data):
+        return f"DXBC size mismatch (header={total_size}, actual={len(data)})"
+    expected = data[4:20]
+    actual = compute_dxbc_checksum(data)
+    if actual != expected:
+        return f"DXBC MD5 checksum mismatch (header={expected.hex()}, computed={actual.hex()})"
+    return None
+
+
+def validate_canonical_header(header_path: Path, var_name: str) -> str | None:
+    """Verify the committed header uses canonical inline constexpr uint8_t without legacy const BYTE."""
+    raw = header_path.read_text(encoding="utf-8")
+    if re.search(r"\bconst\s+BYTE\b", raw):
+        return "uses legacy 'const BYTE' declaration instead of 'inline constexpr uint8_t'"
+    if not re.search(rf"\binline\s+constexpr\s+uint8_t\s+{re.escape(var_name)}\s*\[\s*\]\s*=", raw):
+        return f"missing canonical 'inline constexpr uint8_t {var_name}[] =' declaration"
+    return None
+
+
 def cmd_self_check(args: argparse.Namespace) -> int:
     header_dir = Path(args.header_dir)
     failed = False
@@ -179,9 +269,15 @@ def cmd_self_check(args: argparse.Namespace) -> int:
                 print(f"MISSING HEADER: {header_path}", file=sys.stderr)
                 failed = True
                 continue
+            fmt_err = validate_canonical_header(header_path, var_name)
+            if fmt_err:
+                print(f"NON-CANONICAL HEADER {header_path}: {fmt_err}", file=sys.stderr)
+                failed = True
+                continue
             data = parse_header_bytes(header_path, var_name)
-            if len(data) < 4 or data[:4] != b"DXBC":
-                print(f"INVALID DXBC: {header_path} ({len(data)} bytes)", file=sys.stderr)
+            dxbc_err = validate_dxbc_container(data)
+            if dxbc_err:
+                print(f"INVALID DXBC {header_path}: {dxbc_err}", file=sys.stderr)
                 failed = True
                 continue
             wrapped_path = tmp / f"{stem}_bytecode.h"
@@ -191,7 +287,7 @@ def cmd_self_check(args: argparse.Namespace) -> int:
                 print(f"ROUNDTRIP MISMATCH: {header_path}", file=sys.stderr)
                 failed = True
                 continue
-            print(f"OK {stem} ({len(data)} bytes, DXBC roundtrip verified)")
+            print(f"OK {stem} ({len(data)} bytes, canonical header + DXBC MD5 verified)")
 
     return 1 if failed else 0
 

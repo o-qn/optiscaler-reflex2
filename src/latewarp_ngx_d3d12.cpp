@@ -12,6 +12,7 @@ namespace
 
 constexpr uint32_t kNgxSuccess = 0x1u;
 constexpr uint32_t kMaxConsecutiveEvalFailures = 3u;
+constexpr uint32_t kMaxPermanentFormatRetries = 4u;
 
 bool ngxSucceeded(uint32_t r) { return (r & 0xF0000000u) != 0xB0000000u && r >= kNgxSuccess; }
 
@@ -71,16 +72,16 @@ void LatewarpSession::clearParamPointers()
 bool LatewarpSession::init(ID3D12Device* device, const NgxD3D12Callbacks& callbacks, const std::wstring& featureDir,
                            const std::wstring& logDir)
 {
-    if (tried_)
-        return supported_;
+    if (tried_ && supported_)
+        return true;
 
-    tried_ = true;
     device_ = device;
     callbacks_ = callbacks;
 
     if (!device_ || !callbacks_.isComplete())
     {
         status_ = "invalid device or incomplete NGX callbacks";
+        device_ = nullptr;
         return false;
     }
 
@@ -91,6 +92,7 @@ bool LatewarpSession::init(ID3D12Device* device, const NgxD3D12Callbacks& callba
         if (!std::filesystem::is_regular_file(dllPath, ec))
         {
             status_ = "nvngx_latewarp.dll not found";
+            device_ = nullptr;
             return false;
         }
     }
@@ -107,16 +109,23 @@ bool LatewarpSession::init(ID3D12Device* device, const NgxD3D12Callbacks& callba
             callbacks_.init(callbacks_.userContext, device_, featureDir.empty() ? nullptr : featureDir.c_str(),
                             logDir.empty() ? nullptr : logDir.c_str());
         if (!checkResult(r, "NGX init"))
+        {
+            device_ = nullptr;
             return false;
+        }
     }
 
     if (!checkResult(callbacks_.allocateParams(callbacks_.userContext, &params_), "allocate parameters") || !params_)
     {
         params_ = nullptr;
+        device_ = nullptr;
         return false;
     }
 
+    tried_ = true;
     supported_ = true;
+    permanentFailOnCurrentFormat_ = false;
+    permanentFormatRetries_ = 0;
     status_ = "ready";
     return true;
 }
@@ -150,6 +159,8 @@ void LatewarpSession::shutdown()
     lastFailedHeight_ = 0;
     lastFailedFormat_ = 0;
     everCreated_ = false;
+    permanentFailOnCurrentFormat_ = false;
+    permanentFormatRetries_ = 0;
     supported_ = false;
     tried_ = false;
     status_ = "not initialised";
@@ -157,8 +168,25 @@ void LatewarpSession::shutdown()
 
 bool LatewarpSession::evaluate(ID3D12GraphicsCommandList* cmdList, const LatewarpInputs& in)
 {
-    if (!supported_ || !cmdList || !params_)
+    if (!cmdList || !params_)
         return false;
+
+    // Allow recovery if a splash-screen swapchain format returned a permanent capability error
+    // before everCreated_, and the game later switches to a different DXGI format.
+    if (!supported_)
+    {
+        if (permanentFailOnCurrentFormat_ && !everCreated_ && in.dxgiFormat != 0u &&
+            in.dxgiFormat != lastFailedFormat_ && permanentFormatRetries_ < kMaxPermanentFormatRetries)
+        {
+            supported_ = true;
+            permanentFailOnCurrentFormat_ = false;
+            ++permanentFormatRetries_;
+        }
+        else
+        {
+            return false;
+        }
+    }
 
     if (!in.colour || !in.depth || !in.output || in.width == 0 || in.height == 0 || !in.renderedWorldToView ||
         !in.renderedViewToClip || !in.targetWorldToView || !in.targetViewToClip)
@@ -190,6 +218,10 @@ bool LatewarpSession::evaluate(ID3D12GraphicsCommandList* cmdList, const Latewar
             if (!everCreated_ && isPermanentCapabilityError(createRes))
             {
                 supported_ = false;
+                permanentFailOnCurrentFormat_ = true;
+                lastFailedWidth_ = in.width;
+                lastFailedHeight_ = in.height;
+                lastFailedFormat_ = in.dxgiFormat;
             }
             else
             {
@@ -207,6 +239,8 @@ bool LatewarpSession::evaluate(ID3D12GraphicsCommandList* cmdList, const Latewar
         height_ = in.height;
         format_ = in.dxgiFormat;
         everCreated_ = true;
+        permanentFailOnCurrentFormat_ = false;
+        permanentFormatRetries_ = 0;
         consecutiveEvalFailures_ = 0;
         createRetryDelayFrames_ = 0;
         lastFailedWidth_ = 0;
@@ -250,7 +284,7 @@ bool LatewarpSession::evaluate(ID3D12GraphicsCommandList* cmdList, const Latewar
     callbacks_.setUInt(callbacks_.userContext, params_, "Latewarp.DepthInverted", in.depthInverted ? 1u : 0u);
     callbacks_.setUInt(callbacks_.userContext, params_, "Latewarp.EvalFlags", 0u);
     callbacks_.setUInt(callbacks_.userContext, params_, "Latewarp.UsePremultiplyUIAlpha", 0u);
-    callbacks_.setUInt(callbacks_.userContext, params_, "Latewarp.IsRenderedFrame", 0u);
+    callbacks_.setUInt(callbacks_.userContext, params_, "Latewarp.IsRenderedFrame", in.isRenderedFrame ? 1u : 0u);
     callbacks_.setUInt(callbacks_.userContext, params_, "Latewarp.FrameID", ++frameId_);
 
     const uint32_t evalRes = callbacks_.evaluateFeature(callbacks_.userContext, cmdList, feature_, params_);

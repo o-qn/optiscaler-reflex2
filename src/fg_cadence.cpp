@@ -168,6 +168,7 @@ void FgCadenceTracker::reset()
     continuousValid_ = false;
     continuousStep_ = 0;
     realignStreak_ = 0;
+    spacedCadence_ = false;
     recentCounts_.fill(0u);
     recentNext_ = 0;
     recentCount_ = 0;
@@ -287,11 +288,22 @@ FgPresentPhase FgCadenceTracker::observePresent(uint32_t latestCameraFrameId, ui
             (baseFrameUs_ * static_cast<uint64_t>(confirmedMult_ - 1u)) / static_cast<uint64_t>(confirmedMult_);
         const uint64_t subDt = std::max<uint64_t>(baseFrameUs_ / static_cast<uint64_t>(confirmedMult_), 250ull);
         if (timingMode == FgTimingMode::Original)
+        {
             spacedCadence = false;
+        }
         else if (timingMode == FgTimingMode::Spaced)
+        {
             spacedCadence = true;
+        }
         else
-            spacedCadence = (cycleSpanUs_ * 2ull >= idealSpanUs);
+        {
+            // Hysteresis around 50% (55% enter, 45% exit) prevents chatter when cycleSpanUs_ hovers near half-span.
+            if (spacedCadence_)
+                spacedCadence = (cycleSpanUs_ * 100ull >= idealSpanUs * 45ull);
+            else
+                spacedCadence = (cycleSpanUs_ * 100ull >= idealSpanUs * 55ull);
+        }
+        spacedCadence_ = spacedCadence;
         const bool evenDelivery = spacedCadence && (dt * 3ull >= subDt * 2ull) && (dt * 2ull <= subDt * 3ull);
 
         if (timingMode == FgTimingMode::Original)
@@ -302,9 +314,19 @@ FgPresentPhase FgCadenceTracker::observePresent(uint32_t latestCameraFrameId, ui
         }
         else if (continuousValid_)
         {
-            if (evenDelivery && (frameAdvance == 0 || frameAdvance == 1))
+            if (evenDelivery &&
+                (frameAdvance == 0 || frameAdvance == 1 || (frameAdvance == 2 && completedCount == confirmedMult_)))
             {
-                continuousStep_ += (frameAdvance == 1) ? (1 - static_cast<int32_t>(confirmedMult_)) : 1;
+                if (frameAdvance == 2)
+                {
+                    // Single skipped camera frameId at an exact cycle boundary: preserve spaced lock cleanly.
+                    continuousStep_ = 1;
+                    realignStreak_ = 0;
+                }
+                else
+                {
+                    continuousStep_ += (frameAdvance == 1) ? (1 - static_cast<int32_t>(confirmedMult_)) : 1;
+                }
                 if (continuousStep_ < 0 || continuousStep_ > static_cast<int32_t>(confirmedMult_ + 1u))
                 {
                     // Detect clean upward multiplier step change (e.g. 40@3x -> 30@4x at fixed refresh):
@@ -594,11 +616,21 @@ FgPresentPhase FgCadenceTracker::observePresent(uint32_t latestCameraFrameId, ui
     idealSpanUs = static_cast<uint64_t>(std::llround(
         static_cast<double>(baseFrameUs_) * static_cast<double>(spanMult - 1.0f) / static_cast<double>(spanMult)));
     if (timingMode == FgTimingMode::Original)
+    {
         spacedCadence = false;
+    }
     else if (timingMode == FgTimingMode::Spaced)
+    {
         spacedCadence = true;
+    }
     else
-        spacedCadence = (cycleSpanUs_ * 2ull >= idealSpanUs);
+    {
+        if (spacedCadence_)
+            spacedCadence = (cycleSpanUs_ * 100ull >= idealSpanUs * 45ull);
+        else
+            spacedCadence = (cycleSpanUs_ * 100ull >= idealSpanUs * 55ull);
+    }
+    spacedCadence_ = spacedCadence;
 
     if (!fractionalMode_ && !continuousValid_ && spacedCadence && newFrame && steadyCycles_ >= 2u)
     {

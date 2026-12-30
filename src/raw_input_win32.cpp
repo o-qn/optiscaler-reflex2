@@ -88,6 +88,9 @@ void restoreOrRemoveMouseDevice(HWND hwnd, bool hadPrevRid, const RAWINPUTDEVICE
 struct ThreadContext
 {
     std::shared_ptr<MouseDeltaRing> ring;
+    std::shared_ptr<std::atomic<bool>> liveMouseActive;
+    RawMouseInput::LiveMouseCallback liveMouseCallback = nullptr;
+    void* liveMouseUserContext = nullptr;
     std::atomic<bool> stopRequested { false };
     HANDLE readyEvent = nullptr;
     std::atomic<bool> registered { false };
@@ -120,6 +123,10 @@ LRESULT CALLBACK rawInputWndProc(HWND hwnd, UINT msg, WPARAM wParam, LPARAM lPar
                 (raw.data.mouse.lLastX != 0 || raw.data.mouse.lLastY != 0))
             {
                 ctx->ring->push(raw.data.mouse.lLastX, raw.data.mouse.lLastY, queryQpcUs());
+                if (ctx->liveMouseActive)
+                    ctx->liveMouseActive->store(true, std::memory_order_release);
+                if (ctx->liveMouseCallback)
+                    ctx->liveMouseCallback(ctx->liveMouseUserContext);
             }
         }
         return 0;
@@ -134,6 +141,7 @@ LRESULT CALLBACK rawInputWndProc(HWND hwnd, UINT msg, WPARAM wParam, LPARAM lPar
 
 DWORD WINAPI rawInputThreadProc(LPVOID param)
 {
+    SetThreadPriority(GetCurrentThread(), THREAD_PRIORITY_HIGHEST);
     auto* ctx = static_cast<ThreadContext*>(param);
     const HINSTANCE hInst = GetModuleHandleW(nullptr);
 
@@ -155,12 +163,20 @@ DWORD WINAPI rawInputThreadProc(LPVOID param)
         if (hadPrevRid && prevRid.hwndTarget == hwnd)
             hadPrevRid = false;
 
-        RAWINPUTDEVICE rid {};
-        rid.usUsagePage = kUsagePageGeneric;
-        rid.usUsage = kUsageGenericMouse;
-        rid.dwFlags = RIDEV_INPUTSINK;
-        rid.hwndTarget = hwnd;
-        regOk = RegisterRawInputDevices(&rid, 1, sizeof(rid)) == TRUE;
+        // Win32 Raw Input allows only one target HWND per (UsagePage, Usage) per process.
+        // Never hijack a game window's existing mouse registration; only register RIDEV_INPUTSINK
+        // when no other live window currently owns raw mouse input.
+        const bool ownedByOtherWindow = hadPrevRid && (prevRid.dwFlags & RIDEV_REMOVE) == 0 &&
+                                        prevRid.hwndTarget != nullptr && IsWindow(prevRid.hwndTarget);
+        if (!ownedByOtherWindow)
+        {
+            RAWINPUTDEVICE rid {};
+            rid.usUsagePage = kUsagePageGeneric;
+            rid.usUsage = kUsageGenericMouse;
+            rid.dwFlags = RIDEV_INPUTSINK;
+            rid.hwndTarget = hwnd;
+            regOk = RegisterRawInputDevices(&rid, 1, sizeof(rid)) == TRUE;
+        }
     }
 
     ctx->registered.store(regOk, std::memory_order_release);
@@ -201,9 +217,13 @@ bool RawMouseInput::start()
         return true;
 
     ring_->clear();
+    liveMouseActive_->store(false, std::memory_order_release);
 
     auto* ctx = new ThreadContext {};
     ctx->ring = ring_;
+    ctx->liveMouseActive = liveMouseActive_;
+    ctx->liveMouseCallback = liveMouseCallback_;
+    ctx->liveMouseUserContext = liveMouseUserContext_;
     ctx->readyEvent = CreateEventW(nullptr, TRUE, FALSE, nullptr);
     if (!ctx->readyEvent)
     {
@@ -253,6 +273,7 @@ void RawMouseInput::stop()
     if (ctx)
         releaseThreadContext(ctx);
     threadId_ = 0;
+    liveMouseActive_->store(false, std::memory_order_release);
     running_.store(false, std::memory_order_release);
 }
 
@@ -275,7 +296,11 @@ uint64_t RawMouseInput::nowUs()
 
 bool RawMouseInput::start() { return false; }
 
-void RawMouseInput::stop() { running_.store(false, std::memory_order_release); }
+void RawMouseInput::stop()
+{
+    liveMouseActive_->store(false, std::memory_order_release);
+    running_.store(false, std::memory_order_release);
+}
 
 } // namespace reflex2
 

@@ -80,6 +80,16 @@ if(REFLEX2_BUILD_TESTS)
     reflex2_add_test(test_draw_ahead tests/test_draw_ahead.cpp)
     reflex2_add_test(test_latewarp_ngx tests/test_latewarp_ngx.cpp)
     reflex2_add_test(test_engine_policy tests/test_engine_policy.cpp)
+    reflex2_add_test(test_shader_math tests/test_shader_math.cpp)
+
+    find_package(Python3 COMPONENTS Interpreter)
+    if(Python3_FOUND)
+        add_test(
+            NAME test_shader_bytecode_self_check
+            COMMAND ${Python3_EXECUTABLE} ${CMAKE_CURRENT_SOURCE_DIR}/scripts/shader_bytecode.py self-check
+                    --header-dir ${CMAKE_CURRENT_SOURCE_DIR}/include/reflex2
+        )
+    endif()
 endif()
 
 if(REFLEX2_BUILD_TOOLS)

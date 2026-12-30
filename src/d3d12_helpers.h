@@ -25,8 +25,8 @@ inline constexpr uint32_t kMvProbeBufferBytes = kMvProbeRowPitch * 8u;
 //   [9..11]  (3):  TEMPORAL_MASK / GUN_MASK (mutually exclusive)
 //   [12..15] (4):  CHAR_MASK       (depth, mv/depth, existing/depth, characterMask_ UAV)
 //   [16..18] (3):  MV_PROBE        (mv, depth/mv, mvProbeTex_ UAV)
-//   [19..28] (10): MIRROR_PAD      (5 pairs x 2: src SRV, dst UAV)
-//   [29..32] (4):  EDGE_BLUR       (outputTex_, uiColorAlpha_/outputTex_, mask/outputTex_, edgeBlurTex_ UAV)
+//   [19..33] (15): MIRROR_PAD      (5 pairs x 3 stride: rgba = src, mask/dummy, dst; r = src, dst)
+//   [34..37] (4):  EDGE_BLUR       (outputTex_, uiColorAlpha_/outputTex_, mask/outputTex_, edgeBlurTex_ UAV)
 inline constexpr uint32_t kSlotDepthExtractOff = 0u;
 inline constexpr uint32_t kSlotCoverOff = 2u;
 inline constexpr uint32_t kSlotTemporalUpdateOff = 5u;
@@ -34,8 +34,8 @@ inline constexpr uint32_t kSlotTemporalMaskOff = 9u;
 inline constexpr uint32_t kSlotCharMaskOff = 12u;
 inline constexpr uint32_t kSlotMvProbeOff = 16u;
 inline constexpr uint32_t kSlotMirrorPadOff = 19u;
-inline constexpr uint32_t kSlotEdgeBlurOff = 29u;
-inline constexpr uint32_t kAuxDescsPerPresentSlot = 33u;
+inline constexpr uint32_t kSlotEdgeBlurOff = 34u;
+inline constexpr uint32_t kAuxDescsPerPresentSlot = 38u;
 inline constexpr uint32_t kAuxHeapDescriptors = FrameWarpEngine::kPresentSlots * kAuxDescsPerPresentSlot;
 
 template <typename T> inline void safeRelease(T*& ptr)
@@ -245,14 +245,14 @@ inline bool isDirectCommandList(ID3D12GraphicsCommandList* cmdList)
     return cmdList != nullptr && cmdList->GetType() == D3D12_COMMAND_LIST_TYPE_DIRECT;
 }
 
-inline bool isKnownResourceState(uint32_t state) { return state != UINT32_MAX; }
+inline bool isKnownResourceState(uint32_t state) { return reflex2::isKnownResourceStatePolicy(state); }
 
 inline bool hasGraphicsOnlyResourceState(uint32_t state)
 {
     constexpr uint32_t kGraphicsOnlyStates = D3D12_RESOURCE_STATE_DEPTH_WRITE | D3D12_RESOURCE_STATE_DEPTH_READ |
                                              D3D12_RESOURCE_STATE_PIXEL_SHADER_RESOURCE |
                                              D3D12_RESOURCE_STATE_RENDER_TARGET | D3D12_RESOURCE_STATE_STREAM_OUT;
-    return state != UINT32_MAX && (state & kGraphicsOnlyStates) != 0u;
+    return state != kUnknownResourceState && (state & kGraphicsOnlyStates) != 0u;
 }
 
 inline bool resolveDepthInverted(bool rawDepthInverted, DepthInversionOverride overrideMode)
@@ -264,20 +264,35 @@ inline bool resolveDepthInverted(bool rawDepthInverted, DepthInversionOverride o
     return rawDepthInverted;
 }
 
-inline bool shouldTransitionToCopySource(uint32_t state)
+inline bool shouldTransitionToCopySource(uint32_t state) { return reflex2::shouldTransitionToCopySourcePolicy(state); }
+
+inline bool isSafeLiveCopyState(uint32_t state) { return reflex2::isSafeLiveCopyStatePolicy(state); }
+
+inline DXGI_FORMAT toLiveDepthSrvFormat(DXGI_FORMAT fmt)
 {
-    return state != UINT32_MAX && state != 0u && (state & D3D12_RESOURCE_STATE_COPY_SOURCE) == 0u;
+    switch (fmt)
+    {
+    case DXGI_FORMAT_R32_FLOAT:
+    case DXGI_FORMAT_R32_TYPELESS:
+        return DXGI_FORMAT_R32_FLOAT;
+    case DXGI_FORMAT_R16_UNORM:
+    case DXGI_FORMAT_R16_TYPELESS:
+        return DXGI_FORMAT_R16_UNORM;
+    default:
+        return DXGI_FORMAT_UNKNOWN;
+    }
 }
 
-inline bool isSafeLiveCopyState(uint32_t state)
+inline bool supportsTypedUavStore(ID3D12Device* device, DXGI_FORMAT fmt)
 {
-    if (state == UINT32_MAX)
+    if (!device || fmt == DXGI_FORMAT_UNKNOWN)
         return false;
-    if (state == D3D12_RESOURCE_STATE_COMMON || (state & D3D12_RESOURCE_STATE_COPY_SOURCE) != 0u)
-        return true;
-    constexpr uint32_t kSafeSrvReadMask =
-        D3D12_RESOURCE_STATE_NON_PIXEL_SHADER_RESOURCE | D3D12_RESOURCE_STATE_PIXEL_SHADER_RESOURCE;
-    return (state & kSafeSrvReadMask) != 0u && (state & ~kSafeSrvReadMask) == 0u;
+    D3D12_FEATURE_DATA_FORMAT_SUPPORT support {};
+    support.Format = fmt;
+    if (FAILED(device->CheckFeatureSupport(D3D12_FEATURE_FORMAT_SUPPORT, &support, sizeof(support))))
+        return false;
+    return (support.Support1 & D3D12_FORMAT_SUPPORT1_TYPED_UNORDERED_ACCESS_VIEW) != 0 &&
+           (support.Support2 & D3D12_FORMAT_SUPPORT2_UAV_TYPED_STORE) != 0;
 }
 
 inline bool isUsableLiveDepthResource(ID3D12Resource* res)
@@ -299,13 +314,9 @@ inline bool isUsableLiveDepthResource(ID3D12Resource* res)
            desc.Format == DXGI_FORMAT_R16_UNORM || desc.Format == DXGI_FORMAT_R16_TYPELESS;
 }
 
-inline float hudColorModeForFormat(DXGI_FORMAT fmt)
+inline float hudColorModeForFormat(DXGI_FORMAT fmt, uint32_t dxgiColorSpace = kUnspecifiedColorSpace)
 {
-    if (fmt == DXGI_FORMAT_R16G16B16A16_FLOAT)
-        return 2.0f;
-    if (fmt == DXGI_FORMAT_R10G10B10A2_UNORM)
-        return 1.0f;
-    return 0.0f;
+    return reflex2::hudColorModeForSwapChain(static_cast<uint32_t>(fmt), dxgiColorSpace);
 }
 
 inline void writeTex2DSrv(ID3D12Device* device, ID3D12Resource* res, DXGI_FORMAT fmt, D3D12_CPU_DESCRIPTOR_HANDLE cpu,

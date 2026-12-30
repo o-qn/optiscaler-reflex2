@@ -36,18 +36,64 @@ void main(uint3 dtid : SV_DispatchThreadID)
     const float v = 0.20f + (float(dtid.y) + 0.5f) * (0.60f / 8.0f);
 
     const int2 maxMv = int2(int(MvWidth) - 1, int(MvHeight) - 1);
-    const int2 mvCoord = clamp(int2(u * float(MvWidth), v * float(MvHeight)), int2(0, 0), maxMv);
-    const float2 mvRaw = MvTex.Load(int3(mvCoord, 0)).xy;
-    const float2 mvPx = float2(mvRaw.x * MvScaleX, mvRaw.y * MvScaleY);
+    const int2 mvCenter = clamp(int2(floor(float2(u, v) * float2(float(MvWidth), float(MvHeight)))), int2(0, 0), maxMv);
+    const bool sampleDepth = (HasDepth > 0.5f && DepthWidth > 0u && DepthHeight > 0u);
+    const int2 maxDepth = sampleDepth ? int2(int(DepthWidth) - 1, int(DepthHeight) - 1) : int2(0, 0);
 
-    float depth = 0.5f;
-    if (HasDepth > 0.5f && DepthWidth > 0u && DepthHeight > 0u)
+    // Sample a 3x3 neighborhood per grid cell and select the L1 MV medoid among finite taps
+    // so single-pixel foliage, particles, depth discontinuities, or reticles do not corrupt calibration.
+    float2 mvSamples[9];
+    float depthSamples[9];
+    uint validCount = 0u;
+
+    [unroll] for (int oy = -1; oy <= 1; ++oy)
     {
-        const int2 maxDepth = int2(int(DepthWidth) - 1, int(DepthHeight) - 1);
-        const int2 depthCoord = clamp(int2(u * float(DepthWidth), v * float(DepthHeight)), int2(0, 0), maxDepth);
-        depth = DepthTex.Load(int3(depthCoord, 0));
+        [unroll] for (int ox = -1; ox <= 1; ++ox)
+        {
+            const int2 mvCoord = clamp(mvCenter + int2(ox, oy), int2(0, 0), maxMv);
+            const float2 mvRaw = MvTex.Load(int3(mvCoord, 0)).xy;
+            const float2 mvPx = float2(mvRaw.x * MvScaleX, mvRaw.y * MvScaleY);
+
+            float depth = 0.5f;
+            if (sampleDepth)
+            {
+                const float2 tapUv = (float2(mvCoord) + 0.5f) / float2(float(MvWidth), float(MvHeight));
+                const int2 depthCoord =
+                    clamp(int2(floor(tapUv * float2(float(DepthWidth), float(DepthHeight)))), int2(0, 0), maxDepth);
+                depth = DepthTex.Load(int3(depthCoord, 0));
+            }
+
+            if (isfinite(mvPx.x) && isfinite(mvPx.y) && isfinite(depth))
+            {
+                mvSamples[validCount] = mvPx;
+                depthSamples[validCount] = depth;
+                ++validCount;
+            }
+        }
     }
 
-    const bool finiteOk = isfinite(mvPx.x) && isfinite(mvPx.y) && isfinite(depth);
-    ProbeOut[outCoord] = finiteOk ? float4(mvPx.x, mvPx.y, depth, 1.0f) : float4(0.0f, 0.0f, 0.5f, 0.0f);
+    if (validCount == 0u)
+    {
+        ProbeOut[outCoord] = float4(0.0f, 0.0f, 0.5f, 0.0f);
+        return;
+    }
+
+    uint bestIdx = 0u;
+    float bestScore = 3.402823466e+38f;
+    for (uint i = 0u; i < validCount; ++i)
+    {
+        float score = 0.0f;
+        for (uint j = 0u; j < validCount; ++j)
+        {
+            const float2 diff = abs(mvSamples[i] - mvSamples[j]);
+            score += diff.x + diff.y;
+        }
+        if (score < bestScore)
+        {
+            bestScore = score;
+            bestIdx = i;
+        }
+    }
+
+    ProbeOut[outCoord] = float4(mvSamples[bestIdx].x, mvSamples[bestIdx].y, depthSamples[bestIdx], 1.0f);
 }

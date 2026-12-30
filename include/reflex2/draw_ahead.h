@@ -65,8 +65,9 @@ inline void observeDrawAhead(DrawAheadHand& hand, const MouseSample* newestFirst
         if (r.timestampUs > newest.timestampUs)
             break;
         const double back = static_cast<double>(newest.timestampUs - r.timestampUs) * 1e-6;
-        // Skip burst-stamped reports (< 0.3 ms apart) so only the true arrival timestamp is kept.
-        if (back >= span && (back - span) < 0.0003)
+        // Skip burst-stamped reports (< 0.05 ms apart) so 4-8 kHz mice (0.125-0.25 ms spacing)
+        // are preserved while keeping only the post-burst arrival timestamp on OS wakeups.
+        if (back >= span && (back - span) < 0.00005)
             continue;
         if (back < span || (back - span) > 0.025 || back > 0.040 || (back > draw_ahead_detail::kWindowSec && n >= 4))
         {
@@ -160,6 +161,36 @@ inline double predictDrawAheadAxis(const DrawAheadAxis& a, double sinceSec, doub
     const double reaction = draw_ahead_detail::kReactionSec * (1.0 - (std::min) (1.0, slowing / brake));
     const double stop = v * (0.5 * v / brake + reaction);
     return side * (std::min) ({ coast, stop + (std::max) (0.0, undoCounts), maxLeadCounts });
+}
+
+// Advances Draw Ahead lead monotonically toward zero by at most maxStepCounts per step,
+// preventing single-packet full-lead reverse camera snaps on pause or rest.
+inline int32_t stepDrawAheadSettleAxis(int64_t& leadCounts, int64_t maxStepCounts)
+{
+    if (leadCounts == 0)
+        return 0;
+    const int64_t limit = (maxStepCounts > 0) ? maxStepCounts : 1;
+    const int64_t step = (leadCounts > 0) ? -(std::min) (leadCounts, limit) : (std::min) (-leadCounts, limit);
+    leadCounts += step;
+    return static_cast<int32_t>(step);
+}
+
+// Computes a time-bounded slew step toward zero using a maximum angular unwind rate (deg/sec),
+// always moving at least minStepCounts (>= 1) while lead != 0 so lead converges cleanly to zero.
+inline int32_t stepDrawAheadSettleAxisTimed(int64_t& leadCounts, double dtSec, double maxDegPerSec,
+                                            double absDegPerCount, int64_t minStepCounts = 1)
+{
+    if (leadCounts == 0)
+        return 0;
+    int64_t maxStep = (minStepCounts > 0) ? minStepCounts : 1;
+    if (std::isfinite(dtSec) && dtSec > 0.0 && std::isfinite(maxDegPerSec) && maxDegPerSec > 0.0 &&
+        std::isfinite(absDegPerCount) && absDegPerCount > 1e-6)
+    {
+        const double countsBudget = (maxDegPerSec * dtSec) / absDegPerCount;
+        if (std::isfinite(countsBudget) && countsBudget > static_cast<double>(maxStep))
+            maxStep = static_cast<int64_t>(std::llround(countsBudget));
+    }
+    return stepDrawAheadSettleAxis(leadCounts, maxStep);
 }
 
 } // namespace reflex2

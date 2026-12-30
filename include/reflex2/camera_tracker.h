@@ -76,8 +76,15 @@ class CameraTracker
 
     // Updates sensitivity calibration and menu pause detection from directly measured
     // camera rotation angles (e.g. estimated from motion vectors without Streamline constants).
+    // Optional fovYRad enables per-FOV bucket caching in Universal mode when available.
     void updateCalibrationFromAngles(float yawDeg, float pitchDeg, int32_t mouseDx, int32_t mouseDy,
-                                     int32_t arrivedDx = 0, int32_t arrivedDy = 0, uint64_t dtUs = 16667ull);
+                                     int32_t arrivedDx = 0, int32_t arrivedDy = 0, uint64_t dtUs = 16667ull,
+                                     float fovYRad = 0.0f);
+
+    // Host hook to report OS cursor visibility (e.g. Win32 GetCursorInfo CURSOR_SHOWING)
+    // for zero-frame menu pause without breaking portable Linux builds/tests.
+    void setExternalCursorVisible(bool visible);
+    bool isExternalCursorVisible() const;
 
     // Effective maximum warp angle after optional FOV scaling and reversal travel clamping.
     static float effectiveMaxAngleDeg(const CameraConstants& cam, const WarpConfig& cfg, float reversalScale = 1.0f);
@@ -130,6 +137,7 @@ class CameraTracker
         bool contradicted = false;
         int trust = 0;
         uint32_t gainMismatchStreak = 0;
+        uint32_t contradictionStreak = 0;
         float easingResidualDeg = 0.0f;
         int32_t stretchCounts = 0;
         int32_t stretchTravel = 0;
@@ -172,15 +180,17 @@ class CameraTracker
         int32_t dPrevStartY = 0;
         int32_t dPrev2StartX = 0;
         int32_t dPrev2StartY = 0;
+        bool hasEnd = false;
         bool hasPrevStart = false;
         bool hasPrev2Start = false;
     };
 
-    struct ResolvedFovCalib
+    struct ResolvedAxisValue
     {
-        const FovBucket* bucket = nullptr;
-        float fovScale = 1.0f;
-        bool exactMatch = false;
+        float perCount = 0.0f;
+        float confidence = 0.0f;
+        bool trusted = false;
+        bool usable = false;
     };
 
     static float axisConfidence(const AxisCalib& axis);
@@ -189,8 +199,11 @@ class CameraTracker
     static void updateAxis(AxisCalib& axis, int32_t counts, float angleDeg);
     static bool isValidFovYRad(float fovYRad);
     int findFovBucketLocked(float fovYRad) const;
-    ResolvedFovCalib resolveFovCalibLocked(float fovYRad) const;
+    ResolvedAxisValue resolveAxisCalibLocked(float fovYRad, bool isPitch) const;
     size_t selectFovBucketLocked(float fovYRad);
+    void updateCalibrationFromAnglesInternal(float yawDeg, float pitchDeg, int32_t mouseDx, int32_t mouseDy,
+                                             int32_t arrivedDx, int32_t arrivedDy, uint64_t dtUs, float fovYRad,
+                                             bool nearPitchClamp);
     void updateWorldUpHintLocked(const CameraConstants& cam);
     void resetPivotLocked();
     void updatePivot(const CameraConstants& prevCam, const CameraConstants& curCam);
@@ -225,6 +238,7 @@ class CameraTracker
     size_t activeBucket_ = 0;
     uint64_t bucketTick_ = 0;
     float stableFovRefRad_ = 0.0f;
+    float prevAngleFovRad_ = 0.0f;
     uint32_t fovStableFrames_ = 0;
 
     std::array<float, kPivotWindowSize> pivotWindow_ {};
@@ -248,6 +262,7 @@ class CameraTracker
     float stillMouseAccum_ = 0.0f;
     float stillExpectedDegAccum_ = 0.0f;
     bool cameraStillDuringMouse_ = false;
+    bool externalCursorVisible_ = false;
 };
 
 } // namespace reflex2
