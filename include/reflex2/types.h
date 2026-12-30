@@ -8,8 +8,8 @@ namespace reflex2
 
 inline constexpr uint32_t kVersionMajor = 0u;
 inline constexpr uint32_t kVersionMinor = 7u;
-inline constexpr uint32_t kVersionPatch = 2u;
-inline constexpr const char* kVersionString = "0.7.2";
+inline constexpr uint32_t kVersionPatch = 3u;
+inline constexpr const char* kVersionString = "0.7.3";
 
 enum class LogLevel : uint8_t
 {
@@ -85,6 +85,8 @@ enum class InputAnchorPhase : uint8_t
     SimStart = 0,
     SimEnd = 1,
     PrevSimStart = 2,
+    PrevMidSimStart = 3, // ~1.5-frame lag: midpoint between SimStart(fid-2) and SimStart(fid-1)
+    Prev2SimStart = 4,   // 2-frame lag: SimStart(fid-2)
 };
 
 inline const char* inputAnchorPhaseName(InputAnchorPhase p)
@@ -97,6 +99,10 @@ inline const char* inputAnchorPhaseName(InputAnchorPhase p)
         return "simEnd";
     case InputAnchorPhase::PrevSimStart:
         return "prevSimStart";
+    case InputAnchorPhase::PrevMidSimStart:
+        return "prevMidSimStart";
+    case InputAnchorPhase::Prev2SimStart:
+        return "prev2SimStart";
     }
     return "simStart";
 }

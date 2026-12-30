@@ -42,6 +42,8 @@ void CameraTracker::reset()
     inputPhaseCorrStart_ = 0.0f;
     inputPhaseCorrEnd_ = 0.0f;
     inputPhaseCorrPrevStart_ = 0.0f;
+    inputPhaseCorrPrevMid_ = 0.0f;
+    inputPhaseCorrPrev2_ = 0.0f;
     fovBuckets_.fill(FovBucket {});
     activeBucket_ = 0;
     bucketTick_ = 0;
@@ -250,7 +252,8 @@ bool CameraTracker::extractCameraDeltaDeg(const CameraConstants& prevCam, const 
 
 void CameraTracker::observeInputPhaseSample(float yawDeg, float pitchDeg, int32_t dStartX, int32_t dStartY,
                                             bool hasStart, int32_t dEndX, int32_t dEndY, bool hasEnd,
-                                            int32_t dPrevStartX, int32_t dPrevStartY, bool hasPrevStart)
+                                            int32_t dPrevStartX, int32_t dPrevStartY, bool hasPrevStart,
+                                            int32_t dPrev2StartX, int32_t dPrev2StartY, bool hasPrev2Start)
 {
     if (!std::isfinite(yawDeg) || !std::isfinite(pitchDeg) || std::fabs(yawDeg) > 25.0f || std::fabs(pitchDeg) > 25.0f)
         return;
@@ -271,24 +274,30 @@ void CameraTracker::observeInputPhaseSample(float yawDeg, float pitchDeg, int32_
         hasPrevStart && ((std::abs(dStartX - dPrevStartX) >= 2) || (std::abs(dStartY - dPrevStartY) >= 2));
     const bool diffEndPrev =
         hasPrevStart && ((std::abs(dEndX - dPrevStartX) >= 2) || (std::abs(dEndY - dPrevStartY) >= 2));
-    if (!diffStartEnd && !diffStartPrev && !diffEndPrev)
+    const bool diffPrevPrev2 =
+        hasPrevStart && hasPrev2Start &&
+        ((std::abs(dPrevStartX - dPrev2StartX) >= 2) || (std::abs(dPrevStartY - dPrev2StartY) >= 2));
+    if (!diffStartEnd && !diffStartPrev && !diffEndPrev && !diffPrevPrev2)
         return;
 
     const bool camTurned = (std::fabs(yawDeg) >= 0.04f) || (std::fabs(pitchDeg) >= 0.04f);
     const bool anyMotion = (std::abs(dStartX) >= 4) || (std::abs(dStartY) >= 4) || (std::abs(dEndX) >= 4) ||
                            (std::abs(dEndY) >= 4) ||
-                           (hasPrevStart && ((std::abs(dPrevStartX) >= 4) || (std::abs(dPrevStartY) >= 4)));
+                           (hasPrevStart && ((std::abs(dPrevStartX) >= 4) || (std::abs(dPrevStartY) >= 4))) ||
+                           (hasPrev2Start && ((std::abs(dPrev2StartX) >= 4) || (std::abs(dPrev2StartY) >= 4)));
     if (!camTurned && !anyMotion)
         return;
 
     phaseWindow_[phaseNext_] =
-        InputPhaseSample { yawDeg, pitchDeg, dStartX, dStartY, dEndX, dEndY, dPrevStartX, dPrevStartY, hasPrevStart };
+        InputPhaseSample { yawDeg,      pitchDeg,    dStartX,      dStartY,      dEndX,        dEndY,
+                           dPrevStartX, dPrevStartY, dPrev2StartX, dPrev2StartY, hasPrevStart, hasPrev2Start };
     phaseNext_ = (phaseNext_ + 1u) % kInputPhaseWindowSize;
     phaseCount_ = std::min(kInputPhaseWindowSize, phaseCount_ + 1u);
     if (inputPhaseLocked_ && samplesSincePhaseChange_ < 100000u)
         ++samplesSincePhaseChange_;
 
-    const auto computeCandidateCorr = [&](auto getMx, auto getMy, bool requirePrev, size_t& outUsedCount) -> float
+    const auto computeCandidateCorr = [&](auto getMx, auto getMy, bool requirePrev, bool requirePrev2,
+                                          size_t& outUsedCount) -> float
     {
         double sumYaw2 = 0.0;
         double sumPitch2 = 0.0;
@@ -302,6 +311,8 @@ void CameraTracker::observeInputPhaseSample(float yawDeg, float pitchDeg, int32_
         {
             const InputPhaseSample& s = phaseWindow_[i];
             if (requirePrev && !s.hasPrevStart)
+                continue;
+            if (requirePrev2 && !s.hasPrev2Start)
                 continue;
             const double yaw = static_cast<double>(s.yawDeg);
             const double pitch = static_cast<double>(s.pitchDeg);
@@ -341,44 +352,70 @@ void CameraTracker::observeInputPhaseSample(float yawDeg, float pitchDeg, int32_
     size_t startCount = 0;
     size_t endCount = 0;
     size_t prevCount = 0;
-    inputPhaseCorrStart_ = computeCandidateCorr([](const InputPhaseSample& s) { return s.dStartX; },
-                                                [](const InputPhaseSample& s) { return s.dStartY; }, false, startCount);
-    inputPhaseCorrEnd_ = computeCandidateCorr([](const InputPhaseSample& s) { return s.dEndX; },
-                                              [](const InputPhaseSample& s) { return s.dEndY; }, false, endCount);
+    size_t prevMidCount = 0;
+    size_t prev2Count = 0;
+    inputPhaseCorrStart_ =
+        computeCandidateCorr([](const InputPhaseSample& s) { return s.dStartX; },
+                             [](const InputPhaseSample& s) { return s.dStartY; }, false, false, startCount);
+    inputPhaseCorrEnd_ =
+        computeCandidateCorr([](const InputPhaseSample& s) { return s.dEndX; },
+                             [](const InputPhaseSample& s) { return s.dEndY; }, false, false, endCount);
     inputPhaseCorrPrevStart_ =
         computeCandidateCorr([](const InputPhaseSample& s) { return s.dPrevStartX; },
-                             [](const InputPhaseSample& s) { return s.dPrevStartY; }, true, prevCount);
+                             [](const InputPhaseSample& s) { return s.dPrevStartY; }, true, false, prevCount);
+    inputPhaseCorrPrevMid_ = computeCandidateCorr(
+        [](const InputPhaseSample& s)
+        { return 0.5 * (static_cast<double>(s.dPrevStartX) + static_cast<double>(s.dPrev2StartX)); },
+        [](const InputPhaseSample& s)
+        { return 0.5 * (static_cast<double>(s.dPrevStartY) + static_cast<double>(s.dPrev2StartY)); }, true, true,
+        prevMidCount);
+    inputPhaseCorrPrev2_ =
+        computeCandidateCorr([](const InputPhaseSample& s) { return s.dPrev2StartX; },
+                             [](const InputPhaseSample& s) { return s.dPrev2StartY; }, true, true, prev2Count);
     (void) startCount;
     (void) endCount;
+    (void) prevMidCount;
 
     constexpr float kMinBestCorr = 0.70f;
     constexpr float kLockMargin = 0.05f;
     constexpr float kSwitchMargin = 0.08f;
 
-    const float corrs[3] = {
+    const float corrs[5] = {
         inputPhaseCorrStart_,
         inputPhaseCorrEnd_,
         (prevCount >= kInputPhaseMinLockSamples) ? inputPhaseCorrPrevStart_ : 0.0f,
+        (prev2Count >= kInputPhaseMinLockSamples) ? inputPhaseCorrPrevMid_ : 0.0f,
+        (prev2Count >= kInputPhaseMinLockSamples) ? inputPhaseCorrPrev2_ : 0.0f,
     };
 
     size_t bestIdx = 0;
-    if (corrs[1] > corrs[bestIdx])
-        bestIdx = 1;
-    if (corrs[2] > corrs[bestIdx])
-        bestIdx = 2;
+    for (size_t i = 1; i < 5; ++i)
+    {
+        if (corrs[i] > corrs[bestIdx])
+            bestIdx = i;
+    }
 
     float secondBest = 0.0f;
-    for (size_t i = 0; i < 3; ++i)
+    for (size_t i = 0; i < 5; ++i)
     {
         if (i != bestIdx)
             secondBest = std::max(secondBest, corrs[i]);
     }
 
+    const auto hasMargin = [](float cHi, float cLo, float linearMargin, float minErrRatio) -> bool
+    {
+        if ((cHi - cLo) >= linearMargin)
+            return true;
+        if (cHi >= 0.96f && (1.0f - cLo) >= minErrRatio * std::max(1e-4f, 1.0f - cHi))
+            return true;
+        return false;
+    };
+
     const float bestCorr = corrs[bestIdx];
     if (!inputPhaseLocked_)
     {
         if (phaseCount_ >= kInputPhaseMinLockSamples && bestCorr >= kMinBestCorr &&
-            (bestCorr - secondBest) >= kLockMargin)
+            hasMargin(bestCorr, secondBest, kLockMargin, 2.2f))
         {
             inputAnchorPhase_ = static_cast<InputAnchorPhase>(bestIdx);
             inputPhaseLocked_ = true;
@@ -392,10 +429,12 @@ void CameraTracker::observeInputPhaseSample(float yawDeg, float pitchDeg, int32_
     else
     {
         const size_t curIdx = static_cast<size_t>(inputAnchorPhase_);
-        const bool prevEligible = (bestIdx != 2u) || (prevCount >= kInputPhaseMinSwitchSamples);
+        const bool eligible = ((bestIdx != 2u) || (prevCount >= kInputPhaseMinSwitchSamples)) &&
+                              ((bestIdx != 3u && bestIdx != 4u) || (prev2Count >= kInputPhaseMinSwitchSamples));
         if (phaseCount_ >= kInputPhaseMinSwitchSamples && samplesSincePhaseChange_ >= kInputPhaseMinSwitchSamples &&
-            bestIdx != curIdx && prevEligible && bestCorr >= kMinBestCorr &&
-            (bestCorr - corrs[curIdx]) >= kSwitchMargin && (bestCorr - secondBest) >= kLockMargin)
+            bestIdx != curIdx && eligible && bestCorr >= kMinBestCorr &&
+            hasMargin(bestCorr, corrs[curIdx], kSwitchMargin, 2.5f) &&
+            hasMargin(bestCorr, secondBest, kLockMargin, 2.0f))
         {
             inputAnchorPhase_ = static_cast<InputAnchorPhase>(bestIdx);
             samplesSincePhaseChange_ = 0;
@@ -421,6 +460,17 @@ void CameraTracker::inputPhaseCorrelations(float& outStart, float& outEnd, float
     outStart = inputPhaseCorrStart_;
     outEnd = inputPhaseCorrEnd_;
     outPrevStart = inputPhaseCorrPrevStart_;
+}
+
+void CameraTracker::inputPhaseCorrelations(float& outStart, float& outEnd, float& outPrevStart, float& outPrevMidStart,
+                                           float& outPrev2Start) const
+{
+    std::scoped_lock lock(mutex_);
+    outStart = inputPhaseCorrStart_;
+    outEnd = inputPhaseCorrEnd_;
+    outPrevStart = inputPhaseCorrPrevStart_;
+    outPrevMidStart = inputPhaseCorrPrevMid_;
+    outPrev2Start = inputPhaseCorrPrev2_;
 }
 
 uint64_t CameraTracker::clampMouseWindowStartUs(uint64_t frameTimestampUs, uint64_t targetEndUs, float maxWindowMs)
@@ -1512,17 +1562,8 @@ bool CameraTracker::computeTargetCamera(const CameraConstants& rendered, int32_t
     float rawPitchDeg = static_cast<float>(pendingDy) * signedPitchPerCount * scale;
 
     const float maxAngle = effectiveMaxAngleDeg(rendered, cfg, reversalScale);
-    const float totalDeg = std::sqrt(rawYawDeg * rawYawDeg + rawPitchDeg * rawPitchDeg);
-    if (totalDeg > 1e-6f)
-    {
-        const float cappedDeg = softCapAngleDeg(totalDeg, maxAngle);
-        if (cappedDeg < totalDeg)
-        {
-            const float clampScale = cappedDeg / totalDeg;
-            rawYawDeg *= clampScale;
-            rawPitchDeg *= clampScale;
-        }
-    }
+    rawYawDeg = softCapAngleDeg(rawYawDeg, maxAngle);
+    rawPitchDeg = softCapAngleDeg(rawPitchDeg, maxAngle);
 
     outYawDeg = rawYawDeg;
     outPitchDeg = rawPitchDeg;
@@ -1564,7 +1605,10 @@ bool CameraTracker::computeTargetCameraFromAnchor(const CameraConstants& rendere
     const Vec3 rAnc = math::vec3Normalize(anchorCam.right);
     const Vec3 fAnc = math::vec3Normalize(anchorCam.fwd);
 
-    if (math::vec3Dot(fFrom, fAnc) > 0.99999f && math::vec3Dot(rFrom, rAnc) > 0.99999f)
+    constexpr float kSameBasisChordTol = 1e-5f; // ~0.00057 deg
+    const float fChord = math::vec3Length(math::vec3Sub(fFrom, fAnc));
+    const float rChord = math::vec3Length(math::vec3Sub(rFrom, rAnc));
+    if (fChord <= kSameBasisChordTol && rChord <= kSameBasisChordTol)
         return computeTargetCamera(renderedFrom, anchorDx, anchorDy, cfg, outTarget, outYawDeg, outPitchDeg,
                                    outPauseReason, reversalScale);
 
@@ -1625,17 +1669,8 @@ bool CameraTracker::computeTargetCameraFromAnchor(const CameraConstants& rendere
     float relPitchDeg = math::radToDeg(relPitchRad) * scale;
 
     const float maxAngle = effectiveMaxAngleDeg(renderedFrom, cfg, reversalScale);
-    const float totalDeg = std::sqrt(relYawDeg * relYawDeg + relPitchDeg * relPitchDeg);
-    if (totalDeg > 1e-6f)
-    {
-        const float cappedDeg = softCapAngleDeg(totalDeg, maxAngle);
-        if (cappedDeg < totalDeg)
-        {
-            const float clampScale = cappedDeg / totalDeg;
-            relYawDeg *= clampScale;
-            relPitchDeg *= clampScale;
-        }
-    }
+    relYawDeg = softCapAngleDeg(relYawDeg, maxAngle);
+    relPitchDeg = softCapAngleDeg(relPitchDeg, maxAngle);
 
     outYawDeg = relYawDeg;
     outPitchDeg = relPitchDeg;

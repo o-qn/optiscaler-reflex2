@@ -7,6 +7,7 @@
 #include <cmath>
 #include <cstring>
 #include <iostream>
+#include <limits>
 
 using namespace reflex2;
 
@@ -297,6 +298,53 @@ void testDrawAheadReversalAndReachSmoothing()
     const float halfScale = computePhysicalReversalScale(140, 0, 180u, 0u, 100, 0, 100u, 0u);
     CHECK(std::fabs(halfScale - 0.50f) < 1e-5f);
 
+    // R2: small tremor/wobble (trv <= 24 or trv - net <= 12) returns 1.0f without single-frame 0.35 snap.
+    struct ReversalCase
+    {
+        int64_t targetX;
+        uint64_t targetTravelX;
+        float expected;
+    };
+    const ReversalCase wobbleCases[] = {
+        { 100, 106u, 1.0f },  // trv=6, net=0
+        { 102, 112u, 1.0f },  // trv=12, net=2
+        { 104, 124u, 1.0f },  // trv=24, net=4 (at kReversalMinTravelCounts boundary)
+        { 113, 125u, 1.0f },  // trv=25, net=13 (trv - net == 12, at kReversalDeadzoneCounts boundary)
+        { 110, 130u, 0.35f }, // trv=30 > 24, trv - net = 20 > 12 -> clamped to 0.35f
+        { 110, 90u, 1.0f },   // travel underflow guard
+    };
+    for (const ReversalCase& tc : wobbleCases)
+    {
+        const float got = computePhysicalReversalScale(tc.targetX, 0, tc.targetTravelX, 0u, 100, 0, 100u, 0u);
+        CHECK(std::fabs(got - tc.expected) < 1e-5f);
+    }
+
+    // R2: smoothReversalScale damps 1.00 -> 0.35 whip on frame 1 (~0.7725), approaches 0.35 over
+    // sustained whips, and recovers gently to 1.0f with boundary/non-finite clamping.
+    const float whip1 = smoothReversalScale(1.0f, 0.35f);
+    CHECK(std::fabs(whip1 - 0.7725f) < 1e-4f);
+    float sustained = 1.0f;
+    for (int i = 0; i < 20; ++i)
+    {
+        const float next = smoothReversalScale(sustained, 0.35f);
+        CHECK(next <= sustained && next >= 0.35f);
+        sustained = next;
+    }
+    CHECK(sustained < 0.36f);
+
+    const float rec1 = smoothReversalScale(0.35f, 1.0f);
+    CHECK(std::fabs(rec1 - 0.467f) < 1e-3f);
+    float recovered = 0.35f;
+    for (int i = 0; i < 40; ++i)
+        recovered = smoothReversalScale(recovered, 1.0f);
+    CHECK(recovered == 1.0f);
+
+    const float qnan = std::numeric_limits<float>::quiet_NaN();
+    const float pinf = std::numeric_limits<float>::infinity();
+    CHECK(smoothReversalScale(qnan, qnan) == 1.0f);
+    CHECK(std::fabs(smoothReversalScale(0.10f, 2.0f) - (0.35f * 0.82f + 1.0f * 0.18f)) < 1e-4f);
+    CHECK(std::fabs(smoothReversalScale(pinf, 0.35f) - 0.7725f) < 1e-4f);
+
     // Smooth reachSec: initializes on first sample and damps 30 FPS @ 4x FG sawtooth (50ms..75ms).
     float ema = smoothDrawAheadReachSec(0.0f, 50.0f, true);
     CHECK(std::fabs(ema - 0.050f) < 1e-5f);
@@ -388,12 +436,14 @@ void testSnapshotInFlightGuardAndVersion()
 
     CHECK(kVersionMajor == 0u);
     CHECK(kVersionMinor == 7u);
-    CHECK(kVersionPatch == 2u);
-    CHECK(std::strcmp(kVersionString, "0.7.2") == 0);
+    CHECK(kVersionPatch == 3u);
+    CHECK(std::strcmp(kVersionString, "0.7.3") == 0);
 
     CHECK(std::strcmp(inputAnchorPhaseName(InputAnchorPhase::SimStart), "simStart") == 0);
     CHECK(std::strcmp(inputAnchorPhaseName(InputAnchorPhase::SimEnd), "simEnd") == 0);
     CHECK(std::strcmp(inputAnchorPhaseName(InputAnchorPhase::PrevSimStart), "prevSimStart") == 0);
+    CHECK(std::strcmp(inputAnchorPhaseName(InputAnchorPhase::PrevMidSimStart), "prevMidSimStart") == 0);
+    CHECK(std::strcmp(inputAnchorPhaseName(InputAnchorPhase::Prev2SimStart), "prev2SimStart") == 0);
 
     WarpStatus st {};
     CHECK(std::fabs(st.fgWarpScale - 1.0f) < 1e-6f);
@@ -439,6 +489,117 @@ void testTemporalHudRightHandedProjection()
     CHECK(std::fabs(prevNdcX) < 0.02f);
 }
 
+void testEffectiveWarpConfigNoDoubleFovScaling()
+{
+    // TLOU2-like narrow FOV: 73 deg hFOV and 1.274 rad (~73 deg) vFOV.
+    CameraConstants cam = math::buildViewSpaceCamera(1u, 1.274f, 1.0f, 0.1f, 1000.0f, true);
+    cam.viewToClip.m[0] = 1.0f / std::tan(math::degToRad(73.0f) * 0.5f);
+    cam.viewToClip.m[5] = 1.0f / std::tan(1.274f * 0.5f);
+
+    const float tanX = 1.0f / std::fabs(cam.viewToClip.m[0]);
+    const float tanY = 1.0f / std::fabs(cam.viewToClip.m[5]);
+    const float expectedFgEdgeCap =
+        (std::min) (math::edgeBudgetAngleDeg(tanX, 0.06f), math::edgeBudgetAngleDeg(tanY, 0.06f));
+
+    WarpConfig base {};
+    base.maxAngleDeg = 20.0f;
+    base.fovScaledMaxAngle = true;
+    base.latencyReduction = 1.0f;
+
+    // When fgEdgeCapDeg is tighter than userScaledCap (20 * 73/90 = 16.22 deg),
+    // buildEffectiveWarpConfig sets fovScaledMaxAngle = false so effectiveMaxAngleDeg does not double-scale.
+    const WarpConfig effFg = buildEffectiveWarpConfig(base, cam, true, 0.9f);
+    CHECK(!effFg.fovScaledMaxAngle);
+    CHECK(std::fabs(effFg.maxAngleDeg - expectedFgEdgeCap) < 1e-4f);
+    CHECK(std::fabs(effFg.latencyReduction - 0.9f) < 1e-5f);
+    const float ctCap = CameraTracker::effectiveMaxAngleDeg(cam, effFg, 1.0f);
+    CHECK(std::fabs(ctCap - expectedFgEdgeCap) < 1e-4f);
+
+    // When userScaledCap is tighter than fgEdgeCapDeg (e.g. maxAngleDeg = 2.0 -> 2.0 * 73/90 = 1.622 deg),
+    // userScaledCap remains active and fovScaledMaxAngle stays true.
+    WarpConfig tightUser = base;
+    tightUser.maxAngleDeg = 2.0f;
+    const WarpConfig effTight = buildEffectiveWarpConfig(tightUser, cam, true, 1.0f);
+    CHECK(effTight.fovScaledMaxAngle);
+    CHECK(std::fabs(effTight.maxAngleDeg - 2.0f) < 1e-4f);
+    const float expectedUserScaled = 2.0f * (73.0f / 90.0f);
+    CHECK(std::fabs(CameraTracker::effectiveMaxAngleDeg(cam, effTight, 1.0f) - expectedUserScaled) < 0.02f);
+
+    // Non-FG leaves maxAngleDeg and fovScaledMaxAngle unchanged.
+    const WarpConfig effNoFg = buildEffectiveWarpConfig(base, cam, false, 1.0f);
+    CHECK(effNoFg.fovScaledMaxAngle);
+    CHECK(std::fabs(effNoFg.maxAngleDeg - 20.0f) < 1e-5f);
+}
+
+void testRoundHalfAndSelectPhaseCalibrationCounts()
+{
+    constexpr int32_t kI32Max = (std::numeric_limits<int32_t>::max)();
+    constexpr int32_t kI32Min = (std::numeric_limits<int32_t>::min)();
+
+    struct RoundCase
+    {
+        int32_t a;
+        int32_t b;
+        int32_t expected;
+    };
+    const RoundCase roundCases[] = {
+        { 1, 2, 2 },
+        { 2, 3, 3 },
+        { 0, 1, 1 },
+        { -1, -2, -2 },
+        { -2, -3, -3 },
+        { 0, -1, -1 },
+        { 3, -2, 1 },
+        { -3, 2, -1 },
+        { 5, -5, 0 },
+        { kI32Max, kI32Max, kI32Max },
+        { kI32Max, kI32Max - 1, kI32Max },
+        { kI32Min, kI32Min, kI32Min },
+        { kI32Min, kI32Min + 1, kI32Min },
+    };
+    for (const RoundCase& tc : roundCases)
+        CHECK(roundHalfCountSum(tc.a, tc.b) == tc.expected);
+
+    struct PhaseCase
+    {
+        InputAnchorPhase phase;
+        bool hasStart;
+        bool hasEnd;
+        bool hasPrevStart;
+        bool hasPrev2Start;
+        int32_t expectedDx;
+        int32_t expectedDy;
+    };
+    const PhaseCase phaseCases[] = {
+        // Direct hits for all 5 phases
+        { InputAnchorPhase::SimStart, true, true, true, true, 10, -10 },
+        { InputAnchorPhase::SimEnd, true, true, true, true, 20, -20 },
+        { InputAnchorPhase::PrevSimStart, true, true, true, true, 30, -30 },
+        { InputAnchorPhase::PrevMidSimStart, true, true, true, true, 36,
+          -36 }, // roundHalf(30, 41) = 36, (-30, -41) = -36
+        { InputAnchorPhase::Prev2SimStart, true, true, true, true, 41, -41 },
+        // Missing-marker fallbacks
+        { InputAnchorPhase::PrevMidSimStart, true, true, true, false, 30, -30 },
+        { InputAnchorPhase::PrevMidSimStart, true, true, false, true, 10, -10 },
+        { InputAnchorPhase::PrevMidSimStart, false, true, false, false, 99, -99 },
+        { InputAnchorPhase::Prev2SimStart, true, true, true, false, 30, -30 },
+        { InputAnchorPhase::Prev2SimStart, true, true, false, false, 10, -10 },
+        { InputAnchorPhase::Prev2SimStart, false, true, false, false, 99, -99 },
+        { InputAnchorPhase::SimEnd, true, false, true, true, 10, -10 },
+        { InputAnchorPhase::SimEnd, false, false, true, true, 99, -99 },
+        { InputAnchorPhase::PrevSimStart, true, true, false, true, 10, -10 },
+        { InputAnchorPhase::PrevSimStart, false, true, false, false, 99, -99 },
+        { InputAnchorPhase::SimStart, false, true, true, true, 99, -99 },
+    };
+    for (const PhaseCase& tc : phaseCases)
+    {
+        const CalibrationCountPair got =
+            selectPhaseCalibrationCounts(tc.phase, 10, -10, tc.hasStart, 20, -20, tc.hasEnd, 30, -30, tc.hasPrevStart,
+                                         41, -41, tc.hasPrev2Start, 99, -99);
+        CHECK(got.dx == tc.expectedDx && got.dy == tc.expectedDy);
+    }
+}
+
 } // namespace
 
 int main()
@@ -452,6 +613,8 @@ int main()
     testOrbitPivotPolicy();
     testSnapshotInFlightGuardAndVersion();
     testTemporalHudRightHandedProjection();
+    testEffectiveWarpConfigNoDoubleFovScaling();
+    testRoundHalfAndSelectPhaseCalibrationCounts();
 
     if (gFailures != 0)
     {

@@ -48,14 +48,17 @@ class CameraTracker
     bool extractCameraDeltaDeg(const CameraConstants& prevCam, const CameraConstants& curCam, float& outYawDeg,
                                float& outPitchDeg) const;
 
-    // Observes a frame's camera delta against SimStart, SimEnd, and PrevSimStart mouse deltas
+    // Observes a frame's camera delta against SimStart, SimEnd, PrevSimStart, and Prev2SimStart mouse deltas
     // to automatically detect which marker phase corresponds to the game's input consumption.
     void observeInputPhaseSample(float yawDeg, float pitchDeg, int32_t dStartX, int32_t dStartY, bool hasStart,
                                  int32_t dEndX, int32_t dEndY, bool hasEnd, int32_t dPrevStartX, int32_t dPrevStartY,
-                                 bool hasPrevStart);
+                                 bool hasPrevStart, int32_t dPrev2StartX = 0, int32_t dPrev2StartY = 0,
+                                 bool hasPrev2Start = false);
     InputAnchorPhase detectedInputAnchorPhase() const;
     bool isInputAnchorPhaseLocked() const;
     void inputPhaseCorrelations(float& outStart, float& outEnd, float& outPrevStart) const;
+    void inputPhaseCorrelations(float& outStart, float& outEnd, float& outPrevStart, float& outPrevMidStart,
+                                float& outPrev2Start) const;
 
     // Clamps mouse integration lookback start timestamp so queued/stalled frames never overshoot.
     static uint64_t clampMouseWindowStartUs(uint64_t frameTimestampUs, uint64_t targetEndUs, float maxWindowMs);
@@ -167,7 +170,10 @@ class CameraTracker
         int32_t dEndY = 0;
         int32_t dPrevStartX = 0;
         int32_t dPrevStartY = 0;
+        int32_t dPrev2StartX = 0;
+        int32_t dPrev2StartY = 0;
         bool hasPrevStart = false;
+        bool hasPrev2Start = false;
     };
 
     struct ResolvedFovCalib
@@ -212,6 +218,8 @@ class CameraTracker
     float inputPhaseCorrStart_ = 0.0f;
     float inputPhaseCorrEnd_ = 0.0f;
     float inputPhaseCorrPrevStart_ = 0.0f;
+    float inputPhaseCorrPrevMid_ = 0.0f;
+    float inputPhaseCorrPrev2_ = 0.0f;
 
     std::array<FovBucket, kFovBucketCount> fovBuckets_ {};
     size_t activeBucket_ = 0;

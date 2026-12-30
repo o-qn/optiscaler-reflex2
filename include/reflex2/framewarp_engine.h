@@ -506,6 +506,7 @@ class FrameWarpEngine
     float lastLoggedFgWarpScale_ = -1.0f;
     uint64_t lastFgGateLogUs_ = 0;
     OrbitPivotParams smoothedOrbitPivot_ {};
+    float reversalScaleEma_ = 1.0f;
     bool deviceLost_ = false;
     std::atomic<bool> initialized_ { false };
 };
