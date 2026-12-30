@@ -101,7 +101,8 @@ Consume the module in CMake via `add_subdirectory(optiscaler-reflex2)` and link 
    - **Present boundary:** `onPresentStart(frameId)` (when available), then `onBeforePresent(queue, backbuffer, frameId)` right before `IDXGISwapChain::Present`.
 3. **Resource state & threading contracts:**
    - `onBeforePresent()` expects `backbuffer` in `D3D12_RESOURCE_STATE_PRESENT` and leaves it in `D3D12_RESOURCE_STATE_PRESENT`.
-   - Pass accurate `D3D12_RESOURCE_STATES` for depth/HUD-less/MV snapshots (`UINT32_MAX` or `0` skips source transitions).
+   - Pass accurate `D3D12_RESOURCE_STATES` for depth/HUD-less/MV snapshots (`kUnknownResourceState` / `UINT32_MAX` skips snapshots and live reads; `0` is strictly `D3D12_RESOURCE_STATE_COMMON` and emits explicit `COMMON ↔ COPY_SOURCE` barriers).
+   - Call `setSwapChainColorSpace(dxgiColorSpace)` when `SetColorSpace1` is observed so 10-bit SDR is not misclassified as HDR10 PQ, and call `onSwapChainResize()` before `IDXGISwapChain::ResizeBuffers()`.
    - Call `setHostFrameGenActive(active)` when external Frame Generation is active so 1x HUD and mask passes stay disabled.
    - Call `shutdown()` before destroying the D3D12 device. `LatewarpSession` intentionally never calls the host's NGX `Shutdown`.
 

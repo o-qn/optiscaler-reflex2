@@ -237,6 +237,8 @@ struct WarpStatus
 };
 
 inline constexpr uint64_t kStreamlineFreshWindowUs = 500000ull;
+inline constexpr uint32_t kUnknownResourceState = UINT32_MAX;
+inline constexpr uint32_t kUnspecifiedColorSpace = UINT32_MAX;
 
 inline void recordWarpSkip(WarpStatus& status, WarpPauseReason reason, WarpSkipBucket bucket)
 {
@@ -353,12 +355,12 @@ struct UpscalerFrameInputs
     void* depth = nullptr;
     uint32_t depthW = 0;
     uint32_t depthH = 0;
-    uint32_t depthState = 0;
+    uint32_t depthState = kUnknownResourceState;
 
     void* mv = nullptr;
     uint32_t mvW = 0;
     uint32_t mvH = 0;
-    uint32_t mvState = 0;
+    uint32_t mvState = kUnknownResourceState;
     float mvScaleX = 1.0f;
     float mvScaleY = 1.0f;
 

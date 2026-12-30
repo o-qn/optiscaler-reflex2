@@ -121,6 +121,7 @@ class FgCadenceTracker
     bool continuousValid_ = false;
     int32_t continuousStep_ = 0;
     uint32_t realignStreak_ = 0;
+    bool spacedCadence_ = false;
 
     std::array<uint32_t, kRecentCycleWindow> recentCounts_ {};
     size_t recentNext_ = 0;

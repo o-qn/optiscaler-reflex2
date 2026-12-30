@@ -878,6 +878,84 @@ bool testInterpolateCameraRightHanded()
     return true;
 }
 
+bool testSpacedCadenceHysteresisAndFrameSkipResilience()
+{
+    // 1. Single skipped camera frameId (frameAdvance == 2) at a clean cycle boundary in steady 4x Spaced
+    //    must preserve continuousValid_ lock without dropping steady state or causing phase jumps.
+    {
+        FgCadenceTracker tracker;
+        uint64_t ts = 10000;
+        constexpr uint64_t kSubDtUs = 5000;
+        for (uint32_t f = 1; f <= 6; ++f)
+        {
+            for (int k = 0; k < 4; ++k)
+            {
+                tracker.observePresent(f, ts, FgTimingMode::Auto, true);
+                ts += kSubDtUs;
+            }
+        }
+        // Skip frameId 7 and jump directly from 6 -> 8 at the exact 4x cycle boundary.
+        for (int k = 0; k < 4; ++k)
+        {
+            const FgPresentPhase p = tracker.observePresent(8, ts, FgTimingMode::Auto, true);
+            ts += kSubDtUs;
+            const bool wantGen = (k < 3);
+            if (p.overflow || !p.isSteady || p.frameOffset != 0 || p.subIndex != static_cast<uint32_t>(k) ||
+                p.isGenerated != wantGen)
+            {
+                std::fprintf(stderr, "frameAdvance==2 broke spaced 4x lock at k=%d: ov=%d st=%d off=%d sub=%u gen=%d\n",
+                             k, p.overflow ? 1 : 0, p.isSteady ? 1 : 0, p.frameOffset, p.subIndex,
+                             p.isGenerated ? 1 : 0);
+                return false;
+            }
+        }
+        // Immediately follow with an early marker jump (frame 9 -> frame 10 after 3 subframes) to prove
+        // continuousValid_ is STILL active after the frameAdvance==2 jump!
+        for (int k = 0; k < 3; ++k)
+        {
+            tracker.observePresent(9, ts, FgTimingMode::Auto, true);
+            ts += kSubDtUs;
+        }
+        const FgPresentPhase earlyReal = tracker.observePresent(10, ts, FgTimingMode::Auto, true);
+        if (earlyReal.overflow || earlyReal.frameOffset != -1 || earlyReal.isGenerated || earlyReal.subIndex != 3)
+        {
+            std::fprintf(stderr, "continuousValid_ was lost after frameAdvance==2: ov=%d off=%d sub=%u gen=%d\n",
+                         earlyReal.overflow ? 1 : 0, earlyReal.frameOffset, earlyReal.subIndex,
+                         earlyReal.isGenerated ? 1 : 0);
+            return false;
+        }
+    }
+
+    // 2. Hysteresis around 50% (enter >= 55%, exit < 45%): once locked in paced 2x (span ~100% of idealSpan),
+    //    briefly dipping cycleSpanUs to ~48% of idealSpan (e.g. 3.8ms span on 16ms base -> 47.5% of 8ms ideal)
+    //    must keep spacedCadence_ active without oscillating off.
+    {
+        FgCadenceTracker tracker;
+        uint64_t ts = 10000;
+        for (uint32_t f = 1; f <= 8; ++f)
+        {
+            tracker.observePresent(f, ts, FgTimingMode::Auto, true);
+            ts += 8000;
+            tracker.observePresent(f, ts, FgTimingMode::Auto, true);
+            ts += 8000;
+        }
+        // Feed 6 cycles with 3840us / 12160us split (48% of 8000us idealSpan) — inside [45%, 55%] band.
+        for (uint32_t f = 9; f <= 14; ++f)
+        {
+            const FgPresentPhase p0 = tracker.observePresent(f, ts, FgTimingMode::Auto, true);
+            ts += 3840;
+            const FgPresentPhase p1 = tracker.observePresent(f, ts, FgTimingMode::Auto, true);
+            ts += 12160;
+            if (p0.overflow || p1.overflow || p0.multiplier != 2u || p1.multiplier != 2u)
+            {
+                std::fprintf(stderr, "hysteresis band cycle %u broke 2x lock\n", f);
+                return false;
+            }
+        }
+    }
+    return true;
+}
+
 } // namespace
 
 int main()
@@ -911,6 +989,8 @@ int main()
     if (!testSmoothFgWarpGateRampCapAndAge())
         return 1;
     if (!testInterpolateCameraRightHanded())
+        return 1;
+    if (!testSpacedCadenceHysteresisAndFrameSkipResilience())
         return 1;
     std::printf("test_fg_cadence: all tests passed\n");
     return 0;

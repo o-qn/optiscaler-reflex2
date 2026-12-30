@@ -198,43 +198,54 @@ void FrameWarpEngine::retireResource(ID3D12Resource* res, uint64_t delayPresents
 {
     if (!res)
         return;
-    retiredResources_.push_back(RetiredResource { res, presentCount_ + delayPresents, fenceValue_ });
+    std::scoped_lock lock(retiredMutex_);
+    retiredResources_.push_back(RetiredResource {
+        res,
+        presentCount_.load(std::memory_order_relaxed) + delayPresents,
+        fenceValue_.load(std::memory_order_acquire),
+    });
 }
 
 void FrameWarpEngine::flushRetiredResources(bool forceAll)
 {
-    const uint64_t completedFence = fence_ ? fence_->GetCompletedValue() : fenceValue_;
+    const uint64_t completedFence = fence_ ? fence_->GetCompletedValue() : fenceValue_.load(std::memory_order_acquire);
     if (d3d12::isDeviceRemovedFence(completedFence))
     {
         markDeviceLost("D3D12 device removed (fence sentinel)");
         if (!forceAll)
             return;
     }
-    size_t write = 0;
-    for (size_t i = 0; i < retiredResources_.size(); ++i)
+    const uint64_t curPresent = presentCount_.load(std::memory_order_relaxed);
+    std::vector<ID3D12Resource*> toRelease;
     {
-        if (forceAll || (presentCount_ >= retiredResources_[i].retireAtPresent &&
-                         completedFence >= retiredResources_[i].retireFenceValue))
+        std::scoped_lock lock(retiredMutex_);
+        size_t write = 0;
+        for (size_t i = 0; i < retiredResources_.size(); ++i)
         {
-            if (retiredResources_[i].res)
-                retiredResources_[i].res->Release();
+            if (forceAll || (curPresent >= retiredResources_[i].retireAtPresent &&
+                             completedFence >= retiredResources_[i].retireFenceValue))
+            {
+                if (retiredResources_[i].res)
+                    toRelease.push_back(retiredResources_[i].res);
+            }
+            else
+            {
+                retiredResources_[write++] = retiredResources_[i];
+            }
         }
-        else
-        {
-            retiredResources_[write++] = retiredResources_[i];
-        }
+        retiredResources_.resize(write);
     }
-    retiredResources_.resize(write);
+    for (ID3D12Resource* res : toRelease)
+        res->Release();
 }
 
 void FrameWarpEngine::markDeviceLost(const char* message)
 {
-    if (!deviceLost_)
+    if (!deviceLost_.exchange(true, std::memory_order_acq_rel))
         logMessage(LogLevel::Error, message ? message : "D3D12 device lost");
-    deviceLost_ = true;
-    status_.ngxReady = false;
-    status_.pausedReason = WarpPauseReason::NgxUnavailable;
-    status_.statusText = message ? message : "D3D12 device lost";
+    presentStatus_.ngxReady = false;
+    presentStatus_.pausedReason = WarpPauseReason::NgxUnavailable;
+    presentStatus_.statusText = message ? message : "D3D12 device lost";
     pendingLatSample_.valid = false;
     for (uint32_t i = 0; i < kPresentSlots; ++i)
     {
@@ -542,6 +553,16 @@ bool FrameWarpEngine::ensureTextures(uint32_t width, uint32_t height, uint32_t d
     uiMaskInSrvState_ = false;
 
     const DXGI_FORMAT texFmt = d3d12::makeReadableColorFormat(static_cast<DXGI_FORMAT>(dxgiFormat));
+    if (!d3d12::supportsTypedUavStore(device_, texFmt))
+    {
+        if (!loggedUnsupportedUavFormat_)
+        {
+            loggedUnsupportedUavFormat_ = true;
+            logMessage(LogLevel::Error,
+                       "swapchain DXGI format lacks D3D12 typed UAV store support; Frame Warp cannot allocate output");
+        }
+        return false;
+    }
     const D3D12_HEAP_PROPERTIES defaultHeap = d3d12::makeHeapProps(D3D12_HEAP_TYPE_DEFAULT);
 
     const D3D12_RESOURCE_DESC copyDesc = d3d12::makeTex2DDesc(width, height, texFmt, D3D12_RESOURCE_FLAG_NONE);
@@ -605,8 +626,6 @@ bool FrameWarpEngine::ensureGunMaskTexture(uint32_t width, uint32_t height)
     noWarpMaskTex_ = nullptr;
     maskTexWidth_ = 0;
     maskTexHeight_ = 0;
-    charMaskW_ = 0;
-    charMaskH_ = 0;
 
     const D3D12_HEAP_PROPERTIES defaultHeap = d3d12::makeHeapProps(D3D12_HEAP_TYPE_DEFAULT);
     const D3D12_RESOURCE_DESC desc =
@@ -689,6 +708,8 @@ bool FrameWarpEngine::ensureEdgeBlurTexture(uint32_t width, uint32_t height, uin
     edgeBlurFormat_ = 0;
 
     const DXGI_FORMAT texFmt = d3d12::makeReadableColorFormat(static_cast<DXGI_FORMAT>(dxgiFormat));
+    if (!d3d12::supportsTypedUavStore(device_, texFmt))
+        return false;
     const D3D12_HEAP_PROPERTIES defaultHeap = d3d12::makeHeapProps(D3D12_HEAP_TYPE_DEFAULT);
     const D3D12_RESOURCE_DESC desc =
         d3d12::makeTex2DDesc(width, height, texFmt, D3D12_RESOURCE_FLAG_ALLOW_UNORDERED_ACCESS);
@@ -788,6 +809,8 @@ bool FrameWarpEngine::ensureMirrorPadTextures(uint32_t width, uint32_t height, u
     }
 
     const DXGI_FORMAT texFmt = d3d12::makeReadableColorFormat(static_cast<DXGI_FORMAT>(dxgiFormat));
+    if (!d3d12::supportsTypedUavStore(device_, texFmt))
+        return false;
     const D3D12_HEAP_PROPERTIES defaultHeap = d3d12::makeHeapProps(D3D12_HEAP_TYPE_DEFAULT);
 
     if (!paddedColourTex_)
@@ -977,7 +1000,7 @@ bool FrameWarpEngine::ensureMvProbeTexture()
     const D3D12_RESOURCE_DESC desc =
         d3d12::makeTex2DDesc(8u, 8u, DXGI_FORMAT_R32G32B32A32_FLOAT, D3D12_RESOURCE_FLAG_ALLOW_UNORDERED_ACCESS);
     if (FAILED(device_->CreateCommittedResource(&defaultHeap, D3D12_HEAP_FLAG_NONE, &desc,
-                                                D3D12_RESOURCE_STATE_NON_PIXEL_SHADER_RESOURCE, nullptr,
+                                                D3D12_RESOURCE_STATE_UNORDERED_ACCESS, nullptr,
                                                 IID_PPV_ARGS(&mvProbeTex_))))
     {
         return false;
@@ -1427,7 +1450,8 @@ void FrameWarpEngine::releaseD3D12Resources()
         CloseHandle(static_cast<HANDLE>(fenceEvent_));
         fenceEvent_ = nullptr;
     }
-    fenceValue_ = 0;
+    fenceValue_.store(0ull, std::memory_order_relaxed);
+    loggedUnsupportedUavFormat_ = false;
     texWidth_ = 0;
     texHeight_ = 0;
     texFormat_ = 0;
