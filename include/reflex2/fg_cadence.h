@@ -45,21 +45,21 @@ struct FgWarpGateResult
     bool shouldSkip = false;
 };
 
-// Smoothly maps camera anchor age (ms) to a [0, 1] warp weight (1.0 <= 65ms, smoothstep fade to 0.0 at >= 110ms).
+// Smoothly maps camera anchor age (ms) to a [0, 1] warp weight (1.0 <= 85ms, smoothstep fade to 0.0 at >= 135ms).
 float computeFgAnchorAgeScale(float anchorAgeMs);
 
 // Combines normalized [0, 1] trust, cap-pinning, and anchor-age factors into a single warp weight.
 float computeFgWarpScale(float trustScale, float capScale, float ageScale);
 
 // Stateful smooth FG warp gate that ramps warp weight smoothly over ~5 base frames when trust crosses
-// its threshold and fades down when camera anchor age exceeds ~65-110ms (such as 30 FPS capped 4x FG).
+// its threshold and fades smoothly when EMA-smoothed camera anchor age exceeds ~85-135ms.
 // Cap saturation is handled monotonically by CameraTracker::softCapAngleDeg rather than dropping capScale_ to 0.
 class FgWarpGateSmoother
 {
   public:
     static constexpr float kRampBaseFrames = 5.0f;
-    static constexpr float kAgeFadeStartMs = 65.0f;
-    static constexpr float kAgeFadeEndMs = 110.0f;
+    static constexpr float kAgeFadeStartMs = 85.0f;
+    static constexpr float kAgeFadeEndMs = 135.0f;
     static constexpr float kCapPinHighRatio = 0.92f;
     static constexpr float kCapPinLowRatio = 0.80f;
 
@@ -72,6 +72,7 @@ class FgWarpGateSmoother
     float trustScale_ = 0.0f;
     float capScale_ = 1.0f;
     float ageScale_ = 1.0f;
+    float smoothedAgeMs_ = 0.0f;
     float lastScale_ = 1.0f;
 };
 

@@ -18,6 +18,9 @@ class CameraTracker
     static constexpr size_t kFovBucketCount = 4;
     static constexpr float kFovBucketTolRad = 0.035f; // ~2.0 deg vFOV match window
     static constexpr size_t kPivotWindowSize = 25;
+    static constexpr size_t kInputPhaseWindowSize = 48;
+    static constexpr size_t kInputPhaseMinLockSamples = 8;
+    static constexpr size_t kInputPhaseMinSwitchSamples = 16;
     static constexpr uint32_t kWorldUpConfirmFrames = 3;
     static constexpr uint32_t kMaxWorldUpVotes = 16;
     static constexpr uint32_t kFovBucketSettleFrames = 2;
@@ -34,6 +37,25 @@ class CameraTracker
     bool findSimulationStart(uint32_t frameId, uint64_t& outTimestampUs, int64_t* outMouseX = nullptr,
                              int64_t* outMouseY = nullptr, bool* outHasMouse = nullptr, uint64_t* outMouseSeq = nullptr,
                              uint64_t* outTravelX = nullptr, uint64_t* outTravelY = nullptr) const;
+    void recordSimulationEnd(uint32_t frameId, uint64_t timestampUs, int64_t mouseX = 0, int64_t mouseY = 0,
+                             bool hasMouse = false, uint64_t mouseSeq = 0, uint64_t travelX = 0, uint64_t travelY = 0);
+    bool findSimulationEnd(uint32_t frameId, uint64_t& outTimestampUs, int64_t* outMouseX = nullptr,
+                           int64_t* outMouseY = nullptr, bool* outHasMouse = nullptr, uint64_t* outMouseSeq = nullptr,
+                           uint64_t* outTravelX = nullptr, uint64_t* outTravelY = nullptr) const;
+
+    // Extracts world-up-aware camera delta angles (degrees) between two valid cameras,
+    // rejecting FOV zoom transitions, >100 ms hitches, and extreme camera cuts.
+    bool extractCameraDeltaDeg(const CameraConstants& prevCam, const CameraConstants& curCam, float& outYawDeg,
+                               float& outPitchDeg) const;
+
+    // Observes a frame's camera delta against SimStart, SimEnd, and PrevSimStart mouse deltas
+    // to automatically detect which marker phase corresponds to the game's input consumption.
+    void observeInputPhaseSample(float yawDeg, float pitchDeg, int32_t dStartX, int32_t dStartY, bool hasStart,
+                                 int32_t dEndX, int32_t dEndY, bool hasEnd, int32_t dPrevStartX, int32_t dPrevStartY,
+                                 bool hasPrevStart);
+    InputAnchorPhase detectedInputAnchorPhase() const;
+    bool isInputAnchorPhaseLocked() const;
+    void inputPhaseCorrelations(float& outStart, float& outEnd, float& outPrevStart) const;
 
     // Clamps mouse integration lookback start timestamp so queued/stalled frames never overshoot.
     static uint64_t clampMouseWindowStartUs(uint64_t frameTimestampUs, uint64_t targetEndUs, float maxWindowMs);
@@ -135,6 +157,19 @@ class CameraTracker
         bool valid = false;
     };
 
+    struct InputPhaseSample
+    {
+        float yawDeg = 0.0f;
+        float pitchDeg = 0.0f;
+        int32_t dStartX = 0;
+        int32_t dStartY = 0;
+        int32_t dEndX = 0;
+        int32_t dEndY = 0;
+        int32_t dPrevStartX = 0;
+        int32_t dPrevStartY = 0;
+        bool hasPrevStart = false;
+    };
+
     struct ResolvedFovCalib
     {
         const FovBucket* bucket = nullptr;
@@ -162,6 +197,21 @@ class CameraTracker
     std::array<SimStartEntry, kSimStartRingSize> simStartRing_ {};
     size_t simStartWriteIndex_ = 0;
     size_t simStartCount_ = 0;
+
+    std::array<SimStartEntry, kSimStartRingSize> simEndRing_ {};
+    size_t simEndWriteIndex_ = 0;
+    size_t simEndCount_ = 0;
+    bool simEndObserved_ = false;
+
+    std::array<InputPhaseSample, kInputPhaseWindowSize> phaseWindow_ {};
+    size_t phaseNext_ = 0;
+    size_t phaseCount_ = 0;
+    InputAnchorPhase inputAnchorPhase_ = InputAnchorPhase::SimStart;
+    bool inputPhaseLocked_ = false;
+    size_t samplesSincePhaseChange_ = 0;
+    float inputPhaseCorrStart_ = 0.0f;
+    float inputPhaseCorrEnd_ = 0.0f;
+    float inputPhaseCorrPrevStart_ = 0.0f;
 
     std::array<FovBucket, kFovBucketCount> fovBuckets_ {};
     size_t activeBucket_ = 0;
