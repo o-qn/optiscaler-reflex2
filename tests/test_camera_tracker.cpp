@@ -2324,6 +2324,105 @@ bool testComputeTargetCameraRightHanded()
     return true;
 }
 
+bool testSoftCapMonotonicityAndPivotSpikeRejection()
+{
+    // 1. softCapAngleDeg is exact 1:1 up to 0.70 * maxAngle, strictly monotonic above knee, and bounded by maxAngle.
+    constexpr float kMaxDeg = 2.5f;
+    if (std::fabs(CameraTracker::softCapAngleDeg(1.5f, kMaxDeg) - 1.5f) > 1e-6f ||
+        std::fabs(CameraTracker::softCapAngleDeg(-1.75f, kMaxDeg) - (-1.75f)) > 1e-6f ||
+        CameraTracker::softCapAngleDeg(0.0f, kMaxDeg) != 0.0f)
+    {
+        std::fprintf(stderr, "softCapAngleDeg linear region mismatch\n");
+        return false;
+    }
+
+    float prevOut = 0.0f;
+    for (int i = 1; i <= 100; ++i)
+    {
+        const float deg = static_cast<float>(i) * 0.1f;
+        const float out = CameraTracker::softCapAngleDeg(deg, kMaxDeg);
+        if (out < prevOut - 1e-6f || out > kMaxDeg + 1e-6f)
+        {
+            std::fprintf(stderr, "softCapAngleDeg monotonicity/bound failed at %.2f: out=%.5f prev=%.5f\n", deg, out,
+                         prevOut);
+            return false;
+        }
+        prevOut = out;
+    }
+    if (prevOut < kMaxDeg - 1e-3f)
+    {
+        std::fprintf(stderr, "softCapAngleDeg failed to approach maxAngle at 10 deg: got %.5f\n", prevOut);
+        return false;
+    }
+
+    // 2. computeTargetCameraFromAnchor output magnitude is strictly non-decreasing through the FG cap knee.
+    CameraTracker tracker;
+    WarpConfig cfg {};
+    cfg.autoSensitivity = false;
+    cfg.sensitivityYawDegPerCount = 0.10f;
+    cfg.maxAngleDeg = 2.5f;
+    cfg.fovScaledMaxAngle = false;
+    const CameraConstants anc = makeCam(1, 0.0f, 0.0f);
+    const CameraConstants mid = makeCam(1, 0.5f, 0.0f);
+    float prevYaw = -1.0f;
+    for (int dx = 5; dx <= 80; dx += 5)
+    {
+        CameraConstants target {};
+        float yawOut = 0.0f;
+        float pitchOut = 0.0f;
+        WarpPauseReason pause = WarpPauseReason::None;
+        if (!tracker.computeTargetCameraFromAnchor(mid, anc, dx, 0, cfg, target, yawOut, pitchOut, pause) ||
+            yawOut < prevYaw - 1e-5f || yawOut > cfg.maxAngleDeg + 1e-5f)
+        {
+            std::fprintf(stderr, "anchor soft-cap monotonicity failed at dx=%d: yaw=%.4f prev=%.4f\n", dx, yawOut,
+                         prevYaw);
+            return false;
+        }
+        prevYaw = yawOut;
+    }
+
+    // 3. Walking+turning boom spikes (> 6.5m, e.g. 9-12m in TLOU2) are rejected and cannot poison an existing lock.
+    auto makeOrbitCam = [](uint32_t frameId, float yawDeg, float dist, float lat)
+    {
+        CameraConstants c = makeCam(frameId, yawDeg, 0.0f);
+        c.pos = { -c.fwd.x * dist - c.right.x * lat, -c.fwd.y * dist - c.right.y * lat,
+                  -c.fwd.z * dist - c.right.z * lat };
+        return c;
+    };
+    CameraTracker pivotTracker;
+    uint32_t f = 10;
+    float yaw = 0.0f;
+    CameraConstants prev = makeOrbitCam(f++, yaw, 2.4f, 0.45f);
+    for (int i = 0; i < 12; ++i)
+    {
+        yaw += 3.0f;
+        CameraConstants cur = makeOrbitCam(f++, yaw, 2.4f, 0.45f);
+        pivotTracker.updateCalibration(prev, cur, 25, 0);
+        prev = cur;
+    }
+    if (std::fabs(pivotTracker.estimatedPivotDistance() - 2.4f) > 0.15f)
+    {
+        std::fprintf(stderr, "pivot spike test: warmup failed (D=%.3f)\n", pivotTracker.estimatedPivotDistance());
+        return false;
+    }
+    // Feed 10 bogus 10.5m orbit pairs (would previously pass <= 15m and wipe the window via recentTight).
+    for (int i = 0; i < 10; ++i)
+    {
+        const float y0 = yaw;
+        const float y1 = yaw + 3.0f;
+        yaw = y1;
+        pivotTracker.updateCalibration(makeOrbitCam(f, y0, 10.5f, 0.3f), makeOrbitCam(f + 1, y1, 10.5f, 0.3f), 25, 0);
+        f += 2;
+    }
+    if (std::fabs(pivotTracker.estimatedPivotDistance() - 2.4f) > 0.15f)
+    {
+        std::fprintf(stderr, "pivot spike test: 10.5m spike poisoned pivot (D=%.3f expected ~2.4)\n",
+                     pivotTracker.estimatedPivotDistance());
+        return false;
+    }
+    return true;
+}
+
 } // namespace
 
 int main()
@@ -2385,6 +2484,8 @@ int main()
     if (!testSmoothAdsFovFallbackAndDynamicDrift())
         return 1;
     if (!testComputeTargetCameraRightHanded())
+        return 1;
+    if (!testSoftCapMonotonicityAndPivotSpikeRejection())
         return 1;
     std::printf("test_camera_tracker: all tests passed\n");
     return 0;

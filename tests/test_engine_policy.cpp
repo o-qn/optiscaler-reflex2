@@ -345,6 +345,27 @@ void testOrbitPivotPolicy()
     CHECK(std::fabs(autoOn.orbitMeters - 3.1f) < 1e-5f);
     CHECK(std::fabs(autoOn.lateralMeters - (-0.65f)) < 1e-5f);
 
+    // Auto pivot caps extreme estimated distance at kMaxAutoOrbitPivotMeters (5.0m) and lateral at +-1.2m,
+    // while explicit manual thirdPersonPivotMeters remains uncapped.
+    const OrbitPivotParams autoCapped = resolveOrbitPivot(cfg, false, 10u, 11.95f, 1.8f);
+    CHECK(std::fabs(autoCapped.orbitMeters - kMaxAutoOrbitPivotMeters) < 1e-5f);
+    CHECK(std::fabs(autoCapped.lateralMeters - kMaxAutoOrbitLateralMeters) < 1e-5f);
+    cfg.thirdPersonPivotMeters = 7.5f;
+    const OrbitPivotParams manualLarge = resolveOrbitPivot(cfg, false, 10u, 11.95f, -1.8f);
+    CHECK(std::fabs(manualLarge.orbitMeters - 7.5f) < 1e-5f);
+    CHECK(std::fabs(manualLarge.lateralMeters - (-kMaxAutoOrbitLateralMeters)) < 1e-5f);
+
+    // smoothOrbitPivot initializes immediately on first lock, damps step changes smoothly, and decays cleanly to 0.
+    OrbitPivotParams sm = smoothOrbitPivot({}, { 2.4f, 0.5f }, false);
+    CHECK(std::fabs(sm.orbitMeters - 2.4f) < 1e-5f && std::fabs(sm.lateralMeters - 0.5f) < 1e-5f);
+    const OrbitPivotParams smStep = smoothOrbitPivot(sm, { 5.0f, -0.5f }, false);
+    CHECK(smStep.orbitMeters > 2.5f && smStep.orbitMeters < 3.0f);
+    CHECK(smStep.lateralMeters < 0.5f && smStep.lateralMeters > 0.2f);
+    OrbitPivotParams decaying = sm;
+    for (int i = 0; i < 40; ++i)
+        decaying = smoothOrbitPivot(decaying, {}, false);
+    CHECK(decaying.orbitMeters == 0.0f && decaying.lateralMeters == 0.0f);
+
     // Verify lateral offset actually shifts orbit eye offset on yaw.
     const Vec3 srcFwd { 0.0f, 0.0f, 1.0f };
     const Vec3 srcRight { 1.0f, 0.0f, 0.0f };
@@ -367,8 +388,8 @@ void testSnapshotInFlightGuardAndVersion()
 
     CHECK(kVersionMajor == 0u);
     CHECK(kVersionMinor == 7u);
-    CHECK(kVersionPatch == 0u);
-    CHECK(std::strcmp(kVersionString, "0.7.0") == 0);
+    CHECK(kVersionPatch == 1u);
+    CHECK(std::strcmp(kVersionString, "0.7.1") == 0);
 
     WarpStatus st {};
     CHECK(std::fabs(st.fgWarpScale - 1.0f) < 1e-6f);

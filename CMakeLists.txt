@@ -1,5 +1,5 @@
 cmake_minimum_required(VERSION 3.20)
-project(optiscaler_reflex2 VERSION 0.7.0 LANGUAGES CXX)
+project(optiscaler_reflex2 VERSION 0.7.1 LANGUAGES CXX)
 
 if(CMAKE_SOURCE_DIR STREQUAL PROJECT_SOURCE_DIR)
     set(REFLEX2_TOP_LEVEL ON)

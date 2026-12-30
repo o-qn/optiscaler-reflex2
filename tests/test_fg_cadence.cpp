@@ -772,39 +772,21 @@ bool testSmoothFgWarpGateRampCapAndAge()
         return false;
     }
 
-    // 3. Sustained cap pinning near 2.5 deg cap smoothly fades warpScale down to 0, then recovers when below 0.8x cap.
-    in.requestedAngleDeg = 2.6f; // >= 0.92 * 2.5
-    float capPrev = 1.0f;
-    for (int i = 1; i <= 20; ++i)
+    // 3. Sustained near-cap and above-cap turns must keep capScale == 1.0 and never disable Latewarp;
+    //    cap saturation is handled monotonically by CameraTracker::softCapAngleDeg.
+    for (float reqDeg : { 2.4f, 2.6f, 5.0f, 0.85f, 2.5f })
     {
-        const FgWarpGateResult r = gate.evaluate(in);
-        if (r.capScale >= capPrev && capPrev > 0.0f)
+        in.requestedAngleDeg = reqDeg;
+        for (int i = 0; i < 20; ++i)
         {
-            std::fprintf(stderr, "cap-pinning fade did not decrease at step %d: %.4f\n", i, r.capScale);
-            return false;
+            const FgWarpGateResult r = gate.evaluate(in);
+            if (std::fabs(r.capScale - 1.0f) > 1e-4f || std::fabs(r.warpScale - 1.0f) > 1e-4f || r.shouldSkip)
+            {
+                std::fprintf(stderr, "near-cap turn dropped warp gate (req=%.2f cap=%.4f scale=%.4f skip=%d)\n", reqDeg,
+                             r.capScale, r.warpScale, r.shouldSkip ? 1 : 0);
+                return false;
+            }
         }
-        capPrev = r.capScale;
-    }
-    if (capPrev > 1e-4f)
-    {
-        std::fprintf(stderr, "cap-pinning fade did not reach 0 after 5 base frames: %.4f\n", capPrev);
-        return false;
-    }
-    // Inside hysteresis band (0.85 * 2.5 = 2.125): stays at 0 without flickering.
-    in.requestedAngleDeg = 2.125f;
-    if (gate.evaluate(in).capScale > 1e-4f)
-    {
-        std::fprintf(stderr, "cap-pinning hysteresis failed\n");
-        return false;
-    }
-    // Drop below 0.80 * cap -> smoothly recovers to 1.0 over 5 base frames.
-    in.requestedAngleDeg = 1.0f;
-    for (int i = 0; i < 20; ++i)
-        gate.evaluate(in);
-    if (std::fabs(gate.currentScale() - 1.0f) > 1e-4f)
-    {
-        std::fprintf(stderr, "cap-pinning did not recover to 1.0: %.4f\n", gate.currentScale());
-        return false;
     }
 
     // 4. 30 FPS capped 4x FG sawtooth anchor age (55 -> 75 -> 92 -> 108ms): stays smoothly damped, never pulses to 1.0.

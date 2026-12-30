@@ -263,6 +263,9 @@ inline float smoothDrawAheadReachSec(float prevReachSec, float anchorAgeMs, bool
     return std::clamp(prevReachSec * (1.0f - alpha) + sampleSec * alpha, 0.0f, 0.20f);
 }
 
+inline constexpr float kMaxAutoOrbitPivotMeters = 5.0f;
+inline constexpr float kMaxAutoOrbitLateralMeters = 1.2f;
+
 struct OrbitPivotParams
 {
     float orbitMeters = 0.0f;
@@ -271,6 +274,8 @@ struct OrbitPivotParams
 
 // Resolves 3rd-person orbit pivot distance and lateral offset.
 // Manual thirdPersonPivotMeters (> 0.35m) is honoured under both 1x and FG regardless of charMaskActive.
+// Auto-estimated pivot distance is bounded to kMaxAutoOrbitPivotMeters so walking+turning spikes never
+// over-translate foreground geometry on small turns.
 inline OrbitPivotParams resolveOrbitPivot(const WarpConfig& cfg, bool useUniversalPath, uint32_t pivotSampleCount,
                                           float estimatedPivotDist, float estimatedPivotLateral)
 {
@@ -282,12 +287,41 @@ inline OrbitPivotParams resolveOrbitPivot(const WarpConfig& cfg, bool useUnivers
     else if (cfg.thirdPersonCharMask && !useUniversalPath && pivotSampleCount >= 5u &&
              std::isfinite(estimatedPivotDist) && estimatedPivotDist > 0.35f)
     {
-        out.orbitMeters = estimatedPivotDist;
+        out.orbitMeters = std::min(estimatedPivotDist, kMaxAutoOrbitPivotMeters);
     }
 
     if (out.orbitMeters > 0.0f && !useUniversalPath && std::isfinite(estimatedPivotLateral))
-        out.lateralMeters = estimatedPivotLateral;
+        out.lateralMeters = std::clamp(estimatedPivotLateral, -kMaxAutoOrbitLateralMeters, kMaxAutoOrbitLateralMeters);
     return out;
+}
+
+// Smoothly blends per-present orbit pivot distance and lateral offset to prevent foreground eye-offset
+// jumps during dynamic third-person camera boom changes (walk/cover/ADS transitions).
+inline OrbitPivotParams smoothOrbitPivot(const OrbitPivotParams& prev, const OrbitPivotParams& target, bool fgActive)
+{
+    if (!std::isfinite(target.orbitMeters) || target.orbitMeters <= 1e-4f)
+    {
+        if (!std::isfinite(prev.orbitMeters) || prev.orbitMeters <= 0.05f)
+            return {};
+        const float decay = fgActive ? 0.90f : 0.85f;
+        OrbitPivotParams out {};
+        out.orbitMeters = prev.orbitMeters * decay;
+        out.lateralMeters = std::isfinite(prev.lateralMeters) ? prev.lateralMeters * decay : 0.0f;
+        if (out.orbitMeters <= 0.05f)
+            return {};
+        return out;
+    }
+
+    const float tgtLat = std::isfinite(target.lateralMeters) ? target.lateralMeters : 0.0f;
+    if (!std::isfinite(prev.orbitMeters) || prev.orbitMeters <= 1e-4f)
+        return { target.orbitMeters, tgtLat };
+
+    const float prevLat = std::isfinite(prev.lateralMeters) ? prev.lateralMeters : 0.0f;
+    const float alpha = fgActive ? 0.08f : 0.12f;
+    return {
+        prev.orbitMeters * (1.0f - alpha) + target.orbitMeters * alpha,
+        prevLat * (1.0f - alpha) + tgtLat * alpha,
+    };
 }
 
 } // namespace reflex2

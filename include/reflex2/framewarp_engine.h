@@ -498,6 +498,7 @@ class FrameWarpEngine
     bool loggedInFlightMvSkip_ = false;
     float lastLoggedFgWarpScale_ = -1.0f;
     uint64_t lastFgGateLogUs_ = 0;
+    OrbitPivotParams smoothedOrbitPivot_ {};
     bool deviceLost_ = false;
     std::atomic<bool> initialized_ { false };
 };

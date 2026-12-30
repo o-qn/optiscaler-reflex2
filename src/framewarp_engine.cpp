@@ -164,6 +164,7 @@ void FrameWarpEngine::shutdown()
     loggedInFlightMvSkip_ = false;
     lastLoggedFgWarpScale_ = -1.0f;
     lastFgGateLogUs_ = 0;
+    smoothedOrbitPivot_ = OrbitPivotParams {};
     deviceLost_ = false;
     prevBackbufferFrameId_ = 0;
     hasPrevBackbufferFrameId_ = false;
@@ -196,13 +197,17 @@ void FrameWarpEngine::logMessage(LogLevel level, const char* message) const
 void FrameWarpEngine::logFgWarpScaleIfChanged(uint64_t nowUs, float warpScale, float trustScale, float capScale,
                                               float ageScale, float effMult)
 {
-    const bool significantDelta =
+    const bool boundaryTransition =
         (lastLoggedFgWarpScale_ < 0.0f && warpScale < 0.99f) ||
-        (lastLoggedFgWarpScale_ >= 0.0f && std::fabs(warpScale - lastLoggedFgWarpScale_) >= 0.15f) ||
+        (lastLoggedFgWarpScale_ >= 0.0f && lastLoggedFgWarpScale_ > 0.01f && warpScale <= 0.01f) ||
+        (lastLoggedFgWarpScale_ >= 0.0f && lastLoggedFgWarpScale_ <= 0.01f && warpScale > 0.01f) ||
         (lastLoggedFgWarpScale_ >= 0.0f && lastLoggedFgWarpScale_ < 0.99f && warpScale >= 0.99f);
+    const bool cooldownElapsed = nowUs >= lastFgGateLogUs_ && (nowUs - lastFgGateLogUs_) >= 500000ull;
+    const bool significantDelta =
+        cooldownElapsed && lastLoggedFgWarpScale_ >= 0.0f && std::fabs(warpScale - lastLoggedFgWarpScale_) >= 0.25f;
     const bool periodicWhileFaded =
         warpScale < 0.99f && nowUs >= lastFgGateLogUs_ && (nowUs - lastFgGateLogUs_) >= 2000000ull;
-    if (!significantDelta && !periodicWhileFaded)
+    if (!boundaryTransition && !significantDelta && !periodicWhileFaded)
         return;
 
     char buf[160] {};
@@ -1018,6 +1023,7 @@ bool FrameWarpEngine::onBeforePresent(ID3D12CommandQueue* queue, ID3D12Resource*
         temporalHud_.reset();
         fgWarpGate_.reset();
         drawAheadReachEmaSec_ = 0.0f;
+        smoothedOrbitPivot_ = OrbitPivotParams {};
         lastLoggedFgWarpScale_ = -1.0f;
         status_.fgWarpScale = 1.0f;
         status_.fgEffectiveMultiplier = 1.0f;
@@ -1751,9 +1757,11 @@ bool FrameWarpEngine::onBeforePresent(ID3D12CommandQueue* queue, ID3D12Resource*
     if (!refreshedTarget)
         return abortOpenCmdListAndSkip(pauseReason, bucketForPauseReason(pauseReason));
 
-    const OrbitPivotParams pivot =
+    const OrbitPivotParams rawPivot =
         resolveOrbitPivot(config_, useUniversalPath, cameraTracker_.pivotSampleCount(),
                           cameraTracker_.estimatedPivotDistance(), cameraTracker_.estimatedPivotLateralOffset());
+    smoothedOrbitPivot_ = smoothOrbitPivot(smoothedOrbitPivot_, rawPivot, fgActive);
+    const OrbitPivotParams pivot = smoothedOrbitPivot_;
     const Vec3 orbitEyeOffset = math::computeOrbitEyeOffset(sourceCam.fwd, targetCam.fwd, pivot.orbitMeters,
                                                             sourceCam.right, targetCam.right, pivot.lateralMeters);
     centeredTargetW2V = math::buildWorldToView(orbitEyeOffset, targetCam.right, targetCam.up, targetCam.fwd,
