@@ -188,8 +188,10 @@ float edgeBudgetAngleDeg(float halfFovTangent, float edgeFraction)
         edgeFraction <= 0.0f)
         return 0.0f;
 
-    const float angleRad = edgeFraction * 2.0f * halfFovTangent / (1.0f + halfFovTangent * halfFovTangent);
-    return radToDeg(angleRad);
+    const double t = static_cast<double>(halfFovTangent);
+    const double e = std::min(1.0, static_cast<double>(edgeFraction));
+    const double angleRad = std::atan(t) - std::atan(t * (1.0 - 2.0 * e));
+    return radToDeg(static_cast<float>(angleRad));
 }
 
 namespace
@@ -443,26 +445,130 @@ CameraConstants buildViewSpaceCamera(uint32_t frameId, float fovYRad, float aspe
     return cam;
 }
 
+namespace
+{
+
+struct Mat4d
+{
+    double m[16] {};
+};
+
+Mat4d toMat4d(const Mat4& src)
+{
+    Mat4d dst {};
+    for (int i = 0; i < 16; ++i)
+        dst.m[i] = static_cast<double>(src.m[i]);
+    return dst;
+}
+
+Mat4d mat4dMul(const Mat4d& a, const Mat4d& b)
+{
+    Mat4d r {};
+    for (int row = 0; row < 4; ++row)
+    {
+        for (int col = 0; col < 4; ++col)
+        {
+            double sum = 0.0;
+            for (int k = 0; k < 4; ++k)
+                sum += a.m[row * 4 + k] * b.m[k * 4 + col];
+            r.m[row * 4 + col] = sum;
+        }
+    }
+    return r;
+}
+
+bool mat4dInverse(const Mat4d& m, Mat4d& out)
+{
+    double aug[4][8] {};
+    for (int r = 0; r < 4; ++r)
+    {
+        for (int c = 0; c < 4; ++c)
+        {
+            const double val = m.m[r * 4 + c];
+            if (!std::isfinite(val))
+                return false;
+            aug[r][c] = val;
+            aug[r][c + 4] = (r == c) ? 1.0 : 0.0;
+        }
+    }
+
+    for (int col = 0; col < 4; ++col)
+    {
+        int pivotRow = col;
+        double maxAbs = std::fabs(aug[col][col]);
+        for (int r = col + 1; r < 4; ++r)
+        {
+            const double candidate = std::fabs(aug[r][col]);
+            if (candidate > maxAbs)
+            {
+                maxAbs = candidate;
+                pivotRow = r;
+            }
+        }
+        if (maxAbs < 1e-12)
+            return false;
+
+        if (pivotRow != col)
+        {
+            for (int c = 0; c < 8; ++c)
+                std::swap(aug[col][c], aug[pivotRow][c]);
+        }
+
+        const double invPivot = 1.0 / aug[col][col];
+        for (int c = 0; c < 8; ++c)
+            aug[col][c] *= invPivot;
+
+        for (int r = 0; r < 4; ++r)
+        {
+            if (r == col)
+                continue;
+            const double factor = aug[r][col];
+            if (factor == 0.0)
+                continue;
+            for (int c = 0; c < 8; ++c)
+                aug[r][c] -= factor * aug[col][c];
+        }
+    }
+
+    for (int r = 0; r < 4; ++r)
+    {
+        for (int c = 0; c < 4; ++c)
+        {
+            const double v = aug[r][c + 4];
+            if (!std::isfinite(v))
+                return false;
+            out.m[r * 4 + c] = v;
+        }
+    }
+    return true;
+}
+
+} // namespace
+
 bool buildLatewarpMatrixBuffer(float out32[32], const Mat4& targetWorldToView, const Mat4& targetViewToClip,
                                const Mat4& renderedWorldToView, const Mat4& renderedViewToClip)
 {
     if (!out32)
         return false;
 
-    const Mat4 vpTarget = mat4Mul(targetWorldToView, targetViewToClip);
-    const Mat4 vpRendered = mat4Mul(renderedWorldToView, renderedViewToClip);
+    const Mat4d vpTarget = mat4dMul(toMat4d(targetWorldToView), toMat4d(targetViewToClip));
+    const Mat4d vpRendered = mat4dMul(toMat4d(renderedWorldToView), toMat4d(renderedViewToClip));
 
-    Mat4 invVpTarget {};
-    if (!mat4Inverse(vpTarget, invVpTarget))
+    Mat4d invVpTarget {};
+    Mat4d invVpRendered {};
+    if (!mat4dInverse(vpTarget, invVpTarget) || !mat4dInverse(vpRendered, invVpRendered))
         return false;
 
-    const Mat4 m = mat4Mul(invVpTarget, vpRendered);
-    Mat4 invM {};
-    if (!mat4Inverse(m, invM))
-        return false;
+    const Mat4d m = mat4dMul(invVpTarget, vpRendered);
+    const Mat4d invM = mat4dMul(invVpRendered, vpTarget);
 
-    std::memcpy(out32, m.m, sizeof(float) * 16);
-    std::memcpy(out32 + 16, invM.m, sizeof(float) * 16);
+    for (int i = 0; i < 16; ++i)
+    {
+        if (!std::isfinite(m.m[i]) || !std::isfinite(invM.m[i]))
+            return false;
+        out32[i] = static_cast<float>(m.m[i]);
+        out32[16 + i] = static_cast<float>(invM.m[i]);
+    }
     return true;
 }
 
