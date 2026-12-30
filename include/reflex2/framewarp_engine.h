@@ -32,6 +32,8 @@ struct ID3D12RootSignature;
 namespace reflex2
 {
 
+class TraceRecorder;
+
 // High-level D3D12 in-place Frame Warp orchestrator for OptiScaler.
 // Hooks feed Streamline constants, markers, and resource tags; onBeforePresent executes
 // NVIDIA Reflex 2 Frame Warp cleanly on the game's present queue before Present().
@@ -74,6 +76,7 @@ class FrameWarpEngine
     void setSwapChainColorSpace(uint32_t dxgiColorSpace);
     void onSwapChainResize();
     void setLogCallback(LogCallback callback, void* userContext = nullptr);
+    void setTraceRecorder(TraceRecorder* recorder);
 
     // Called from Streamline slSetConstants hook.
     void onStreamlineConstants(const CameraConstants& cam);
@@ -318,6 +321,7 @@ class FrameWarpEngine
     DrawAheadHand drawAheadHand_ {};
     int64_t drawAheadLeadX_ = 0;
     int64_t drawAheadLeadY_ = 0;
+    uint64_t drawAheadLastSettleUs_ = 0;
     float drawAheadReachEmaSec_ = 0.0f;
 
     struct SimLeadEntry
@@ -507,6 +511,7 @@ class FrameWarpEngine
     std::atomic<bool> hostFgActive_ { false };
     std::atomic<bool> liveMouseActive_ { false };
     std::atomic<uint32_t> swapChainColorSpace_ { kUnspecifiedColorSpace };
+    std::atomic<TraceRecorder*> traceRecorder_ { nullptr };
     LogCallback logCallback_ = nullptr;
     void* logUserContext_ = nullptr;
     bool loggedAuxPipelineFail_ = false;

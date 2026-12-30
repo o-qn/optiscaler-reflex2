@@ -42,7 +42,7 @@ void FrameWarpEngine::processCompletedMvProbes()
         {
             cameraTracker_.updateCalibrationFromAngles(est.yawDeg, est.pitchDeg, s.mvProbeDeltaConsumedX,
                                                        s.mvProbeDeltaConsumedY, s.mvProbeDeltaArrivedX,
-                                                       s.mvProbeDeltaArrivedY, s.mvProbeDtUs);
+                                                       s.mvProbeDeltaArrivedY, s.mvProbeDtUs, s.mvProbeFovYRad);
         }
         s.mvProbePending = false;
     }
@@ -308,8 +308,9 @@ void FrameWarpEngine::dispatchNoWarpMaskPass(uint32_t presentSlotIdx, uint32_t w
         const float colorMode = d3d12::hudColorModeForFormat(static_cast<DXGI_FORMAT>(bbComparableFmt), colorSpace);
         const float resetFlag = hudStep.reset ? 1.0f : 0.0f;
         const float hasTurnFlag = hudStep.hasTurn ? 1.0f : 0.0f;
-        const float stillTol = 0.020f;
-        const float bgMoveMin = 0.055f;
+        float stillTol = 0.020f;
+        float bgMoveMin = 0.055f;
+        temporalHudThresholdsForColorMode(static_cast<uint32_t>(colorMode + 0.5f), stillTol, bgMoveMin);
         uint32_t updConsts[8] {};
         updConsts[0] = width;
         updConsts[1] = height;
@@ -741,6 +742,8 @@ void FrameWarpEngine::dispatchMirrorPadPasses(uint32_t presentSlotIdx, uint32_t 
     }
     padBarriers.flush(cmdList_);
 
+    // Keep 1-SRV binding matching the committed mirror_pad_rgba_cs_bytecode.h until Windows fxc
+    // regenerates the mask-aware bytecode via scripts/shader_bytecode.py compile.
     for (uint32_t i = 0u; i < pairCount; ++i)
     {
         const MirrorPadPair& p = pairs[i];
