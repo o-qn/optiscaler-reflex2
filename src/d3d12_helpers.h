@@ -25,8 +25,8 @@ inline constexpr uint32_t kMvProbeBufferBytes = kMvProbeRowPitch * 8u;
 //   [9..11]  (3):  TEMPORAL_MASK / GUN_MASK (mutually exclusive)
 //   [12..15] (4):  CHAR_MASK       (depth, mv/depth, existing/depth, characterMask_ UAV)
 //   [16..18] (3):  MV_PROBE        (mv, depth/mv, mvProbeTex_ UAV)
-//   [19..28] (10): MIRROR_PAD      (5 pairs x 2: src SRV, dst UAV)
-//   [29..32] (4):  EDGE_BLUR       (outputTex_, uiColorAlpha_/outputTex_, mask/outputTex_, edgeBlurTex_ UAV)
+//   [19..33] (15): MIRROR_PAD      (5 pairs x 3 stride: rgba = src, mask/dummy, dst; r = src, dst)
+//   [34..37] (4):  EDGE_BLUR       (outputTex_, uiColorAlpha_/outputTex_, mask/outputTex_, edgeBlurTex_ UAV)
 inline constexpr uint32_t kSlotDepthExtractOff = 0u;
 inline constexpr uint32_t kSlotCoverOff = 2u;
 inline constexpr uint32_t kSlotTemporalUpdateOff = 5u;
@@ -34,8 +34,8 @@ inline constexpr uint32_t kSlotTemporalMaskOff = 9u;
 inline constexpr uint32_t kSlotCharMaskOff = 12u;
 inline constexpr uint32_t kSlotMvProbeOff = 16u;
 inline constexpr uint32_t kSlotMirrorPadOff = 19u;
-inline constexpr uint32_t kSlotEdgeBlurOff = 29u;
-inline constexpr uint32_t kAuxDescsPerPresentSlot = 33u;
+inline constexpr uint32_t kSlotEdgeBlurOff = 34u;
+inline constexpr uint32_t kAuxDescsPerPresentSlot = 38u;
 inline constexpr uint32_t kAuxHeapDescriptors = FrameWarpEngine::kPresentSlots * kAuxDescsPerPresentSlot;
 
 template <typename T> inline void safeRelease(T*& ptr)

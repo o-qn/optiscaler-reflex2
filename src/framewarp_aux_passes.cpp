@@ -720,16 +720,18 @@ void FrameWarpEngine::dispatchMirrorPadPasses(uint32_t presentSlotIdx, uint32_t 
         uint32_t dstW;
         uint32_t dstH;
         float zeroOutside;
+        ID3D12Resource* maskRes;
     };
 
+    ID3D12Resource* borderMask = (!useHudPairThisFrame && noWarpMaskForEval) ? noWarpMaskForEval : nullptr;
     MirrorPadPair pairs[5] {};
     uint32_t pairCount = 0u;
     pairs[pairCount++] = { 0u,     true,     colourForWarp, bbFmt, paddedColourTex_, bbFmt, width,
-                           height, paddedW_, paddedH_,      0.0f };
+                           height, paddedW_, paddedH_,      0.0f,  borderMask };
     if (useHudPairThisFrame)
     {
-        pairs[pairCount++] = { 1u,     true,     colourCopy_, bbFmt, paddedBackbufferTex_, bbFmt, width,
-                               height, paddedW_, paddedH_,    0.0f };
+        pairs[pairCount++] = { 1u,       true,     colourCopy_, bbFmt,  paddedBackbufferTex_, bbFmt, width, height,
+                               paddedW_, paddedH_, 0.0f,        nullptr };
         pairs[pairCount++] = { 2u,
                                true,
                                uiColorAlphaTex_,
@@ -740,7 +742,8 @@ void FrameWarpEngine::dispatchMirrorPadPasses(uint32_t presentSlotIdx, uint32_t 
                                height,
                                paddedW_,
                                paddedH_,
-                               1.0f };
+                               1.0f,
+                               nullptr };
     }
     const DepthSnapshot& d = depthSnapshotAt(depthSlot, depthFromUpscaler);
     pairs[pairCount++] = { 3u,
@@ -753,7 +756,8 @@ void FrameWarpEngine::dispatchMirrorPadPasses(uint32_t presentSlotIdx, uint32_t 
                            depthSubH,
                            paddedDepthW_,
                            paddedDepthH_,
-                           0.0f };
+                           0.0f,
+                           nullptr };
     if (noWarpMaskForEval)
     {
         pairs[pairCount++] = { 4u,
@@ -766,7 +770,8 @@ void FrameWarpEngine::dispatchMirrorPadPasses(uint32_t presentSlotIdx, uint32_t 
                                maskH,
                                paddedW_,
                                paddedH_,
-                               1.0f };
+                               1.0f,
+                               nullptr };
     }
 
     // Batch all independent SRV->UAV transitions before dispatching and UAV->SRV after.
@@ -784,14 +789,23 @@ void FrameWarpEngine::dispatchMirrorPadPasses(uint32_t presentSlotIdx, uint32_t 
         D3D12_CPU_DESCRIPTOR_HANDLE cpu {};
         D3D12_GPU_DESCRIPTOR_HANDLE gpu {};
         UINT descInc = 0;
-        d3d12::auxDescriptorHandles(device_, auxHeap_, presentSlotIdx, d3d12::kSlotMirrorPadOff + p.pairIndex * 2u, cpu,
+        d3d12::auxDescriptorHandles(device_, auxHeap_, presentSlotIdx, d3d12::kSlotMirrorPadOff + p.pairIndex * 3u, cpu,
                                     gpu, descInc);
         d3d12::writeTex2DSrv(device_, p.srcRes, p.srcFmt, cpu);
         cpu.ptr += descInc;
+        if (p.isRgba)
+        {
+            if (p.maskRes)
+                d3d12::writeTex2DSrv(device_, p.maskRes, DXGI_FORMAT_R8_UNORM, cpu);
+            else
+                d3d12::writeTex2DSrv(device_, p.srcRes, p.srcFmt, cpu);
+            cpu.ptr += descInc;
+        }
         d3d12::writeTex2DUav(device_, p.dstRes, p.dstFmt, cpu);
 
         cmdList_->SetComputeRootSignature(p.isRgba ? mirrorPadRgbaRootSig_ : mirrorPadRRootSig_);
         cmdList_->SetPipelineState(p.isRgba ? mirrorPadRgbaPso_ : mirrorPadRPso_);
+        const float hasMask = (p.isRgba && p.maskRes != nullptr) ? 1.0f : 0.0f;
         uint32_t consts[8] {};
         consts[0] = p.srcW;
         consts[1] = p.srcH;
@@ -800,6 +814,7 @@ void FrameWarpEngine::dispatchMirrorPadPasses(uint32_t presentSlotIdx, uint32_t 
         std::memcpy(&consts[4], &scaleX, sizeof(float));
         std::memcpy(&consts[5], &scaleY, sizeof(float));
         std::memcpy(&consts[6], &p.zeroOutside, sizeof(float));
+        std::memcpy(&consts[7], &hasMask, sizeof(float));
         cmdList_->SetComputeRoot32BitConstants(0, 8, consts, 0);
         cmdList_->SetComputeRootDescriptorTable(1, gpu);
         cmdList_->Dispatch((p.dstW + 7u) / 8u, (p.dstH + 7u) / 8u, 1u);
