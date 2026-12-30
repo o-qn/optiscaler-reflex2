@@ -427,4 +427,157 @@ inline OrbitPivotParams smoothOrbitPivot(const OrbitPivotParams& prev, const Orb
     };
 }
 
+// D3D12 resource state policy helpers (portable bitmasks matching D3D12_RESOURCE_STATES).
+inline constexpr uint32_t kD3d12StateCommon = 0u;
+inline constexpr uint32_t kD3d12StateNonPixelSrv = 0x40u;
+inline constexpr uint32_t kD3d12StatePixelSrv = 0x80u;
+inline constexpr uint32_t kD3d12StateCopySource = 0x800u;
+
+inline bool isKnownResourceStatePolicy(uint32_t state) { return state != kUnknownResourceState; }
+
+// Transitions any known state that does not already include COPY_SOURCE, including COMMON (0u),
+// so mid-command-list copies never leave a resource implicitly promoted out of COMMON.
+inline bool shouldTransitionToCopySourcePolicy(uint32_t state)
+{
+    return state != kUnknownResourceState && (state & kD3d12StateCopySource) == 0u;
+}
+
+// Safe states for Present-time live reads/copies: COMMON (0u), COPY_SOURCE, or pure SRV read states.
+// kUnknownResourceState (UINT32_MAX) is always rejected.
+inline bool isSafeLiveCopyStatePolicy(uint32_t state)
+{
+    if (state == kUnknownResourceState)
+        return false;
+    if (state == kD3d12StateCommon || (state & kD3d12StateCopySource) != 0u)
+        return true;
+    constexpr uint32_t kSafeSrvReadMask = kD3d12StateNonPixelSrv | kD3d12StatePixelSrv;
+    return (state & kSafeSrvReadMask) != 0u && (state & ~kSafeSrvReadMask) == 0u;
+}
+
+// Projection parameters for linear-depth extraction in gun_mask_cs and character_mask_cs.
+// Supports both left-handed (m[11] ~= +1) and right-handed (m[11] ~= -1) perspective matrices:
+//   ndc.z = (m[10] * z_view + m[14]) / (m[11] * z_view) = (m[11] * m[10]) + m[14] / dist
+// where dist = m[11] * z_view > 0.
+struct DepthMaskProjectionParams
+{
+    float effM10 = 0.0f;
+    float m14 = 0.0f;
+    float nearestDepth = 0.0f;
+    bool rightHanded = false;
+};
+
+inline bool tryComputeDepthMaskProjectionParams(const Mat4& viewToClip, float gunDistanceMeters,
+                                                DepthMaskProjectionParams& out)
+{
+    out = DepthMaskProjectionParams {};
+    const float m10 = viewToClip.m[10];
+    const float m11 = viewToClip.m[11];
+    const float m14 = viewToClip.m[14];
+    if (!std::isfinite(m10) || !std::isfinite(m11) || !std::isfinite(m14))
+        return false;
+    if (std::fabs(std::fabs(m11) - 1.0f) >= 1e-3f || std::fabs(m14) <= 1e-6f)
+        return false;
+
+    const float wSign = (m11 < 0.0f) ? -1.0f : 1.0f;
+    out.effM10 = wSign * m10;
+    out.m14 = m14;
+    out.rightHanded = (wSign < 0.0f);
+    if (std::isfinite(gunDistanceMeters) && gunDistanceMeters > 1e-4f)
+        out.nearestDepth = out.effM10 + m14 / gunDistanceMeters;
+    return std::isfinite(out.effM10) && std::isfinite(out.nearestDepth);
+}
+
+// Portable DXGI format / color space constants used by HUD color-mode & compatibility policies.
+inline constexpr uint32_t kDxgiFmtR16G16B16A16Typeless = 9u;
+inline constexpr uint32_t kDxgiFmtR16G16B16A16Float = 10u;
+inline constexpr uint32_t kDxgiFmtR10G10B10A2Typeless = 23u;
+inline constexpr uint32_t kDxgiFmtR10G10B10A2Unorm = 24u;
+inline constexpr uint32_t kDxgiFmtR11G11B10Float = 26u;
+inline constexpr uint32_t kDxgiFmtR8G8B8A8Typeless = 27u;
+inline constexpr uint32_t kDxgiFmtR8G8B8A8Unorm = 28u;
+inline constexpr uint32_t kDxgiFmtR8G8B8A8UnormSrgb = 29u;
+inline constexpr uint32_t kDxgiFmtB8G8R8A8Unorm = 87u;
+inline constexpr uint32_t kDxgiFmtB8G8R8A8Typeless = 90u;
+inline constexpr uint32_t kDxgiFmtB8G8R8A8UnormSrgb = 91u;
+
+inline constexpr uint32_t kDxgiColorSpaceRgbFullG22P709 = 0u;
+inline constexpr uint32_t kDxgiColorSpaceRgbFullG10P709 = 1u; // FP16 linear scRGB
+inline constexpr uint32_t kDxgiColorSpaceRgbStudioG22P709 = 2u;
+inline constexpr uint32_t kDxgiColorSpaceRgbFullG2084P2020 = 12u; // HDR10 PQ
+inline constexpr uint32_t kDxgiColorSpaceRgbStudioG2084P2020 = 14u;
+inline constexpr uint32_t kDxgiColorSpaceRgbFullG22P2020 = 17u;
+
+// Maps (DXGI_FORMAT, optional DXGI_COLOR_SPACE_TYPE) to hud_diff_cs / temporal_hud_update_cs ColorMode:
+//   0.0f = SDR UNORM, 1.0f = HDR10 PQ, 2.0f = FP16 linear scRGB.
+// When dxgiColorSpace is provided (not kUnspecifiedColorSpace), it takes precedence so 10-bit SDR
+// (R10G10B10A2_UNORM + G22_NONE_P709) is not misclassified as HDR10 PQ.
+inline float hudColorModeForSwapChain(uint32_t readableDxgiFormat, uint32_t dxgiColorSpace = kUnspecifiedColorSpace)
+{
+    if (dxgiColorSpace != kUnspecifiedColorSpace)
+    {
+        if (dxgiColorSpace == kDxgiColorSpaceRgbFullG10P709)
+            return 2.0f;
+        if (dxgiColorSpace == kDxgiColorSpaceRgbFullG2084P2020 || dxgiColorSpace == kDxgiColorSpaceRgbStudioG2084P2020)
+            return 1.0f;
+        if (dxgiColorSpace == kDxgiColorSpaceRgbFullG22P709 || dxgiColorSpace == kDxgiColorSpaceRgbStudioG22P709 ||
+            dxgiColorSpace == kDxgiColorSpaceRgbFullG22P2020)
+            return 0.0f;
+    }
+
+    if (readableDxgiFormat == kDxgiFmtR16G16B16A16Float)
+        return 2.0f;
+    if (readableDxgiFormat == kDxgiFmtR10G10B10A2Unorm)
+        return 1.0f;
+    return 0.0f;
+}
+
+inline bool isSrgbColorFormatPolicy(uint32_t rawDxgiFormat)
+{
+    return rawDxgiFormat == kDxgiFmtR8G8B8A8UnormSrgb || rawDxgiFormat == kDxgiFmtB8G8R8A8UnormSrgb;
+}
+
+inline bool isLinearFloatColorFormatPolicy(uint32_t rawDxgiFormat)
+{
+    return rawDxgiFormat == kDxgiFmtR16G16B16A16Float || rawDxgiFormat == kDxgiFmtR16G16B16A16Typeless ||
+           rawDxgiFormat == kDxgiFmtR11G11B10Float;
+}
+
+inline bool isSupportedHudlessColorFormatPolicy(uint32_t rawDxgiFormat)
+{
+    switch (rawDxgiFormat)
+    {
+    case kDxgiFmtR8G8B8A8Typeless:
+    case kDxgiFmtR8G8B8A8Unorm:
+    case kDxgiFmtR8G8B8A8UnormSrgb:
+    case kDxgiFmtB8G8R8A8Typeless:
+    case kDxgiFmtB8G8R8A8Unorm:
+    case kDxgiFmtB8G8R8A8UnormSrgb:
+    case kDxgiFmtR10G10B10A2Typeless:
+    case kDxgiFmtR10G10B10A2Unorm:
+    case kDxgiFmtR16G16B16A16Typeless:
+    case kDxgiFmtR16G16B16A16Float:
+    case kDxgiFmtR11G11B10Float:
+        return true;
+    default:
+        return false;
+    }
+}
+
+// Determines whether a HUD-less color buffer can be compared against the backbuffer in hud_diff_cs.
+// Allows cross-format HDR/SDR pairs (e.g., FP16/R11G11B10 HUD-less vs R10G10B10A2 HDR10 swapchain,
+// or R8G8B8A8 vs B8G8R8A8), while rejecting mismatched sRGB vs linear-float encodings.
+inline bool areHudlessFormatsCompatible(uint32_t bbRawFormat, uint32_t hlRawFormat)
+{
+    if (!isSupportedHudlessColorFormatPolicy(bbRawFormat) || !isSupportedHudlessColorFormatPolicy(hlRawFormat))
+        return false;
+
+    if ((isSrgbColorFormatPolicy(bbRawFormat) && isLinearFloatColorFormatPolicy(hlRawFormat)) ||
+        (isSrgbColorFormatPolicy(hlRawFormat) && isLinearFloatColorFormatPolicy(bbRawFormat)))
+    {
+        return false;
+    }
+
+    return true;
+}
+
 } // namespace reflex2

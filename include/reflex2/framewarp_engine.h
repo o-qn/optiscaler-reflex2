@@ -71,6 +71,8 @@ class FrameWarpEngine
     WarpConfig config() const;
     WarpStatus status() const;
     void setHostFrameGenActive(bool active);
+    void setSwapChainColorSpace(uint32_t dxgiColorSpace);
+    void onSwapChainResize();
     void setLogCallback(LogCallback callback, void* userContext = nullptr);
 
     // Called from Streamline slSetConstants hook.
@@ -88,9 +90,10 @@ class FrameWarpEngine
 
     // Called from Streamline slSetTag / slSetTagForFrame hook.
     void onStreamlineResources(ID3D12Resource* depth, uint32_t depthW, uint32_t depthH, ID3D12Resource* hudless,
-                               uint32_t hudlessW, uint32_t hudlessH, uint32_t depthState = 0, uint32_t hudlessState = 0,
-                               uint32_t frameId = 0, ID3D12GraphicsCommandList* cmdList = nullptr,
-                               uint32_t depthLifecycle = 0, uint32_t hudlessLifecycle = 0);
+                               uint32_t hudlessW, uint32_t hudlessH, uint32_t depthState = kUnknownResourceState,
+                               uint32_t hudlessState = kUnknownResourceState, uint32_t frameId = 0,
+                               ID3D12GraphicsCommandList* cmdList = nullptr, uint32_t depthLifecycle = 0,
+                               uint32_t hudlessLifecycle = 0);
 
     // Called from Streamline slEvaluateFeature hook (DLSS / DLSS-RR) to snapshot tagged resources
     // if they were not already copied during slSetTagForFrame.
@@ -240,29 +243,34 @@ class FrameWarpEngine
     void logFgWarpScaleIfChanged(uint64_t nowUs, float warpScale, float trustScale, float capScale, float ageScale,
                                  float effMult);
     bool dispatchDepthExtractPass(uint32_t presentSlotIdx, int depthSlot, bool depthFromUpscaler);
-    bool dispatchHudCoverPass(uint32_t presentSlotIdx, uint32_t width, uint32_t height, uint32_t bbComparableFmt,
-                              uint32_t targetFrameId, uint32_t snapSlot, bool hostFgActive,
-                              const FgPresentPhase& fgPhase, ID3D12Resource*& outColourForWarp,
-                              bool& inOutUiMaskInSrvState, int& outUsedHudlessSlot);
+    bool dispatchHudCoverPass(uint32_t presentSlotIdx, uint32_t width, uint32_t height, uint32_t bbRawFmt,
+                              uint32_t bbComparableFmt, uint32_t colorSpace, uint32_t targetFrameId, uint32_t snapSlot,
+                              bool hostFgActive, const FgPresentPhase& fgPhase, ID3D12Resource*& outColourForWarp,
+                              bool& inOutUiMaskInSrvState, int& outUsedHudlessSlot,
+                              ID3D12Resource* liveHudlessTex = nullptr,
+                              uint32_t liveHudlessState = kUnknownResourceState, bool liveHudlessMatches = false,
+                              uint32_t liveHudlessLifecycle = 0);
     void dispatchNoWarpMaskPass(uint32_t presentSlotIdx, uint32_t width, uint32_t height, uint32_t bbFormat,
-                                uint32_t bbComparableFmt, uint32_t targetFrameId, int depthSlot, bool depthFromUpscaler,
-                                uint32_t depthW, uint32_t depthH, bool depthInverted, bool streamlineDepthFresh,
+                                uint32_t bbComparableFmt, uint32_t colorSpace, uint32_t targetFrameId,
+                                ID3D12Resource* depthTex, uint32_t depthSrvFmt, uint32_t depthTexW, uint32_t depthTexH,
+                                uint32_t depthW, uint32_t depthH, bool depthMatchesFrame, bool depthInverted,
                                 bool useUniversalPath, bool hostFgActive, bool useHudPairThisFrame,
                                 const FgPresentPhase& fgPhase, const CameraConstants& sourceCam,
                                 ID3D12Resource*& outMask, uint32_t& outMaskW, uint32_t& outMaskH,
                                 bool& outUpdatePrevBackbuffer, uint32_t& outNextTemporalPing);
-    void dispatchCharacterMaskPass(uint32_t presentSlotIdx, uint32_t targetFrameId, int depthSlot,
-                                   bool depthFromUpscaler, int mvSlot, ID3D12Resource* depthTex, uint32_t depthW,
-                                   uint32_t depthH, bool hostFgActive, const FgPresentPhase& fgPhase,
-                                   const CameraConstants& sourceCam, ID3D12Resource*& inOutMask, uint32_t& inOutMaskW,
-                                   uint32_t& inOutMaskH, int& outUsedMvSlot);
+    void dispatchCharacterMaskPass(uint32_t presentSlotIdx, uint32_t targetFrameId, ID3D12Resource* depthTex,
+                                   uint32_t depthSrvFmt, uint32_t depthTexW, uint32_t depthTexH, uint32_t depthW,
+                                   uint32_t depthH, bool depthMatchesFrame, int mvSlot, bool useUniversalPath,
+                                   bool hostFgActive, const FgPresentPhase& fgPhase, const CameraConstants& sourceCam,
+                                   ID3D12Resource*& inOutMask, uint32_t& inOutMaskW, uint32_t& inOutMaskH,
+                                   int& outUsedMvSlot);
     bool dispatchMvProbePass(uint32_t presentSlotIdx, int depthSlot, bool depthFromUpscaler, int mvSlot,
                              bool useUniversalPath);
     void submitMvProbeOnly(ID3D12CommandQueue* queue, int depthSlot, bool depthFromUpscaler, int mvSlot);
     void dispatchMirrorPadPasses(uint32_t presentSlotIdx, uint32_t width, uint32_t height, uint32_t bbComparableFmt,
                                  float scaleX, float scaleY, ID3D12Resource* colourForWarp, bool useHudPairThisFrame,
-                                 int depthSlot, bool depthFromUpscaler, ID3D12Resource* depthTex, uint32_t depthSubW,
-                                 uint32_t depthSubH, ID3D12Resource* noWarpMaskForEval, uint32_t maskW, uint32_t maskH);
+                                 ID3D12Resource* depthTex, uint32_t depthSrvFmt, uint32_t depthSubW, uint32_t depthSubH,
+                                 ID3D12Resource* noWarpMaskForEval, uint32_t maskW, uint32_t maskH);
     bool dispatchEdgeBlurPass(uint32_t presentSlotIdx, ID3D12Resource* backbuffer, uint32_t width, uint32_t height,
                               uint32_t bbFormat, uint32_t bbComparableFmt, bool depthInverted, bool useHudPairThisFrame,
                               bool& inOutUiMaskInSrvState, ID3D12Resource* noWarpMaskForEval, uint32_t maskW,
@@ -282,9 +290,13 @@ class FrameWarpEngine
     RawMouseInput rawInput_;
     LatewarpSession latewarp_;
 
+    mutable std::mutex presentGpuMutex_;
     mutable std::mutex stateMutex_;
+    mutable std::mutex retiredMutex_;
     WarpConfig config_ {};
     WarpStatus status_ {};
+    WarpConfig presentConfig_ {};
+    WarpStatus presentStatus_ {};
 
     struct DrawAheadRuntimeState
     {
@@ -365,12 +377,12 @@ class FrameWarpEngine
     uint32_t presentingFrameId_ = 0;
     bool hasPresentingFrameId_ = false;
     uint64_t lastPresentStartUs_ = 0;
-    uint64_t presentCount_ = 0;
+    std::atomic<uint64_t> presentCount_ { 0 };
 
     ID3D12Resource* taggedDepth_ = nullptr;
     uint32_t taggedDepthW_ = 0;
     uint32_t taggedDepthH_ = 0;
-    uint32_t taggedDepthState_ = 0;
+    uint32_t taggedDepthState_ = kUnknownResourceState;
     uint32_t taggedDepthLifecycle_ = 0;
     uint32_t taggedDepthFrameId_ = 0;
     uint64_t taggedDepthUs_ = 0;
@@ -381,7 +393,7 @@ class FrameWarpEngine
     ID3D12Resource* taggedHudless_ = nullptr;
     uint32_t taggedHudlessW_ = 0;
     uint32_t taggedHudlessH_ = 0;
-    uint32_t taggedHudlessState_ = 0;
+    uint32_t taggedHudlessState_ = kUnknownResourceState;
     uint32_t taggedHudlessLifecycle_ = 0;
     uint32_t taggedHudlessFrameId_ = 0;
     bool hasTaggedHudlessFrameId_ = false;
@@ -404,7 +416,7 @@ class FrameWarpEngine
     ID3D12GraphicsCommandList* cmdList_ = nullptr;
     ID3D12Fence* fence_ = nullptr;
     void* fenceEvent_ = nullptr;
-    uint64_t fenceValue_ = 0;
+    std::atomic<uint64_t> fenceValue_ { 0 };
     ID3D12QueryHeap* timestampQueryHeap_ = nullptr;
     ID3D12Resource* timestampReadback_ = nullptr;
     uint64_t* timestampMap_ = nullptr;
@@ -494,9 +506,11 @@ class FrameWarpEngine
     float gpuQueueEmaMs_ = 0.0f;
     std::atomic<bool> hostFgActive_ { false };
     std::atomic<bool> liveMouseActive_ { false };
+    std::atomic<uint32_t> swapChainColorSpace_ { kUnspecifiedColorSpace };
     LogCallback logCallback_ = nullptr;
     void* logUserContext_ = nullptr;
     bool loggedAuxPipelineFail_ = false;
+    bool loggedUnsupportedUavFormat_ = false;
     bool loggedMsaaDepth_ = false;
     bool loggedMsaaHudless_ = false;
     bool loggedMsaaMv_ = false;
@@ -507,7 +521,7 @@ class FrameWarpEngine
     uint64_t lastFgGateLogUs_ = 0;
     OrbitPivotParams smoothedOrbitPivot_ {};
     float reversalScaleEma_ = 1.0f;
-    bool deviceLost_ = false;
+    std::atomic<bool> deviceLost_ { false };
     std::atomic<bool> initialized_ { false };
 };
 

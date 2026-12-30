@@ -69,6 +69,7 @@ struct LatewarpInputs
     uint32_t maskWidth = 0;
     uint32_t maskHeight = 0;
     bool depthInverted = true;
+    bool isRenderedFrame = true;
 
     const float* renderedWorldToView = nullptr;
     const float* renderedViewToClip = nullptr;
@@ -93,6 +94,11 @@ class LatewarpSession
     bool isReady() const { return supported_; }
     bool hasFeature() const { return feature_ != nullptr; }
     uint32_t lastResult() const { return lastResult_; }
+    uint32_t consecutiveEvalFailures() const { return consecutiveEvalFailures_; }
+    bool willRecreateFor(uint32_t w, uint32_t h, uint32_t fmt) const
+    {
+        return feature_ != nullptr && (width_ != w || height_ != h || format_ != fmt);
+    }
     uint32_t outputWidth() const { return width_; }
     uint32_t outputHeight() const { return height_; }
     uint32_t outputFormat() const { return format_; }
@@ -120,6 +126,8 @@ class LatewarpSession
     uint32_t lastFailedHeight_ = 0;
     uint32_t lastFailedFormat_ = 0;
     bool everCreated_ = false;
+    bool permanentFailOnCurrentFormat_ = false;
+    uint32_t permanentFormatRetries_ = 0;
     bool tried_ = false;
     bool supported_ = false;
 
