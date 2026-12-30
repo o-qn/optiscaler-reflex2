@@ -548,6 +548,93 @@ bool testPermanentCapabilityFailureAndShutdown()
     return true;
 }
 
+bool testIsRenderedFrameInitRetryAndSplashFormatRecovery()
+{
+    // 1. init() retries cleanly after transient failure without requiring shutdown().
+    {
+        MockNgx mock;
+        mock.allocResult = kNgxFailOutOfMemory;
+        LatewarpSession s;
+        if (s.init(kDummyDevice, mock.callbacks(), L"", L"") || s.isReady())
+        {
+            std::fprintf(stderr, "expected first init to fail on OOM\n");
+            return false;
+        }
+        mock.allocResult = kNgxSuccess;
+        if (!s.init(kDummyDevice, mock.callbacks(), L"", L"") || !s.isReady())
+        {
+            std::fprintf(stderr, "expected second init to succeed after transient failure\n");
+            return false;
+        }
+    }
+
+    // 2. Latewarp.IsRenderedFrame reflects LatewarpInputs::isRenderedFrame (1u real, 0u generated).
+    {
+        MockNgx mock;
+        LatewarpSession s;
+        if (!s.init(kDummyDevice, mock.callbacks(), L"", L""))
+            return false;
+
+        float mats[4][16] {};
+        LatewarpInputs realIn = makeInputs(1920u, 1080u, mats, false, 28u);
+        realIn.isRenderedFrame = true;
+        if (!s.evaluate(kDummyCmdList, realIn) || mock.uints["Latewarp.IsRenderedFrame"] != 1u)
+        {
+            std::fprintf(stderr, "expected Latewarp.IsRenderedFrame==1u for rendered frame\n");
+            return false;
+        }
+        if (s.willRecreateFor(1920u, 1080u, 28u) || !s.willRecreateFor(2560u, 1440u, 28u) ||
+            !s.willRecreateFor(1920u, 1080u, 24u))
+        {
+            std::fprintf(stderr, "willRecreateFor mismatch\n");
+            return false;
+        }
+
+        LatewarpInputs genIn = makeInputs(1920u, 1080u, mats, false, 28u);
+        genIn.isRenderedFrame = false;
+        if (!s.evaluate(kDummyCmdList, genIn) || mock.uints["Latewarp.IsRenderedFrame"] != 0u)
+        {
+            std::fprintf(stderr, "expected Latewarp.IsRenderedFrame==0u for generated FG frame\n");
+            return false;
+        }
+    }
+
+    // 3. Splash-screen permanent capability failure on unsupported format (e.g. BGRA8=87) stays disabled
+    //    for format 87, then automatically recovers when the game switches to a supported format (e.g. HDR10=24).
+    {
+        MockNgx mock;
+        LatewarpSession s;
+        if (!s.init(kDummyDevice, mock.callbacks(), L"", L""))
+            return false;
+
+        float mats[4][16] {};
+        mock.createResult = kNgxFailNotSupported;
+        if (s.evaluate(kDummyCmdList, makeInputs(1920u, 1080u, mats, false, 87u)) || s.isReady())
+        {
+            std::fprintf(stderr, "expected splash-format permanent error to disable for format 87\n");
+            return false;
+        }
+        const int callsAfterSplash = mock.createCalls;
+        // Repeated calls with same failing format 87 do not retry.
+        if (s.evaluate(kDummyCmdList, makeInputs(1920u, 1080u, mats, false, 87u)) ||
+            mock.createCalls != callsAfterSplash)
+        {
+            std::fprintf(stderr, "expected no retry on same permanently failed format 87\n");
+            return false;
+        }
+
+        // Switching to format 24 recovers and creates feature cleanly.
+        mock.createResult = kNgxSuccess;
+        if (!s.evaluate(kDummyCmdList, makeInputs(1920u, 1080u, mats, false, 24u)) || !s.isReady() || !s.hasFeature() ||
+            s.outputFormat() != 24u || mock.createCalls != callsAfterSplash + 1)
+        {
+            std::fprintf(stderr, "expected automatic recovery when swapchain switches away from splash format\n");
+            return false;
+        }
+    }
+    return true;
+}
+
 } // namespace
 
 int main()
@@ -561,6 +648,8 @@ int main()
     if (!testEvaluateFailureRecovery())
         return 1;
     if (!testPermanentCapabilityFailureAndShutdown())
+        return 1;
+    if (!testIsRenderedFrameInitRetryAndSplashFormatRecovery())
         return 1;
     std::printf("test_latewarp_ngx: all tests passed\n");
     return 0;

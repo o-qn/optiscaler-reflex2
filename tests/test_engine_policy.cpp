@@ -600,6 +600,131 @@ void testRoundHalfAndSelectPhaseCalibrationCounts()
     }
 }
 
+void testResourceStateUnknownVsCommon()
+{
+    CHECK(kUnknownResourceState == UINT32_MAX);
+    CHECK(kD3d12StateCommon == 0u);
+
+    // UpscalerFrameInputs defaults to kUnknownResourceState (never 0 / COMMON).
+    UpscalerFrameInputs defIn {};
+    CHECK(defIn.depthState == kUnknownResourceState);
+    CHECK(defIn.mvState == kUnknownResourceState);
+
+    // COMMON (0u) is a known state and MUST emit explicit COPY_SOURCE transitions on game command lists.
+    CHECK(isKnownResourceStatePolicy(kD3d12StateCommon));
+    CHECK(!isKnownResourceStatePolicy(kUnknownResourceState));
+    CHECK(shouldTransitionToCopySourcePolicy(kD3d12StateCommon));
+    CHECK(!shouldTransitionToCopySourcePolicy(kUnknownResourceState));
+    CHECK(!shouldTransitionToCopySourcePolicy(kD3d12StateCopySource));
+    CHECK(shouldTransitionToCopySourcePolicy(kD3d12StateNonPixelSrv));
+
+    // Safe live copy states: COMMON, COPY_SOURCE, and pure SRV read states are safe;
+    // kUnknownResourceState and write states (e.g. DEPTH_WRITE = 0x10, RENDER_TARGET = 0x4, UAV = 0x8) are rejected.
+    CHECK(isSafeLiveCopyStatePolicy(kD3d12StateCommon));
+    CHECK(isSafeLiveCopyStatePolicy(kD3d12StateCopySource));
+    CHECK(isSafeLiveCopyStatePolicy(kD3d12StateNonPixelSrv));
+    CHECK(isSafeLiveCopyStatePolicy(kD3d12StatePixelSrv));
+    CHECK(isSafeLiveCopyStatePolicy(kD3d12StateNonPixelSrv | kD3d12StatePixelSrv));
+    CHECK(!isSafeLiveCopyStatePolicy(kUnknownResourceState));
+    CHECK(!isSafeLiveCopyStatePolicy(0x10u)); // DEPTH_WRITE
+    CHECK(!isSafeLiveCopyStatePolicy(0x4u));  // RENDER_TARGET
+    CHECK(!isSafeLiveCopyStatePolicy(0x8u));  // UNORDERED_ACCESS
+    CHECK(!isSafeLiveCopyStatePolicy(kD3d12StateNonPixelSrv | 0x8u));
+}
+
+void testDepthMaskProjectionLhAndRh()
+{
+    constexpr float kGunDist = 0.75f;
+
+    // 1. Left-handed reversed-Z (m[11] = +1).
+    {
+        const Mat4 proj = math::buildPerspectiveProjection(math::degToRad(60.0f), 16.0f / 9.0f, 0.1f, 1000.0f, true);
+        DepthMaskProjectionParams p {};
+        CHECK(tryComputeDepthMaskProjectionParams(proj, kGunDist, p));
+        CHECK(!p.rightHanded);
+        CHECK(std::fabs(p.effM10 - proj.m[10]) < 1e-6f);
+        CHECK(std::fabs(p.m14 - proj.m[14]) < 1e-6f);
+        // Linear distance recovery: abs(m14 / (nearestDepth - effM10)) == kGunDist.
+        const float recovered = std::fabs(p.m14 / (p.nearestDepth - p.effM10));
+        CHECK(std::fabs(recovered - kGunDist) < 1e-4f);
+    }
+
+    // 2. Right-handed reversed-Z (m[11] = -1, m[10] negated so ndc.z = (-m10) + m14 / dist).
+    {
+        Mat4 proj = math::buildPerspectiveProjection(math::degToRad(60.0f), 16.0f / 9.0f, 0.1f, 1000.0f, true);
+        proj.m[10] = -proj.m[10];
+        proj.m[11] = -1.0f;
+        DepthMaskProjectionParams p {};
+        CHECK(tryComputeDepthMaskProjectionParams(proj, kGunDist, p));
+        CHECK(p.rightHanded);
+        CHECK(std::fabs(p.effM10 - (-proj.m[10])) < 1e-6f);
+        // Verify a view-space point at z_view = -kGunDist projects to exact nearestDepth.
+        const float zView = -kGunDist;
+        const float clipZ = zView * proj.m[10] + proj.m[14];
+        const float clipW = zView * proj.m[11];
+        const float ndcZ = clipZ / clipW;
+        CHECK(std::fabs(ndcZ - p.nearestDepth) < 1e-5f);
+        const float recovered = std::fabs(p.m14 / (ndcZ - p.effM10));
+        CHECK(std::fabs(recovered - kGunDist) < 1e-4f);
+    }
+
+    // 3. Right-handed standard-Z (non-inverted, m[11] = -1).
+    {
+        Mat4 proj = math::buildPerspectiveProjection(math::degToRad(70.0f), 16.0f / 9.0f, 0.1f, 500.0f, false);
+        proj.m[10] = -proj.m[10];
+        proj.m[11] = -1.0f;
+        DepthMaskProjectionParams p {};
+        CHECK(tryComputeDepthMaskProjectionParams(proj, kGunDist, p));
+        CHECK(p.rightHanded);
+        const float zView = -kGunDist;
+        const float ndcZ = (zView * proj.m[10] + proj.m[14]) / (zView * proj.m[11]);
+        CHECK(std::fabs(ndcZ - p.nearestDepth) < 1e-5f);
+    }
+
+    // 4. Reject orthographic (m[11] == 0), zero m[14], and NaN matrices.
+    {
+        Mat4 ortho = math::mat4Identity();
+        DepthMaskProjectionParams p {};
+        CHECK(!tryComputeDepthMaskProjectionParams(ortho, kGunDist, p));
+
+        Mat4 zeroM14 = math::buildPerspectiveProjection(math::degToRad(60.0f), 16.0f / 9.0f, 0.1f, 1000.0f, true);
+        zeroM14.m[14] = 0.0f;
+        CHECK(!tryComputeDepthMaskProjectionParams(zeroM14, kGunDist, p));
+
+        Mat4 nanProj = math::buildPerspectiveProjection(math::degToRad(60.0f), 16.0f / 9.0f, 0.1f, 1000.0f, true);
+        nanProj.m[10] = std::numeric_limits<float>::quiet_NaN();
+        CHECK(!tryComputeDepthMaskProjectionParams(nanProj, kGunDist, p));
+    }
+}
+
+void testSwapChainColorSpaceAndHudlessFormats()
+{
+    // 10-bit SDR swapchain with explicit G22_P709 color space MUST classify as SDR (0.0f), not HDR10 PQ!
+    CHECK(hudColorModeForSwapChain(kDxgiFmtR10G10B10A2Unorm, kDxgiColorSpaceRgbFullG22P709) == 0.0f);
+    CHECK(hudColorModeForSwapChain(kDxgiFmtR10G10B10A2Unorm, kDxgiColorSpaceRgbStudioG22P709) == 0.0f);
+    CHECK(hudColorModeForSwapChain(kDxgiFmtR10G10B10A2Unorm, kDxgiColorSpaceRgbFullG2084P2020) == 1.0f);
+    CHECK(hudColorModeForSwapChain(kDxgiFmtR16G16B16A16Float, kDxgiColorSpaceRgbFullG10P709) == 2.0f);
+
+    // Fallback when color space is unspecified uses format heuristic.
+    CHECK(hudColorModeForSwapChain(kDxgiFmtR8G8B8A8Unorm, kUnspecifiedColorSpace) == 0.0f);
+    CHECK(hudColorModeForSwapChain(kDxgiFmtB8G8R8A8Unorm, kUnspecifiedColorSpace) == 0.0f);
+    CHECK(hudColorModeForSwapChain(kDxgiFmtR10G10B10A2Unorm, kUnspecifiedColorSpace) == 1.0f);
+    CHECK(hudColorModeForSwapChain(kDxgiFmtR16G16B16A16Float, kUnspecifiedColorSpace) == 2.0f);
+
+    // Cross-format HUD-less compatibility: HDR10 swapchain + FP16/R11G11B10 HUD-less allowed;
+    // RGBA8 + BGRA8 allowed; sRGB vs linear-float rejected; unsupported formats rejected.
+    CHECK(areHudlessFormatsCompatible(kDxgiFmtR10G10B10A2Unorm, kDxgiFmtR16G16B16A16Float));
+    CHECK(areHudlessFormatsCompatible(kDxgiFmtR10G10B10A2Unorm, kDxgiFmtR11G11B10Float));
+    CHECK(areHudlessFormatsCompatible(kDxgiFmtR16G16B16A16Float, kDxgiFmtR11G11B10Float));
+    CHECK(areHudlessFormatsCompatible(kDxgiFmtR8G8B8A8Unorm, kDxgiFmtR8G8B8A8Typeless));
+    CHECK(areHudlessFormatsCompatible(kDxgiFmtR8G8B8A8Unorm, kDxgiFmtB8G8R8A8Unorm));
+    CHECK(!areHudlessFormatsCompatible(kDxgiFmtR8G8B8A8UnormSrgb, kDxgiFmtR16G16B16A16Float));
+    CHECK(!areHudlessFormatsCompatible(kDxgiFmtR16G16B16A16Float, kDxgiFmtB8G8R8A8UnormSrgb));
+    CHECK(!areHudlessFormatsCompatible(kDxgiFmtR8G8B8A8UnormSrgb, kDxgiFmtR11G11B10Float));
+    CHECK(!areHudlessFormatsCompatible(kDxgiFmtR8G8B8A8Unorm, 0u));
+    CHECK(!areHudlessFormatsCompatible(40u, kDxgiFmtR8G8B8A8Unorm)); // D32_FLOAT
+}
+
 } // namespace
 
 int main()
@@ -615,6 +740,9 @@ int main()
     testTemporalHudRightHandedProjection();
     testEffectiveWarpConfigNoDoubleFovScaling();
     testRoundHalfAndSelectPhaseCalibrationCounts();
+    testResourceStateUnknownVsCommon();
+    testDepthMaskProjectionLhAndRh();
+    testSwapChainColorSpaceAndHudlessFormats();
 
     if (gFailures != 0)
     {
