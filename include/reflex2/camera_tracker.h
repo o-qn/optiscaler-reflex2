@@ -57,6 +57,10 @@ class CameraTracker
     // Effective maximum warp angle after optional FOV scaling and reversal travel clamping.
     static float effectiveMaxAngleDeg(const CameraConstants& cam, const WarpConfig& cfg, float reversalScale = 1.0f);
 
+    // Monotonic C1 soft-knee saturation: 1:1 linear up to 0.70 * maxAngleDeg, then smoothly
+    // approaches maxAngleDeg via tanh without kinks or negative-slope pull-back.
+    static float softCapAngleDeg(float angleDeg, float maxAngleDeg);
+
     // Produces the target camera by rotating rendered camera by pending raw mouse deltas.
     bool computeTargetCamera(const CameraConstants& rendered, int32_t pendingDx, int32_t pendingDy,
                              const WarpConfig& cfg, CameraConstants& outTarget, float& outYawDeg, float& outPitchDeg,

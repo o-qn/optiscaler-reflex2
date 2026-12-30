@@ -8,8 +8,8 @@ namespace reflex2
 
 inline constexpr uint32_t kVersionMajor = 0u;
 inline constexpr uint32_t kVersionMinor = 7u;
-inline constexpr uint32_t kVersionPatch = 0u;
-inline constexpr const char* kVersionString = "0.7.0";
+inline constexpr uint32_t kVersionPatch = 1u;
+inline constexpr const char* kVersionString = "0.7.1";
 
 enum class LogLevel : uint8_t
 {

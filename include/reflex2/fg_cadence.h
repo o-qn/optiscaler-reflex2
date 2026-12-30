@@ -52,8 +52,8 @@ float computeFgAnchorAgeScale(float anchorAgeMs);
 float computeFgWarpScale(float trustScale, float capScale, float ageScale);
 
 // Stateful smooth FG warp gate that ramps warp weight smoothly over ~5 base frames when trust crosses
-// its threshold, fades down when requested angle stays pinned near the FG edge cap, and fades down when
-// camera anchor age exceeds ~65-110ms (such as 30 FPS capped 4x FG).
+// its threshold and fades down when camera anchor age exceeds ~65-110ms (such as 30 FPS capped 4x FG).
+// Cap saturation is handled monotonically by CameraTracker::softCapAngleDeg rather than dropping capScale_ to 0.
 class FgWarpGateSmoother
 {
   public:

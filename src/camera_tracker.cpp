@@ -807,7 +807,7 @@ void CameraTracker::updatePivot(const CameraConstants& prevCam, const CameraCons
                 const float rhsR = math::vec3Dot(dP, dR);
                 const float dist2 = (dR2 * rhsF - dFdR * rhsR) / det;
                 const float lat2 = (dF2 * rhsR - dFdR * rhsF) / det;
-                if (!std::isfinite(dist2) || dist2 < 0.4f || dist2 > 15.0f || !std::isfinite(lat2) ||
+                if (!std::isfinite(dist2) || dist2 < 0.4f || dist2 > 6.5f || !std::isfinite(lat2) ||
                     std::fabs(lat2) > 1.5f || std::fabs(lat2) > 0.75f * dist2)
                 {
                     return;
@@ -826,7 +826,7 @@ void CameraTracker::updatePivot(const CameraConstants& prevCam, const CameraCons
     if (!triedTwoParam)
     {
         dist = math::vec3Dot(dP, dF) / dF2;
-        if (!std::isfinite(dist) || dist < 0.4f || dist > 15.0f)
+        if (!std::isfinite(dist) || dist < 0.4f || dist > 6.5f)
             return;
 
         const Vec3 res = math::vec3Sub(dP, math::vec3Scale(dF, dist));
@@ -861,7 +861,7 @@ void CameraTracker::updatePivot(const CameraConstants& prevCam, const CameraCons
         std::sort(recentSorted.begin(), recentSorted.end());
         const float recentMed = recentSorted[2];
         const float recentIqr = recentSorted[3] - recentSorted[1];
-        const bool recentTight = (recentIqr <= std::max(0.25f, 0.25f * recentMed));
+        const bool recentTight = (recentIqr <= std::max(0.25f, 0.20f * recentMed));
 
         if (pivotCount_ > recent.size() && recentTight && std::fabs(recentMed - med) > std::max(0.25f, 0.20f * med))
         {
@@ -871,7 +871,7 @@ void CameraTracker::updatePivot(const CameraConstants& prevCam, const CameraCons
             pivotCount_ = recent.size();
             pivotMeters_ = recentMed;
         }
-        else if (iqr <= std::max(0.25f, 0.25f * med))
+        else if (iqr <= std::max(0.25f, 0.20f * med))
         {
             pivotMeters_ = med;
         }
@@ -1140,6 +1140,19 @@ float CameraTracker::effectiveMaxAngleDeg(const CameraConstants& cam, const Warp
     return maxAngle;
 }
 
+float CameraTracker::softCapAngleDeg(float angleDeg, float maxAngleDeg)
+{
+    if (!std::isfinite(angleDeg) || !std::isfinite(maxAngleDeg) || maxAngleDeg <= 1e-6f)
+        return 0.0f;
+    const float mag = std::fabs(angleDeg);
+    const float knee = 0.70f * maxAngleDeg;
+    if (mag <= knee)
+        return angleDeg;
+    const float headroom = maxAngleDeg - knee;
+    const float cappedMag = knee + headroom * std::tanh((mag - knee) / headroom);
+    return (angleDeg >= 0.0f) ? cappedMag : -cappedMag;
+}
+
 bool CameraTracker::computeTargetCamera(const CameraConstants& rendered, int32_t pendingDx, int32_t pendingDy,
                                         const WarpConfig& cfg, CameraConstants& outTarget, float& outYawDeg,
                                         float& outPitchDeg, WarpPauseReason& outPauseReason, float reversalScale) const
@@ -1201,11 +1214,15 @@ bool CameraTracker::computeTargetCamera(const CameraConstants& rendered, int32_t
 
     const float maxAngle = effectiveMaxAngleDeg(rendered, cfg, reversalScale);
     const float totalDeg = std::sqrt(rawYawDeg * rawYawDeg + rawPitchDeg * rawPitchDeg);
-    if (totalDeg > maxAngle && totalDeg > 1e-6f)
+    if (totalDeg > 1e-6f)
     {
-        const float clampScale = maxAngle / totalDeg;
-        rawYawDeg *= clampScale;
-        rawPitchDeg *= clampScale;
+        const float cappedDeg = softCapAngleDeg(totalDeg, maxAngle);
+        if (cappedDeg < totalDeg)
+        {
+            const float clampScale = cappedDeg / totalDeg;
+            rawYawDeg *= clampScale;
+            rawPitchDeg *= clampScale;
+        }
     }
 
     outYawDeg = rawYawDeg;
@@ -1310,11 +1327,15 @@ bool CameraTracker::computeTargetCameraFromAnchor(const CameraConstants& rendere
 
     const float maxAngle = effectiveMaxAngleDeg(renderedFrom, cfg, reversalScale);
     const float totalDeg = std::sqrt(relYawDeg * relYawDeg + relPitchDeg * relPitchDeg);
-    if (totalDeg > maxAngle && totalDeg > 1e-6f)
+    if (totalDeg > 1e-6f)
     {
-        const float clampScale = maxAngle / totalDeg;
-        relYawDeg *= clampScale;
-        relPitchDeg *= clampScale;
+        const float cappedDeg = softCapAngleDeg(totalDeg, maxAngle);
+        if (cappedDeg < totalDeg)
+        {
+            const float clampScale = cappedDeg / totalDeg;
+            relYawDeg *= clampScale;
+            relPitchDeg *= clampScale;
+        }
     }
 
     outYawDeg = relYawDeg;

@@ -104,18 +104,11 @@ FgWarpGateResult FgWarpGateSmoother::evaluate(const FgWarpGateInput& input)
             trustScale_ = std::max(0.0f, trustScale_ - rampStep);
     }
 
-    if (std::isfinite(input.maxAngleDeg) && input.maxAngleDeg > 1e-4f && std::isfinite(input.requestedAngleDeg))
-    {
-        const float capRatio = std::fabs(input.requestedAngleDeg) / input.maxAngleDeg;
-        if (capRatio >= kCapPinHighRatio)
-            capScale_ = std::max(0.0f, capScale_ - rampStep);
-        else if (capRatio <= kCapPinLowRatio)
-            capScale_ = std::min(1.0f, capScale_ + rampStep);
-    }
-    else
-    {
-        capScale_ = std::min(1.0f, capScale_ + rampStep);
-    }
+    // Keep capScale_ at 1.0: monotonic soft-knee saturation in CameraTracker bounds edge
+    // displacement smoothly without negative-slope oscillation or disabling Latewarp on turns.
+    (void) input.requestedAngleDeg;
+    (void) input.maxAngleDeg;
+    capScale_ = 1.0f;
 
     const float targetAgeScale = computeFgAnchorAgeScale(input.anchorAgeMs);
     if (targetAgeScale < ageScale_)
