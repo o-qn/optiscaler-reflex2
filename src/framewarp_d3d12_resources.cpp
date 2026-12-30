@@ -482,7 +482,7 @@ bool FrameWarpEngine::ensureAuxPipelines()
     }
     if (!mirrorPadRgbaPso_)
     {
-        d3d12::createComputePass(device_, serializeRootSig, 1u, kMirrorPadRgbaCsBytecode,
+        d3d12::createComputePass(device_, serializeRootSig, 2u, kMirrorPadRgbaCsBytecode,
                                  sizeof(kMirrorPadRgbaCsBytecode), mirrorPadRgbaRootSig_, mirrorPadRgbaPso_, 8u);
     }
     if (!mirrorPadRPso_)
