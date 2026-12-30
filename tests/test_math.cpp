@@ -901,6 +901,209 @@ bool testLatewarpMatrixBufferFp64InfiniteReversedZ()
     return true;
 }
 
+bool testSo3LogExpRoundtripAndSingularities()
+{
+    const auto testAxisAngle = [](const Vec3& axisRaw, float angleRad, const char* label, float tol) -> bool
+    {
+        const Vec3 axis = math::vec3Normalize(axisRaw);
+        const float omegaIn[3] = { axis.x * angleRad, axis.y * angleRad, axis.z * angleRad };
+        float R[9] {};
+        math::so3Exp(omegaIn, R);
+
+        // Verify R is orthonormal with det == +1.
+        for (int r = 0; r < 3; ++r)
+        {
+            const float len2 = R[r * 3 + 0] * R[r * 3 + 0] + R[r * 3 + 1] * R[r * 3 + 1] + R[r * 3 + 2] * R[r * 3 + 2];
+            if (!approx(len2, 1.0f, 1e-5f))
+            {
+                std::fprintf(stderr, "so3Exp non-unit row %d for %s (len2=%.7f)\n", r, label, len2);
+                return false;
+            }
+        }
+        const float det = R[0] * (R[4] * R[8] - R[5] * R[7]) - R[1] * (R[3] * R[8] - R[5] * R[6]) +
+                          R[2] * (R[3] * R[7] - R[4] * R[6]);
+        if (!approx(det, 1.0f, 1e-5f))
+        {
+            std::fprintf(stderr, "so3Exp det != 1 for %s (det=%.7f)\n", label, det);
+            return false;
+        }
+
+        // Verify exp(log(R)) == R (sign-invariant for theta == pi).
+        float omegaOut[3] {};
+        math::so3Log(R, omegaOut);
+        float Rback[9] {};
+        math::so3Exp(omegaOut, Rback);
+        for (int i = 0; i < 9; ++i)
+        {
+            if (!approx(Rback[i], R[i], tol))
+            {
+                std::fprintf(stderr, "so3 exp(log(R)) mismatch for %s at [%d]: %.6f vs %.6f\n", label, i, Rback[i],
+                             R[i]);
+                return false;
+            }
+        }
+
+        const float gotAngle =
+            std::sqrt(omegaOut[0] * omegaOut[0] + omegaOut[1] * omegaOut[1] + omegaOut[2] * omegaOut[2]);
+        if (!approx(gotAngle, angleRad, tol))
+        {
+            std::fprintf(stderr, "so3Log angle mismatch for %s: got %.6f expected %.6f\n", label, gotAngle, angleRad);
+            return false;
+        }
+        return true;
+    };
+
+    if (!testAxisAngle({ 1.0f, 0.0f, 0.0f }, 0.0f, "0 rad", 1e-6f))
+        return false;
+    if (!testAxisAngle({ 0.3f, -0.7f, 0.6f }, 1e-6f, "1e-6 rad", 1e-5f))
+        return false;
+    if (!testAxisAngle({ 0.2f, 0.9f, -0.4f }, math::degToRad(15.0f), "15 deg", 1e-5f))
+        return false;
+    if (!testAxisAngle({ -0.5f, 0.5f, 0.7071f }, math::degToRad(90.0f), "90 deg", 1e-5f))
+        return false;
+    if (!testAxisAngle({ 0.1f, -0.95f, 0.3f }, math::degToRad(179.9f), "179.9 deg", 1e-4f))
+        return false;
+    if (!testAxisAngle({ 1.0f, 0.0f, 0.0f }, math::kPi, "180 deg X", 1e-4f))
+        return false;
+    if (!testAxisAngle({ 0.0f, 1.0f, 0.0f }, math::kPi, "180 deg Y", 1e-4f))
+        return false;
+    if (!testAxisAngle({ 0.0f, 0.0f, 1.0f }, math::kPi, "180 deg Z", 1e-4f))
+        return false;
+    if (!testAxisAngle({ 0.577f, -0.577f, 0.577f }, math::kPi, "180 deg diag", 1e-4f))
+        return false;
+    return true;
+}
+
+bool testRolledCameraExtractDeltaAndComposeSO3()
+{
+    // 1. Rolled camera pitch extraction: bank camera 30 deg around fwd so inferWorldUp falls back to local frame.
+    //    Apply a pure diagonal turn of yaw=20 deg, pitch=20 deg (constructed via pitch-then-yaw in local frame
+    //    so dot(cf, pu) == sin(20 deg) exactly).
+    const float bankRad = math::degToRad(30.0f);
+    const Vec3 pr { std::cos(bankRad), std::sin(bankRad), 0.0f };
+    const Vec3 pu { -std::sin(bankRad), std::cos(bankRad), 0.0f };
+    const Vec3 pf { 0.0f, 0.0f, 1.0f };
+
+    const float pRad = math::degToRad(20.0f);
+    const float yRad = math::degToRad(20.0f);
+    const Vec3 cf = math::vec3Normalize(math::vec3Add(
+        math::vec3Add(math::vec3Scale(pr, std::sin(yRad) * std::cos(pRad)), math::vec3Scale(pu, std::sin(pRad))),
+        math::vec3Scale(pf, std::cos(yRad) * std::cos(pRad))));
+    const Vec3 cr =
+        math::vec3Normalize(math::vec3Sub(math::vec3Scale(pr, std::cos(yRad)), math::vec3Scale(pf, std::sin(yRad))));
+    const Vec3 cu = math::vec3Normalize(math::vec3Cross(cf, cr));
+
+    float outYaw = 0.0f;
+    float outPitch = 0.0f;
+    math::extractCameraDeltaAngles(pr, pu, pf, cr, cu, cf, outYaw, outPitch);
+    if (!approx(math::radToDeg(outPitch), 20.0f, 0.05f))
+    {
+        std::fprintf(stderr, "rolled extractCameraDeltaAngles pitch distorted: got %.4f deg expected 20.0 deg\n",
+                     math::radToDeg(outPitch));
+        return false;
+    }
+
+    // 2. composeScaledRotationSO3 preserves exact 3-DOF roll across LH and RH view spaces,
+    //    keeps translation row intact, and respects maxAngleDeg geodesic cap.
+    for (bool rh : { false, true })
+    {
+        const Vec3 pos { 5.0f, -2.0f, 8.0f };
+        const Mat4 w2v0 =
+            math::buildWorldToView(pos, { 1.0f, 0.0f, 0.0f }, { 0.0f, 1.0f, 0.0f }, { 0.0f, 0.0f, 1.0f }, rh);
+        // Lean camera 24 deg roll + 10 deg yaw.
+        const float r24 = math::degToRad(24.0f);
+        const float y10 = math::degToRad(10.0f);
+        Vec3 r1 { std::cos(r24), std::sin(r24), 0.0f };
+        Vec3 u1 { -std::sin(r24), std::cos(r24), 0.0f };
+        Vec3 f1 { 0.0f, 0.0f, 1.0f };
+        Vec3 rT {}, uT {}, fT {};
+        math::rotateCameraBasis(r1, u1, f1, y10, 0.0f, rT, uT, fT);
+        const Mat4 w2v1 = math::buildWorldToView(pos, rT, uT, fT, rh);
+
+        Mat4 halfW2V {};
+        if (!math::composeScaledRotationSO3(w2v0, w2v1, 0.5f, 45.0f, halfW2V))
+        {
+            std::fprintf(stderr, "composeScaledRotationSO3 failed (rh=%d)\n", rh ? 1 : 0);
+            return false;
+        }
+        // Translation row must stay identical to w2v0.
+        if (!approx(halfW2V.m[12], w2v0.m[12], 1e-5f) || !approx(halfW2V.m[13], w2v0.m[13], 1e-5f) ||
+            !approx(halfW2V.m[14], w2v0.m[14], 1e-5f))
+        {
+            std::fprintf(stderr, "composeScaledRotationSO3 altered translation row (rh=%d)\n", rh ? 1 : 0);
+            return false;
+        }
+        // Halfway roll should be ~12 deg (r.y ~= sin(12 deg) ~= 0.208).
+        const float halfRollDeg = math::radToDeg(std::asin(std::clamp(halfW2V.m[4], -1.0f, 1.0f)));
+        if (std::fabs(halfRollDeg) < 10.0f || std::fabs(halfRollDeg) > 14.0f)
+        {
+            std::fprintf(stderr, "composeScaledRotationSO3 failed to preserve half roll (rh=%d): %.3f deg\n",
+                         rh ? 1 : 0, halfRollDeg);
+            return false;
+        }
+
+        // Geodesic cap at 6 deg.
+        Mat4 cappedW2V {};
+        if (!math::composeScaledRotationSO3(w2v0, w2v1, 1.0f, 6.0f, cappedW2V))
+            return false;
+        const float zSign = rh ? -1.0f : 1.0f;
+        const float R0[9] = { w2v0.m[0],         w2v0.m[1], w2v0.m[2] * zSign, w2v0.m[4],         w2v0.m[5],
+                              w2v0.m[6] * zSign, w2v0.m[8], w2v0.m[9],         w2v0.m[10] * zSign };
+        const float Rc[9] = { cappedW2V.m[0], cappedW2V.m[1], cappedW2V.m[2] * zSign,
+                              cappedW2V.m[4], cappedW2V.m[5], cappedW2V.m[6] * zSign,
+                              cappedW2V.m[8], cappedW2V.m[9], cappedW2V.m[10] * zSign };
+        float Rrel[9] {};
+        for (int r = 0; r < 3; ++r)
+            for (int c = 0; c < 3; ++c)
+                Rrel[r * 3 + c] =
+                    R0[0 * 3 + r] * Rc[0 * 3 + c] + R0[1 * 3 + r] * Rc[1 * 3 + c] + R0[2 * 3 + r] * Rc[2 * 3 + c];
+        float omega[3] {};
+        math::so3Log(Rrel, omega);
+        const float gotDeg = math::radToDeg(std::sqrt(omega[0] * omega[0] + omega[1] * omega[1] + omega[2] * omega[2]));
+        if (!approx(gotDeg, 6.0f, 0.05f))
+        {
+            std::fprintf(stderr, "composeScaledRotationSO3 geodesic cap failed (rh=%d): got %.3f deg expected 6.0\n",
+                         rh ? 1 : 0, gotDeg);
+            return false;
+        }
+    }
+
+    // 3. applyTranslationLeadToWorldToView & vertical computeOrbitEyeOffset.
+    {
+        const Vec3 pos { 1.0f, 2.0f, 3.0f };
+        const Vec3 r { 1.0f, 0.0f, 0.0f };
+        const Vec3 u { 0.0f, 1.0f, 0.0f };
+        const Vec3 f { 0.0f, 0.0f, 1.0f };
+        Mat4 w2v = math::buildWorldToView(pos, r, u, f, false);
+        const float off[3] = { 0.1f, -0.05f, 0.2f };
+        math::applyTranslationLeadToWorldToView(w2v, off);
+        const Mat4 expected = math::buildWorldToView(math::vec3Add(pos, { 0.1f, -0.05f, 0.2f }), r, u, f, false);
+        if (!expectMatApprox(w2v, expected, 1e-5f))
+        {
+            std::fprintf(stderr, "applyTranslationLeadToWorldToView mismatch\n");
+            return false;
+        }
+
+        Vec3 r1 {}, u1 {}, f1 {};
+        math::rotateCameraBasis(r, u, f, math::degToRad(10.0f), math::degToRad(12.0f), r1, u1, f1);
+        constexpr float kDist = 3.0f;
+        constexpr float kLat = 0.5f;
+        constexpr float kVert = 0.4f;
+        const Vec3 eyeOff = math::computeOrbitEyeOffset(f, f1, kDist, r, r1, kLat, u, u1, kVert);
+        const float pivotWorld[4] = { kDist * f.x + kLat * r.x + kVert * u.x, kDist * f.y + kLat * r.y + kVert * u.y,
+                                      kDist * f.z + kLat * r.z + kVert * u.z, 1.0f };
+        float p0[4] {}, p1[4] {};
+        math::mat4TransformRowVec4(pivotWorld, math::buildWorldToView({ 0, 0, 0 }, r, u, f), p0);
+        math::mat4TransformRowVec4(pivotWorld, math::buildWorldToView(eyeOff, r1, u1, f1), p1);
+        if (!approx(p0[0], p1[0], 1e-4f) || !approx(p0[1], p1[1], 1e-4f) || !approx(p0[2], p1[2], 1e-4f))
+        {
+            std::fprintf(stderr, "vertical orbit offset failed to hold pivot fixed\n");
+            return false;
+        }
+    }
+    return true;
+}
+
 } // namespace
 
 int main()
@@ -934,6 +1137,10 @@ int main()
     if (!testApplyProjectionZoomOffAxisAndJitter())
         return 1;
     if (!testLatewarpMatrixBufferFp64InfiniteReversedZ())
+        return 1;
+    if (!testSo3LogExpRoundtripAndSingularities())
+        return 1;
+    if (!testRolledCameraExtractDeltaAndComposeSO3())
         return 1;
     std::printf("test_math: all tests passed\n");
     return 0;

@@ -139,6 +139,11 @@ struct WarpConfig
     bool skipWhenCameraStill = true;  // Pause in menus/dialogue when mouse moves but camera doesn't
     bool pauseOnVisibleCursor = true; // Frame-0 menu pause when host reports a visible OS cursor
     DepthInversionOverride depthInvertedOverride = DepthInversionOverride::Auto;
+
+    // --- SO(3) roll & translation parallax ---
+    bool preserveCameraRoll = true;         // Scale rolled/FG relative rotations in SO(3) to preserve exact 3-DOF roll
+    float translationLeadScale = 0.0f;      // [0..1] damped linear camera velocity lead (0 = off)
+    float maxTranslationLeadMeters = 0.15f; // [0..0.5] max world-space translation parallax lead in meters
 };
 
 enum class WarpPauseReason : uint8_t

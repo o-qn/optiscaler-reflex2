@@ -60,6 +60,7 @@ void CameraTracker::reset()
     prevAngleFovRad_ = 0.0f;
     fovStableFrames_ = 0;
     resetPivotLocked();
+    resetLinearVelocityLocked();
     worldUpHint_ = Vec3 {};
     hasWorldUpHint_ = false;
     worldUpVotesY_ = 0;
@@ -1165,6 +1166,98 @@ size_t CameraTracker::selectFovBucketLocked(float fovYRad)
     return activeBucket_;
 }
 
+void CameraTracker::resetLinearVelocityLocked()
+{
+    linearVel_ = Vec3 {};
+    linearVelDamp_ = 1.0f;
+    hasLinearVel_ = false;
+    linearVelTeleported_ = false;
+    lastVelFrameId_ = 0;
+    hasLastVelFrameId_ = false;
+}
+
+void CameraTracker::updateLinearVelocityLocked(const CameraConstants& prevCam, const CameraConstants& curCam)
+{
+    if (!prevCam.valid || !curCam.valid)
+        return;
+    if (hasLastVelFrameId_ && curCam.frameId == lastVelFrameId_)
+        return;
+    hasLastVelFrameId_ = true;
+    lastVelFrameId_ = curCam.frameId;
+
+    const Vec3 prevFwd = math::vec3Normalize(prevCam.fwd);
+    const Vec3 curFwd = math::vec3Normalize(curCam.fwd);
+    if (math::vec3Dot(prevFwd, curFwd) <= 0.25f)
+    {
+        linearVel_ = Vec3 {};
+        linearVelDamp_ = 0.0f;
+        hasLinearVel_ = false;
+        linearVelTeleported_ = true;
+        return;
+    }
+
+    uint64_t dtUs = 0;
+    if (curCam.timestampUs > prevCam.timestampUs)
+        dtUs = curCam.timestampUs - prevCam.timestampUs;
+    else
+        dtUs = 16667ull; // default 60 FPS when timestamps are unset
+
+    if (dtUs < 500ull || dtUs > 100000ull)
+    {
+        linearVel_ = Vec3 {};
+        linearVelDamp_ = 0.0f;
+        hasLinearVel_ = false;
+        return;
+    }
+
+    const float dtSec = static_cast<float>(dtUs) * 1e-6f;
+    const Vec3 dP = math::vec3Sub(curCam.pos, prevCam.pos);
+    const Vec3 rawVel = math::vec3Scale(dP, 1.0f / dtSec);
+    const float rawSpeed = math::vec3Length(rawVel);
+    if (!std::isfinite(rawSpeed) || rawSpeed > 80.0f)
+    {
+        linearVel_ = Vec3 {};
+        linearVelDamp_ = 0.0f;
+        hasLinearVel_ = false;
+        linearVelTeleported_ = true;
+        return;
+    }
+
+    linearVelTeleported_ = false;
+    if (!hasLinearVel_)
+    {
+        linearVel_ = rawVel;
+        linearVelDamp_ = 1.0f;
+        hasLinearVel_ = true;
+        return;
+    }
+
+    const float prevSpeed = math::vec3Length(linearVel_);
+    if (prevSpeed > 0.5f && rawSpeed > 0.5f)
+    {
+        const float cosDir = math::vec3Dot(rawVel, linearVel_) / (rawSpeed * prevSpeed);
+        if (cosDir < -0.25f)
+        {
+            // Sharp direction reversal (e.g. A/D jiggle-peek): damp strongly so parallax lead
+            // never overshoots opposite to the player's new strafe direction.
+            linearVelDamp_ = 0.2f;
+            linearVel_ = math::vec3Scale(rawVel, 0.5f);
+            return;
+        }
+        if (cosDir < 0.5f)
+            linearVelDamp_ = std::max(0.4f, linearVelDamp_ * 0.7f);
+        else
+            linearVelDamp_ = std::min(1.0f, linearVelDamp_ + 0.2f);
+    }
+    else
+    {
+        linearVelDamp_ = std::min(1.0f, linearVelDamp_ + 0.25f);
+    }
+
+    constexpr float kVelAlpha = 0.45f;
+    linearVel_ = math::vec3Add(math::vec3Scale(linearVel_, 1.0f - kVelAlpha), math::vec3Scale(rawVel, kVelAlpha));
+}
+
 void CameraTracker::resetPivotLocked()
 {
     pivotWindow_.fill(0.0f);
@@ -1175,7 +1268,55 @@ void CameraTracker::resetPivotLocked()
     pivotLateralNext_ = 0;
     pivotLateralCount_ = 0;
     pivotLateralMeters_ = 0.0f;
+    pivotVerticalWindow_.fill(0.0f);
+    pivotVerticalNext_ = 0;
+    pivotVerticalCount_ = 0;
+    pivotVerticalMeters_ = 0.0f;
     pivotStationaryFrames_ = 0;
+}
+
+void CameraTracker::decayPivotWindowLocked(float keepFraction)
+{
+    const float k = std::clamp(keepFraction, 0.0f, 1.0f);
+    const size_t keepCount = static_cast<size_t>(std::round(static_cast<float>(pivotCount_) * k));
+    if (keepCount == 0u)
+    {
+        resetPivotLocked();
+        return;
+    }
+    if (keepCount < pivotCount_)
+    {
+        std::array<float, kPivotWindowSize> kept {};
+        for (size_t i = 0; i < keepCount; ++i)
+            kept[i] = pivotWindow_[(pivotNext_ + kPivotWindowSize - keepCount + i) % kPivotWindowSize];
+        pivotWindow_.fill(0.0f);
+        std::copy_n(kept.begin(), keepCount, pivotWindow_.begin());
+        pivotNext_ = keepCount % kPivotWindowSize;
+        pivotCount_ = keepCount;
+    }
+    const size_t keepLatCount = static_cast<size_t>(std::round(static_cast<float>(pivotLateralCount_) * k));
+    if (keepLatCount < pivotLateralCount_)
+    {
+        std::array<float, kPivotWindowSize> kept {};
+        for (size_t i = 0; i < keepLatCount; ++i)
+            kept[i] = pivotLateralWindow_[(pivotLateralNext_ + kPivotWindowSize - keepLatCount + i) % kPivotWindowSize];
+        pivotLateralWindow_.fill(0.0f);
+        std::copy_n(kept.begin(), keepLatCount, pivotLateralWindow_.begin());
+        pivotLateralNext_ = keepLatCount % kPivotWindowSize;
+        pivotLateralCount_ = keepLatCount;
+    }
+    const size_t keepVertCount = static_cast<size_t>(std::round(static_cast<float>(pivotVerticalCount_) * k));
+    if (keepVertCount < pivotVerticalCount_)
+    {
+        std::array<float, kPivotWindowSize> kept {};
+        for (size_t i = 0; i < keepVertCount; ++i)
+            kept[i] =
+                pivotVerticalWindow_[(pivotVerticalNext_ + kPivotWindowSize - keepVertCount + i) % kPivotWindowSize];
+        pivotVerticalWindow_.fill(0.0f);
+        std::copy_n(kept.begin(), keepVertCount, pivotVerticalWindow_.begin());
+        pivotVerticalNext_ = keepVertCount % kPivotWindowSize;
+        pivotVerticalCount_ = keepVertCount;
+    }
 }
 
 void CameraTracker::updatePivot(const CameraConstants& prevCam, const CameraConstants& curCam)
@@ -1183,11 +1324,22 @@ void CameraTracker::updatePivot(const CameraConstants& prevCam, const CameraCons
     if (!prevCam.valid || !curCam.valid)
         return;
 
-    if (prevCam.fovYRad > 0.0f && curCam.fovYRad > 0.0f && std::fabs(curCam.fovYRad - prevCam.fovYRad) > 0.005f)
+    if (prevCam.fovYRad > 0.0f && curCam.fovYRad > 0.0f)
     {
-        std::scoped_lock lock(mutex_);
-        resetPivotLocked();
-        return;
+        const float fovDelta = std::fabs(curCam.fovYRad - prevCam.fovYRad);
+        if (fovDelta > 0.02f)
+        {
+            std::scoped_lock lock(mutex_);
+            resetPivotLocked();
+            return;
+        }
+        if (fovDelta > 0.005f)
+        {
+            // Tolerate minor sprint/dynamic FOV wobble by gently decaying pivot history rather than wiping it.
+            std::scoped_lock lock(mutex_);
+            decayPivotWindowLocked(0.75f);
+            return;
+        }
     }
 
     if (curCam.timestampUs > prevCam.timestampUs && (curCam.timestampUs - prevCam.timestampUs) > 100000ull)
@@ -1207,8 +1359,8 @@ void CameraTracker::updatePivot(const CameraConstants& prevCam, const CameraCons
     if (turnDeg < 0.3f || turnDeg > 30.0f)
         return;
 
-    // For an orbiting camera rotating around pos + D * fwd + S * right:
-    //   prevPos - curPos ~= D * (curFwd - prevFwd) + S * (curRight - prevRight)
+    // For an orbiting camera rotating around pos + D * fwd + S * right + H * up:
+    //   prevPos - curPos ~= D * (curFwd - prevFwd) + S * (curRight - prevRight) + H * (curUp - prevUp)
     const Vec3 dP = math::vec3Sub(prevCam.pos, curCam.pos);
     const Vec3 dF = math::vec3Sub(curFwd, prevFwd);
     const float dP2 = math::vec3Dot(dP, dP);
@@ -1223,15 +1375,32 @@ void CameraTracker::updatePivot(const CameraConstants& prevCam, const CameraCons
         return;
     }
 
+    float walkSlack2 = 0.0f;
     {
         std::scoped_lock lock(mutex_);
         pivotStationaryFrames_ = 0;
+        if (hasLinearVel_ && !linearVelTeleported_ && curCam.timestampUs > prevCam.timestampUs)
+        {
+            const float dtSec = static_cast<float>(curCam.timestampUs - prevCam.timestampUs) * 1e-6f;
+            const float expectedWalk = math::vec3Length(linearVel_) * dtSec;
+            // Only grant walk-turning residual slack when an orbit lock is already established,
+            // so initial FP strafing still gets strictly rejected.
+            if (pivotMeters_ > 0.0f && expectedWalk > 0.01f && expectedWalk < 0.5f)
+                walkSlack2 = (0.35f * expectedWalk) * (0.35f * expectedWalk);
+        }
     }
 
     float dist = 0.0f;
     float lat = 0.0f;
+    float vert = 0.0f;
     bool hasLat = false;
+    bool hasVert = false;
     bool triedTwoParam = false;
+
+    const Vec3 prevUp = math::vec3Normalize(prevCam.up);
+    const Vec3 curUp = math::vec3Normalize(curCam.up);
+    const Vec3 dU = math::vec3Sub(curUp, prevUp);
+    const float dU2 = math::vec3Dot(dU, dU);
 
     if (turnDeg >= 0.5f)
     {
@@ -1259,11 +1428,20 @@ void CameraTracker::updatePivot(const CameraConstants& prevCam, const CameraCons
                 }
                 const Vec3 res =
                     math::vec3Sub(dP, math::vec3Add(math::vec3Scale(dF, dist2), math::vec3Scale(dR, lat2)));
-                if (math::vec3Dot(res, res) > 0.15f * dP2)
+                if (math::vec3Dot(res, res) > 0.15f * dP2 + walkSlack2)
                     return;
                 dist = dist2;
                 lat = lat2;
                 hasLat = true;
+                if (dU2 >= 0.02f * dF2)
+                {
+                    const float candVert = math::vec3Dot(res, dU) / dU2;
+                    if (std::isfinite(candVert) && std::fabs(candVert) <= 1.2f)
+                    {
+                        vert = candVert;
+                        hasVert = true;
+                    }
+                }
             }
         }
     }
@@ -1275,8 +1453,17 @@ void CameraTracker::updatePivot(const CameraConstants& prevCam, const CameraCons
             return;
 
         const Vec3 res = math::vec3Sub(dP, math::vec3Scale(dF, dist));
-        if (math::vec3Dot(res, res) > 0.15f * dP2)
+        if (math::vec3Dot(res, res) > 0.15f * dP2 + walkSlack2)
             return;
+        if (dU2 >= 0.05f * dF2)
+        {
+            const float candVert = math::vec3Dot(res, dU) / dU2;
+            if (std::isfinite(candVert) && std::fabs(candVert) <= 1.2f)
+            {
+                vert = candVert;
+                hasVert = true;
+            }
+        }
     }
 
     std::scoped_lock lock(mutex_);
@@ -1288,6 +1475,12 @@ void CameraTracker::updatePivot(const CameraConstants& prevCam, const CameraCons
         pivotLateralWindow_[pivotLateralNext_] = lat;
         pivotLateralNext_ = (pivotLateralNext_ + 1) % kPivotWindowSize;
         pivotLateralCount_ = std::min(kPivotWindowSize, pivotLateralCount_ + 1);
+    }
+    if (hasVert)
+    {
+        pivotVerticalWindow_[pivotVerticalNext_] = vert;
+        pivotVerticalNext_ = (pivotVerticalNext_ + 1) % kPivotWindowSize;
+        pivotVerticalCount_ = std::min(kPivotWindowSize, pivotVerticalCount_ + 1);
     }
 
     if (pivotCount_ >= 5)
@@ -1385,6 +1578,23 @@ void CameraTracker::updatePivot(const CameraConstants& prevCam, const CameraCons
             pivotLateralMeters_ = 0.0f;
         }
     }
+
+    if (pivotMeters_ <= 0.0f)
+    {
+        pivotVerticalMeters_ = 0.0f;
+    }
+    else if (pivotVerticalCount_ >= 5)
+    {
+        std::array<float, kPivotWindowSize> vertSorted {};
+        std::copy_n(pivotVerticalWindow_.begin(), pivotVerticalCount_, vertSorted.begin());
+        std::sort(vertSorted.begin(), vertSorted.begin() + static_cast<ptrdiff_t>(pivotVerticalCount_));
+        const float vertMed = vertSorted[pivotVerticalCount_ / 2];
+        const float vertIqr = vertSorted[(pivotVerticalCount_ * 3) / 4] - vertSorted[pivotVerticalCount_ / 4];
+        if (vertIqr <= std::max(0.15f, 0.25f * std::fabs(vertMed)))
+            pivotVerticalMeters_ = vertMed;
+        else
+            pivotVerticalMeters_ = 0.0f;
+    }
 }
 
 void CameraTracker::updateCalibration(const CameraConstants& prevCam, const CameraConstants& curCam, int32_t mouseDx,
@@ -1402,8 +1612,10 @@ void CameraTracker::updateCalibration(const CameraConstants& prevCam, const Came
         std::scoped_lock lock(mutex_);
         fovStableFrames_ = 0;
         stableFovRefRad_ = curCam.fovYRad;
-        if (frameFovDelta > 0.005f)
+        if (frameFovDelta > 0.02f)
             resetPivotLocked();
+        else if (frameFovDelta > 0.005f)
+            decayPivotWindowLocked(0.75f);
         return;
     }
 
@@ -1487,6 +1699,10 @@ void CameraTracker::updateCalibration(const CameraConstants& prevCam, const Came
 
     updateCalibrationFromAnglesInternal(yawDeg, pitchDeg, mouseDx, mouseDy, arrivedDx, arrivedDy, dtUs, 0.0f,
                                         nearPitchClamp);
+    {
+        std::scoped_lock lock(mutex_);
+        updateLinearVelocityLocked(prevCam, curCam);
+    }
     updatePivot(prevCam, curCam);
 }
 
@@ -1809,10 +2025,50 @@ bool CameraTracker::computeTargetCameraFromAnchor(const CameraConstants& rendere
     float relPitchRad = 0.0f;
     math::extractCameraDeltaAngles(renderedFrom.right, renderedFrom.up, renderedFrom.fwd, fullTarget.right,
                                    fullTarget.up, fullTarget.fwd, relYawRad, relPitchRad, hasHint ? &hint : nullptr);
+
+    // Detect genuine 3-DOF roll difference between renderedFrom and fullTarget (e.g. leaning, banking,
+    // head-bob, or rolled FG keyframes). When preserveCameraRoll is enabled and roll is present, scale the
+    // relative rotation in SO(3) so roll survives intact instead of being flattened to yaw/pitch.
+    const float maxAngle = effectiveMaxAngleDeg(renderedFrom, cfg, reversalScale);
+    if (cfg.preserveCameraRoll)
+    {
+        Vec3 wu {};
+        const bool hasWu = math::inferWorldUp(renderedFrom.right, renderedFrom.up, wu, hasHint ? &hint : nullptr);
+        bool hasRollDiff = false;
+        if (hasWu)
+        {
+            const float rFromUp = math::vec3Dot(math::vec3Normalize(renderedFrom.right), wu);
+            const float rTargUp = math::vec3Dot(math::vec3Normalize(fullTarget.right), wu);
+            hasRollDiff = std::fabs(rTargUp - rFromUp) > 0.015f; // ~0.86 deg roll difference
+        }
+        else
+        {
+            // Already rolled beyond inferWorldUp threshold -> preserve full SO(3) orientation.
+            hasRollDiff = true;
+        }
+        if (hasRollDiff)
+        {
+            Mat4 scaledW2V {};
+            if (math::composeScaledRotationSO3(renderedFrom.worldToView, fullTarget.worldToView, scale, maxAngle,
+                                               scaledW2V))
+            {
+                outTarget = renderedFrom;
+                outTarget.worldToView = scaledW2V;
+                const bool rhView = math::isRightHandedViewToClip(renderedFrom.viewToClip);
+                const float zSign = rhView ? -1.0f : 1.0f;
+                outTarget.right = { scaledW2V.m[0], scaledW2V.m[4], scaledW2V.m[8] };
+                outTarget.up = { scaledW2V.m[1], scaledW2V.m[5], scaledW2V.m[9] };
+                outTarget.fwd = { scaledW2V.m[2] * zSign, scaledW2V.m[6] * zSign, scaledW2V.m[10] * zSign };
+                outYawDeg = softCapAngleDeg(math::radToDeg(relYawRad) * scale, maxAngle);
+                outPitchDeg = softCapAngleDeg(math::radToDeg(relPitchRad) * scale, maxAngle);
+                return true;
+            }
+        }
+    }
+
     float relYawDeg = math::radToDeg(relYawRad) * scale;
     float relPitchDeg = math::radToDeg(relPitchRad) * scale;
 
-    const float maxAngle = effectiveMaxAngleDeg(renderedFrom, cfg, reversalScale);
     relYawDeg = softCapAngleDeg(relYawDeg, maxAngle);
     relPitchDeg = softCapAngleDeg(relPitchDeg, maxAngle);
 
@@ -1942,10 +2198,68 @@ float CameraTracker::estimatedPivotLateralOffset() const
     return pivotLateralMeters_;
 }
 
+float CameraTracker::estimatedPivotVerticalOffset() const
+{
+    std::scoped_lock lock(mutex_);
+    return pivotVerticalMeters_;
+}
+
 uint32_t CameraTracker::pivotSampleCount() const
 {
     std::scoped_lock lock(mutex_);
     return static_cast<uint32_t>(pivotCount_);
+}
+
+Vec3 CameraTracker::estimatedLinearVelocity() const
+{
+    std::scoped_lock lock(mutex_);
+    if (!hasLinearVel_ || linearVelTeleported_)
+        return Vec3 {};
+    return math::vec3Scale(linearVel_, linearVelDamp_);
+}
+
+bool CameraTracker::computeTranslationLeadOffset(float anchorAgeSec, const WarpConfig& cfg, float outOffset[3]) const
+{
+    if (!outOffset)
+        return false;
+    outOffset[0] = 0.0f;
+    outOffset[1] = 0.0f;
+    outOffset[2] = 0.0f;
+
+    if (!cfg.enabled || !std::isfinite(anchorAgeSec) || anchorAgeSec <= 0.0f ||
+        !std::isfinite(cfg.translationLeadScale) || cfg.translationLeadScale <= 0.0f)
+    {
+        return false;
+    }
+
+    const float leadScale = std::clamp(cfg.translationLeadScale, 0.0f, 1.0f);
+    const float maxLead = std::clamp(cfg.maxTranslationLeadMeters, 0.0f, 0.5f);
+    if (maxLead <= 0.0f)
+        return false;
+
+    Vec3 vel {};
+    {
+        std::scoped_lock lock(mutex_);
+        if (!hasLinearVel_ || linearVelTeleported_ || (cfg.skipWhenCameraStill && cameraStillDuringMouse_) ||
+            (cfg.pauseOnVisibleCursor && externalCursorVisible_))
+        {
+            return false;
+        }
+        vel = math::vec3Scale(linearVel_, linearVelDamp_);
+    }
+
+    const float clampedAge = std::clamp(anchorAgeSec, 0.0f, 0.1f);
+    Vec3 offset = math::vec3Scale(vel, clampedAge * leadScale);
+    const float mag = math::vec3Length(offset);
+    if (!std::isfinite(mag) || mag <= 1e-6f)
+        return false;
+    if (mag > maxLead)
+        offset = math::vec3Scale(offset, maxLead / mag);
+
+    outOffset[0] = offset.x;
+    outOffset[1] = offset.y;
+    outOffset[2] = offset.z;
+    return true;
 }
 
 size_t CameraTracker::cachedFovBucketCount() const
