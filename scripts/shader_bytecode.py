@@ -28,6 +28,8 @@ SHADERS: tuple[tuple[str, str], ...] = (
     ("depth_prep_cs", "kDepthPrepCsBytecode"),
     ("character_mask_qres_cs", "kCharacterMaskQresCsBytecode"),
     ("temporal_border_cs", "kTemporalBorderCsBytecode"),
+    ("depth_reproject_cs", "kDepthReprojectCsBytecode"),
+    ("hud_matte_linear_cs", "kHudMatteLinearCsBytecode"),
 )
 
 
