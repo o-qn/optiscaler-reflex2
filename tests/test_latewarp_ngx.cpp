@@ -26,6 +26,7 @@ ID3D12Resource* kDummyOutput = reinterpret_cast<ID3D12Resource*>(uintptr_t { 0x3
 ID3D12Resource* kDummyBackbuffer = reinterpret_cast<ID3D12Resource*>(uintptr_t { 0x3300u });
 ID3D12Resource* kDummyUi = reinterpret_cast<ID3D12Resource*>(uintptr_t { 0x3400u });
 ID3D12Resource* kDummyMask = reinterpret_cast<ID3D12Resource*>(uintptr_t { 0x3500u });
+ID3D12Resource* kDummyMv = reinterpret_cast<ID3D12Resource*>(uintptr_t { 0x3580u });
 ID3D12Resource* kDummyMatBuf = reinterpret_cast<ID3D12Resource*>(uintptr_t { 0x3600u });
 LatewarpParams* kDummyParams = reinterpret_cast<LatewarpParams*>(uintptr_t { 0x4000u });
 LatewarpHandle* kDummyHandle = reinterpret_cast<LatewarpHandle*>(uintptr_t { 0x5000u });
@@ -66,6 +67,7 @@ struct MockNgx
     bool createSawStalePointers = false;
 
     std::map<std::string, uint32_t> uints;
+    std::map<std::string, float> floats;
     std::map<std::string, void*> voidPtrs;
     std::map<std::string, ID3D12Resource*> resources;
 
@@ -132,6 +134,8 @@ struct MockNgx
         };
         cb.setUInt = [](void* ctx, LatewarpParams*, const char* key, uint32_t value)
         { static_cast<MockNgx*>(ctx)->uints[key] = value; };
+        cb.setFloat = [](void* ctx, LatewarpParams*, const char* key, float value)
+        { static_cast<MockNgx*>(ctx)->floats[key] = value; };
         cb.setVoidPtr = [](void* ctx, LatewarpParams*, const char* key, void* value)
         { static_cast<MockNgx*>(ctx)->voidPtrs[key] = value; };
         cb.setResource = [](void* ctx, LatewarpParams*, const char* key, ID3D12Resource* value)
@@ -635,6 +639,78 @@ bool testIsRenderedFrameInitRetryAndSplashFormatRecovery()
     return true;
 }
 
+bool testMotionVectorsPremulUiEvalFlagsAndExplicitFrameId()
+{
+    MockNgx mock;
+    LatewarpSession s;
+    if (!s.init(kDummyDevice, mock.callbacks(), L"", L""))
+        return false;
+
+    float mats[4][16] {};
+    LatewarpInputs in = makeInputs(1920u, 1080u, mats, false, 28u);
+    in.motionVectors = kDummyMv;
+    in.mvWidth = 1280u;
+    in.mvHeight = 720u;
+    in.mvScaleX = -1.5f;
+    in.mvScaleY = 2.25f;
+    in.backbuffer = nullptr;
+    in.uiColorAlpha = kDummyUi;
+    in.usePremultiplyUiAlpha = true;
+    in.evalFlags = 0x5u;
+    in.explicitFrameId = 4242u;
+
+    if (!s.evaluate(kDummyCmdList, in))
+    {
+        std::fprintf(stderr, "MV/premul evaluate failed: %s\n", s.status().c_str());
+        return false;
+    }
+
+    if (mock.resources["MotionVectors"] != kDummyMv || mock.uints["Latewarp.MotionVectors.Subrect.Width"] != 1280u ||
+        mock.uints["Latewarp.MotionVectors.Subrect.Height"] != 720u ||
+        std::fabs(mock.floats["MV.Scale.X"] - (-1.5f)) > 1e-6f ||
+        std::fabs(mock.floats["MV.Scale.Y"] - 2.25f) > 1e-6f || mock.resources["Latewarp.Backbuffer"] != nullptr ||
+        mock.resources["Latewarp.UIColorAlpha"] != kDummyUi ||
+        mock.uints["Latewarp.UIColorAlpha.Subrect.Width"] != 1920u ||
+        mock.uints["Latewarp.UIColorAlpha.Subrect.Height"] != 1080u ||
+        mock.uints["Latewarp.UsePremultiplyUIAlpha"] != 1u || mock.uints["Latewarp.EvalFlags"] != 5u ||
+        mock.uints["Latewarp.FrameID"] != 4242u)
+    {
+        std::fprintf(stderr, "MV / standalone premul UI / evalFlags / explicitFrameId mismatch\n");
+        return false;
+    }
+
+    // Legacy behavior preserved when usePremultiplyUiAlpha == false and backbuffer == nullptr.
+    LatewarpInputs legacyIn = makeInputs(1920u, 1080u, mats, false, 28u);
+    legacyIn.backbuffer = nullptr;
+    legacyIn.uiColorAlpha = kDummyUi;
+    legacyIn.usePremultiplyUiAlpha = false;
+    if (!s.evaluate(kDummyCmdList, legacyIn) || mock.resources["MotionVectors"] != nullptr ||
+        mock.uints["Latewarp.MotionVectors.Subrect.Width"] != 0u || std::fabs(mock.floats["MV.Scale.X"]) > 1e-6f ||
+        mock.resources["Latewarp.UIColorAlpha"] != nullptr || mock.uints["Latewarp.UIColorAlpha.Subrect.Width"] != 0u ||
+        mock.uints["Latewarp.UsePremultiplyUIAlpha"] != 0u || mock.uints["Latewarp.EvalFlags"] != 0u ||
+        mock.uints["Latewarp.FrameID"] != 1u)
+    {
+        std::fprintf(stderr, "legacy non-premul / null-MV behavior mismatch\n");
+        return false;
+    }
+
+    // Optional setFloat callback omitted stays compatible (isComplete()==true).
+    NgxD3D12Callbacks noFloatCb = mock.callbacks();
+    noFloatCb.setFloat = nullptr;
+    if (!noFloatCb.isComplete())
+    {
+        std::fprintf(stderr, "setFloat must remain optional in NgxD3D12Callbacks::isComplete()\n");
+        return false;
+    }
+    s.shutdown();
+    if (!s.init(kDummyDevice, noFloatCb, L"", L"") || !s.evaluate(kDummyCmdList, in))
+    {
+        std::fprintf(stderr, "evaluate without optional setFloat failed\n");
+        return false;
+    }
+    return true;
+}
+
 } // namespace
 
 int main()
@@ -650,6 +726,8 @@ int main()
     if (!testPermanentCapabilityFailureAndShutdown())
         return 1;
     if (!testIsRenderedFrameInitRetryAndSplashFormatRecovery())
+        return 1;
+    if (!testMotionVectorsPremulUiEvalFlagsAndExplicitFrameId())
         return 1;
     std::printf("test_latewarp_ngx: all tests passed\n");
     return 0;
