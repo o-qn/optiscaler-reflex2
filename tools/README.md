@@ -50,6 +50,27 @@ Validates `WarpConfig` bounds, mirror-pad layout alignment across resolutions/up
 reflex2_debug doctor --repo .
 ```
 
+### 7. Simulate late-latching modes (`simulate-latch`)
+Models a render queue ahead of Latewarp and compares `Off`, `QueueWait`, and `BoundedPresentWait` side-by-side (p50/p95/p99 Turn-to-GPU latency, average/p95 gain, residual pose error, and watchdog miss rate):
+```bash
+reflex2_debug simulate-latch --scenario all --queue-ms 12 --pre-warp-ms 0.8 --watchdog-ms 16
+reflex2_debug simulate-latch --trace cold_start.jsonl --queue-ms 12 --watchdog-ms 2.5 --format json
+```
+
+### 8. Inspect border reprojection & mirror padding (`inspect-border`)
+Compares raw crop/clamp, `mirror_pad`, and `temporal_border` (previous-frame reprojection + 2D fallback) across steady fast turns and turn reversals:
+```bash
+reflex2_debug inspect-border --width 1920 --height 1080 --fov-deg 70 --pad 32 --yaw-dps 360 --reversal-deg 8 --fps 60
+reflex2_debug inspect-border --format json
+```
+
+### 9. Diff two traces for regressions (`diff-traces`)
+Replays both traces and reports `IMPROVED`, `REGRESSED`, or `UNCHANGED` across convergence, warp error, soft-cap clipping, FG lock rate, pause frames, matrix residual, latency (real GPU Turn-to-GPU when telemetry is present, else anchor age), and anomaly count. Pass `--fail-on-regression` to exit with code `2` on regression:
+```bash
+reflex2_debug diff-traces before.jsonl after.jsonl --fail-on-regression
+reflex2_debug diff-traces before.jsonl after.jsonl --format json
+```
+
 ## JSONL Trace Format (`include/reflex2/trace_log.h`)
 
 Each line is a compact JSON object with `"t"` (event type) and `"ts"` (microseconds):
@@ -58,4 +79,5 @@ Each line is a compact JSON object with `"t"` (event type) and `"ts"` (microseco
 - `"sim_start"` / `"sim_end"`: `{"t":"sim_start","ts":...,"fid":...,"mx":...,"my":...}`
 - `"camera"`: `{"t":"camera","ts":...,"fid":...,"pos":[...],"right":[...],"up":[...],"fwd":[...],"near":...,"far":...,"fovY":...,"aspect":...,"depthInv":...,"v2c":[...16...]}`
 - `"present_start"` / `"present"`: `{"t":"present","ts":...,"fid":...,"w":...,"h":...,"fg":...,"depth":...}`
+  - Optional Phase 2 telemetry fields on `"present"` (omitted when unset; Phase 1 traces remain 100% compatible): `"latchMode"` (`0`/`1`/`2`), `"preWarpDoneUs"`, `"cpuLatchUs"`, `"gpuDoneUs"`, `"transLeadM"`, `"borderUncovPct"`
 - `"mv_probe"`: 8x8 motion-vector probe samples

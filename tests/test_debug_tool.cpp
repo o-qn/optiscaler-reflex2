@@ -784,6 +784,276 @@ bool testCliEndToEnd(const std::string& exePath, const std::string& repoDir)
         return false;
     }
 
+    // 7. simulate-latch (comparing Off vs QueueWait vs BoundedPresentWait).
+    if (runCli(exePath,
+               { "simulate-latch", "--scenario", "cold-start", "--queue-ms", "12", "--pre-warp-ms", "0.8",
+                 "--watchdog-ms", "16", "--present-wait-cap-ms", "12", "--format", "json" },
+               outPath, errPath) != 0)
+    {
+        std::fprintf(stderr, "simulate-latch json failed: %s\n", readFileString(errPath).c_str());
+        return false;
+    }
+    {
+        const std::string latchJson = readFileString(outPath);
+        trace_detail::JsonParser jp(latchJson);
+        trace_detail::JsonValue root {};
+        std::string jErr;
+        if (!jp.parse(root, jErr))
+        {
+            std::fprintf(stderr, "simulate-latch JSON parse failed: %s\n", jErr.c_str());
+            return false;
+        }
+        const auto* reports = root.find("reports");
+        if (!reports || reports->kind != trace_detail::JsonValue::Kind::Array || reports->arrVal.size() != 1u)
+        {
+            std::fprintf(stderr, "simulate-latch expected 1 report\n");
+            return false;
+        }
+        const auto* modes = reports->arrVal[0].find("modes");
+        if (!modes || modes->kind != trace_detail::JsonValue::Kind::Array || modes->arrVal.size() != 3u)
+        {
+            std::fprintf(stderr, "simulate-latch expected 3 modes\n");
+            return false;
+        }
+        double offP50 = 0.0;
+        double qwP50 = 0.0;
+        double qwGain = 0.0;
+        if (!modes->arrVal[0].find("p50TurnToGpuMs") || !modes->arrVal[0].find("p50TurnToGpuMs")->asDouble(offP50) ||
+            !modes->arrVal[1].find("p50TurnToGpuMs") || !modes->arrVal[1].find("p50TurnToGpuMs")->asDouble(qwP50) ||
+            !modes->arrVal[1].find("avgGainMs") || !modes->arrVal[1].find("avgGainMs")->asDouble(qwGain) ||
+            !(qwP50 < offP50 && qwGain > 5.0))
+        {
+            std::fprintf(stderr, "simulate-latch expected QueueWait to beat Off (off=%.2f, qw=%.2f, gain=%.2f)\n",
+                         offP50, qwP50, qwGain);
+            return false;
+        }
+    }
+    if (runCli(exePath, { "simulate-latch", "--trace", coldPath.string(), "--watchdog-ms", "2.5", "--format", "text" },
+               outPath, errPath) != 0)
+    {
+        std::fprintf(stderr, "simulate-latch text failed: %s\n", readFileString(errPath).c_str());
+        return false;
+    }
+    if (readFileString(outPath).find("QueueWait") == std::string::npos ||
+        readFileString(outPath).find("BoundedPresentWait") == std::string::npos)
+    {
+        std::fprintf(stderr, "simulate-latch text missing expected mode columns\n");
+        return false;
+    }
+
+    // 8. inspect-border (steady-turn vs turn-reversal recovery).
+    if (runCli(exePath,
+               { "inspect-border", "--width", "1920", "--height", "1080", "--fov-deg", "70", "--pad", "32", "--yaw-dps",
+                 "360", "--reversal-deg", "8", "--fps", "60", "--format", "json" },
+               outPath, errPath) != 0)
+    {
+        std::fprintf(stderr, "inspect-border json failed: %s\n", readFileString(errPath).c_str());
+        return false;
+    }
+    {
+        const std::string borderJson = readFileString(outPath);
+        trace_detail::JsonParser jp(borderJson);
+        trace_detail::JsonValue root {};
+        std::string jErr;
+        if (!jp.parse(root, jErr))
+        {
+            std::fprintf(stderr, "inspect-border JSON parse failed: %s\n", jErr.c_str());
+            return false;
+        }
+        const auto* cases = root.find("cases");
+        if (!cases || cases->kind != trace_detail::JsonValue::Kind::Array || cases->arrVal.size() != 2u)
+        {
+            std::fprintf(stderr, "inspect-border expected 2 cases\n");
+            return false;
+        }
+        double steadyRecov = 0.0;
+        double revRecov = 0.0;
+        if (!cases->arrVal[0].find("temporalRecoveredPct") ||
+            !cases->arrVal[0].find("temporalRecoveredPct")->asDouble(steadyRecov) ||
+            !cases->arrVal[1].find("temporalRecoveredPct") ||
+            !cases->arrVal[1].find("temporalRecoveredPct")->asDouble(revRecov) ||
+            !(revRecov > 80.0 && steadyRecov < revRecov))
+        {
+            std::fprintf(stderr, "inspect-border recovery check failed (steady=%.2f%%, reversal=%.2f%%)\n", steadyRecov,
+                         revRecov);
+            return false;
+        }
+    }
+    if (runCli(exePath, { "inspect-border", "--format", "text" }, outPath, errPath) != 0)
+    {
+        std::fprintf(stderr, "inspect-border text failed\n");
+        return false;
+    }
+
+    // 9. diff-traces (equal -> UNCHANGED exit 0, improved -> IMPROVED exit 0, regressed -> REGRESSED exit != 0).
+    if (runCli(exePath, { "diff-traces", coldPath.string(), coldPath.string(), "--fail-on-regression" }, outPath,
+               errPath) != 0)
+    {
+        std::fprintf(stderr, "diff-traces identical failed: %s\n", readFileString(errPath).c_str());
+        return false;
+    }
+    if (readFileString(outPath).find("Verdict: UNCHANGED") == std::string::npos)
+    {
+        std::fprintf(stderr, "diff-traces identical did not report UNCHANGED\n");
+        return false;
+    }
+
+    // Synthesize fast (QueueWait) vs slow (Off) telemetry variants of cold-start.
+    {
+        std::vector<TraceEvent> baseEvents;
+        if (!readTraceFile(coldPath.string(), baseEvents))
+        {
+            std::fprintf(stderr, "failed reading cold-start for diff-traces test\n");
+            return false;
+        }
+        std::vector<TraceEvent> slowEvents = baseEvents;
+        std::vector<TraceEvent> fastEvents = baseEvents;
+        for (auto& ev : slowEvents)
+        {
+            if (ev.type == TraceEventType::Present)
+            {
+                ev.present.hasLatchTelemetry = true;
+                ev.present.lateLatchMode = 0u;
+                ev.present.preWarpDoneUs = ev.timestampUs + 12000ull;
+                ev.present.cpuLatchUs = ev.timestampUs;
+                ev.present.gpuDoneUs = ev.timestampUs + 12500ull;
+            }
+        }
+        for (auto& ev : fastEvents)
+        {
+            if (ev.type == TraceEventType::Present)
+            {
+                ev.present.hasLatchTelemetry = true;
+                ev.present.lateLatchMode = 1u;
+                ev.present.preWarpDoneUs = ev.timestampUs + 2000ull;
+                ev.present.cpuLatchUs = ev.timestampUs + 2000ull;
+                ev.present.gpuDoneUs = ev.timestampUs + 2500ull;
+            }
+        }
+        const fs::path slowPath = tmp.dir / "slow_latch.jsonl";
+        const fs::path fastPath = tmp.dir / "fast_latch.jsonl";
+        if (!writeTraceFile(slowPath.string(), slowEvents) || !writeTraceFile(fastPath.string(), fastEvents))
+        {
+            std::fprintf(stderr, "failed writing diff-traces test fixtures\n");
+            return false;
+        }
+
+        // slow -> fast should IMPROVE and return 0 even with --fail-on-regression.
+        if (runCli(exePath,
+                   { "diff-traces", slowPath.string(), fastPath.string(), "--format", "json", "--fail-on-regression" },
+                   outPath, errPath) != 0)
+        {
+            std::fprintf(stderr, "diff-traces improvement unexpectedly failed\n");
+            return false;
+        }
+        {
+            const std::string diffJson = readFileString(outPath);
+            trace_detail::JsonParser jp(diffJson);
+            trace_detail::JsonValue root {};
+            std::string jErr;
+            if (!jp.parse(root, jErr) || !root.find("verdict") || root.find("verdict")->strVal != "IMPROVED")
+            {
+                std::fprintf(stderr, "diff-traces expected IMPROVED verdict\n");
+                return false;
+            }
+        }
+
+        // fast -> slow should REGRESS and return non-zero with --fail-on-regression.
+        const int regRc =
+            runCli(exePath,
+                   { "diff-traces", fastPath.string(), slowPath.string(), "--format", "text", "--fail-on-regression" },
+                   outPath, errPath);
+        if (regRc == 0 || readFileString(outPath).find("REGRESSED") == std::string::npos)
+        {
+            std::fprintf(stderr, "diff-traces regression failed to gate (rc=%d)\n", regRc);
+            return false;
+        }
+    }
+
+    return true;
+}
+
+bool testPhase2PresentTelemetryAndBackcompat()
+{
+    // 1. Phase 1 JSONL trace line without optional telemetry fields must parse cleanly with defaults.
+    const std::string phase1Line = "{\"t\":\"present\",\"ts\":15000,\"fid\":7,\"w\":1920,\"h\":1080,\"fg\":true,"
+                                   "\"depth\":true}";
+    TraceEvent p1 {};
+    std::string err;
+    if (!parseTraceEvent(phase1Line, p1, &err) || p1.type != TraceEventType::Present || p1.present.hasLatchTelemetry ||
+        p1.present.lateLatchMode != 0u || p1.present.preWarpDoneUs != 0u || p1.present.cpuLatchUs != 0u ||
+        p1.present.gpuDoneUs != 0u || !nearFloat(p1.present.translationLeadMeters, 0.0f) ||
+        !nearFloat(p1.present.borderUncoveredPct, 0.0f))
+    {
+        std::fprintf(stderr, "Phase 1 present backcompat parse failed: %s\n", err.c_str());
+        return false;
+    }
+
+    // Re-serializing Phase 1 event must omit optional Phase 2 keys.
+    const std::string reser = serializeTraceEvent(p1);
+    if (reser.find("latchMode") != std::string::npos || reser.find("gpuDoneUs") != std::string::npos ||
+        reser.find("transLeadM") != std::string::npos || reser.find("borderUncovPct") != std::string::npos)
+    {
+        std::fprintf(stderr, "Phase 1 re-serialization leaked optional fields: %s\n", reser.c_str());
+        return false;
+    }
+
+    // 2. Roundtrip with all optional Phase 2 telemetry fields populated.
+    TraceEvent p2 {};
+    p2.type = TraceEventType::Present;
+    p2.timestampUs = 20000ull;
+    p2.present.frameId = 8u;
+    p2.present.width = 2560u;
+    p2.present.height = 1440u;
+    p2.present.hostFgActive = false;
+    p2.present.hasDepth = true;
+    p2.present.hasLatchTelemetry = true;
+    p2.present.lateLatchMode = 2u;
+    p2.present.preWarpDoneUs = 28500ull;
+    p2.present.cpuLatchUs = 28600ull;
+    p2.present.gpuDoneUs = 29000ull;
+    p2.present.translationLeadMeters = 0.085f;
+    p2.present.borderUncoveredPct = 3.25f;
+
+    const std::string p2Line = serializeTraceEvent(p2);
+    TraceEvent parsed {};
+    if (!parseTraceEvent(p2Line, parsed, &err) || !parsed.present.hasLatchTelemetry ||
+        parsed.present.lateLatchMode != 2u || parsed.present.preWarpDoneUs != 28500ull ||
+        parsed.present.cpuLatchUs != 28600ull || parsed.present.gpuDoneUs != 29000ull ||
+        !nearFloat(parsed.present.translationLeadMeters, 0.085f) ||
+        !nearFloat(parsed.present.borderUncoveredPct, 3.25f))
+    {
+        std::fprintf(stderr, "Phase 2 present telemetry roundtrip failed: %s\nline: %s\n", err.c_str(), p2Line.c_str());
+        return false;
+    }
+
+    // 3. Invalid latchMode must be rejected cleanly.
+    TraceEvent bad {};
+    if (parseTraceEvent("{\"t\":\"present\",\"ts\":10,\"fid\":1,\"latchMode\":3}", bad, &err))
+    {
+        std::fprintf(stderr, "invalid latchMode=3 unexpectedly parsed\n");
+        return false;
+    }
+
+    // 4. TraceRecorder::recordPresentWithTelemetry roundtrip.
+    TempDirGuard tmp;
+    const fs::path recPath = tmp.dir / "phase2_rec.jsonl";
+    TraceRecorder rec;
+    if (!rec.open(recPath.string()))
+    {
+        std::fprintf(stderr, "TraceRecorder::open failed for Phase 2 telemetry test\n");
+        return false;
+    }
+    rec.recordPresentWithTelemetry(20000ull, p2.present);
+    rec.close();
+    std::vector<TraceEvent> loaded;
+    if (!readTraceFile(recPath.string(), loaded) || loaded.size() != 1u || !loaded[0].present.hasLatchTelemetry ||
+        loaded[0].present.gpuDoneUs != 29000ull)
+    {
+        std::fprintf(stderr, "TraceRecorder::recordPresentWithTelemetry readback mismatch\n");
+        return false;
+    }
+
     return true;
 }
 
@@ -796,6 +1066,11 @@ int main(int argc, char** argv)
     if (!testTraceEventRoundtripAllTypes())
     {
         std::fprintf(stderr, "FAIL: testTraceEventRoundtripAllTypes\n");
+        ++failed;
+    }
+    if (!testPhase2PresentTelemetryAndBackcompat())
+    {
+        std::fprintf(stderr, "FAIL: testPhase2PresentTelemetryAndBackcompat\n");
         ++failed;
     }
     if (!testMalformedInputResilience())
