@@ -79,6 +79,9 @@ class FrameWarpEngine
     WarpStatus status() const;
     void setHostFrameGenActive(bool active);
     void setSwapChainColorSpace(uint32_t dxgiColorSpace);
+    // Opt-in fast path when the host creates swapchain buffers with DXGI_USAGE_SHADER_INPUT.
+    // Allows skipping the per-frame backbuffer -> colourCopy_ copy when HUD/border/mirror-pad passes are inactive.
+    void setBackbufferHasShaderResourceUsage(bool hasSrvUsage);
     void onSwapChainResize();
     void setLogCallback(LogCallback callback, void* userContext = nullptr);
     void setTraceRecorder(TraceRecorder* recorder);
@@ -464,8 +467,6 @@ class FrameWarpEngine
     bool taggedDepthPersistent_ = false;
     bool taggedDepthLiveUsable_ = false;
     ID3D12Resource* taggedHudless_ = nullptr;
-    uint32_t taggedHudlessW_ = 0;
-    uint32_t taggedHudlessH_ = 0;
     uint32_t taggedHudlessState_ = kUnknownResourceState;
     uint32_t taggedHudlessLifecycle_ = 0;
     uint32_t taggedHudlessFrameId_ = 0;
@@ -657,6 +658,7 @@ class FrameWarpEngine
     std::atomic<bool> loggedClockCalFail_ { false };
     std::atomic<bool> hostFgActive_ { false };
     std::atomic<bool> liveMouseActive_ { false };
+    std::atomic<bool> backbufferHasSrvUsage_ { false };
     std::atomic<uint32_t> swapChainColorSpace_ { kUnspecifiedColorSpace };
     std::atomic<TraceRecorder*> traceRecorder_ { nullptr };
     LogCallback logCallback_ = nullptr;
