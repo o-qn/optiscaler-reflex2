@@ -9,6 +9,7 @@ Texture2D<float4> PictureTex : register(t0);
 Texture2D<float4> PrevBackbufferTex : register(t1);
 Texture2D<float> NoWarpMaskTex : register(t2);
 Texture2D<float> DepthTex : register(t3);
+Texture2D<float> PrevNoWarpMaskTex : register(t4);
 RWTexture2D<float4> OutputTex : register(u0);
 SamplerState LinearClamp : register(s0);
 
@@ -32,7 +33,11 @@ cbuffer TemporalBorderParams : register(b1)
     float MaskWidth;
     float MaskHeight;
     float HasDepth;
+    float PrevMaskWidth;
+    float PrevMaskHeight;
     float Pad0;
+    float Pad1;
+    float Pad2;
 };
 
 float maskAt(int2 p, float2 size)
@@ -60,6 +65,23 @@ float maskSample(float2 uv, float enabled)
     const float2 maxUv = max(minUv, (maskSize - 0.5f) / texSize);
     const float2 scaledUv = clamp(saturate(uv) * (maskSize / texSize), minUv, maxUv);
     return NoWarpMaskTex.SampleLevel(LinearClamp, scaledUv, 0.0f);
+}
+
+float prevMaskSample(float2 uv, float enabled)
+{
+    if (enabled <= 0.5f || PrevMaskWidth <= 0.5f || PrevMaskHeight <= 0.5f)
+        return 0.0f;
+    uint texW = 0u;
+    uint texH = 0u;
+    PrevNoWarpMaskTex.GetDimensions(texW, texH);
+    if (texW == 0u || texH == 0u)
+        return 0.0f;
+    const float2 texSize = float2(float(texW), float(texH));
+    const float2 maskSize = float2(PrevMaskWidth, PrevMaskHeight);
+    const float2 minUv = float2(0.5f, 0.5f) / texSize;
+    const float2 maxUv = max(minUv, (maskSize - 0.5f) / texSize);
+    const float2 scaledUv = clamp(saturate(uv) * (maskSize / texSize), minUv, maxUv);
+    return PrevNoWarpMaskTex.SampleLevel(LinearClamp, scaledUv, 0.0f);
 }
 
 float perceptualLuma(float3 rgb)
@@ -170,7 +192,7 @@ void main(uint3 dtid : SV_DispatchThreadID)
             const float margin = clamp(PadMarginUv, 0.0f, 0.25f);
             const float edgeDist = min(min(prevUv.x - margin, (1.0f - margin) - prevUv.x),
                                        min(prevUv.y - margin, (1.0f - margin) - prevUv.y));
-            if (edgeDist >= 0.0f && maskSample(prevUv, HasPrevMask) < 0.05f)
+            if (edgeDist >= 0.0f && prevMaskSample(prevUv, HasPrevMask) < 0.05f)
             {
                 const float3 sampled = PrevBackbufferTex.SampleLevel(LinearClamp, saturate(prevUv), 0.0f).rgb;
                 if (isfinite(sampled.r) && isfinite(sampled.g) && isfinite(sampled.b))
