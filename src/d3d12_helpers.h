@@ -16,7 +16,7 @@ inline constexpr uint32_t kResourceLifecycleValidUntilPresent = 1u;
 inline constexpr uint32_t kMvProbeRowPitch = 256u;
 inline constexpr uint32_t kMvProbeBufferBytes = kMvProbeRowPitch * 8u;
 
-// Per-present-slot shader-visible descriptor layout inside auxHeap_ (4 x 47 = 188 descriptors).
+// Per-present-slot shader-visible descriptor layout inside auxHeap_ (4 x 48 = 192 descriptors).
 // Every descriptor is written inside onBeforePresent() after waiting on the GPU fence so
 // asynchronous hooks never mutate descriptor tables that may still be in flight on the GPU.
 //   [0..1]   (2):  DEPTH_EXTRACT   (rawTex plane0 SRV, tex R32F UAV)
@@ -28,8 +28,8 @@ inline constexpr uint32_t kMvProbeBufferBytes = kMvProbeRowPitch * 8u;
 //   [19..33] (15): MIRROR_PAD      (5 pairs x 3 stride: rgba = src, mask/dummy, dst; r = src, dst)
 //   [34..37] (4):  EDGE_BLUR       (outputTex_, uiColorAlpha_/outputTex_, mask/outputTex_, edgeBlurTex_ UAV)
 //   [38..41] (4):  DEPTH_PREP      (raw/depth SRV, cleanDepth UAV, depthPyramidQRes UAV, gunMask UAV)
-//   [42..46] (5):  TEMPORAL_BORDER (outputTex_, prevBackbuffer_/outputTex_, mask/outputTex_, depth/outputTex_,
-//   edgeBlurTex_ UAV)
+//   [42..47] (6):  TEMPORAL_BORDER (outputTex_, prevBackbuffer_/outputTex_, mask/outputTex_, depth/outputTex_,
+//                                   prevMask/outputTex_, edgeBlurTex_ UAV)
 inline constexpr uint32_t kSlotDepthExtractOff = 0u;
 inline constexpr uint32_t kSlotCoverOff = 2u;
 inline constexpr uint32_t kSlotTemporalUpdateOff = 5u;
@@ -40,7 +40,7 @@ inline constexpr uint32_t kSlotMirrorPadOff = 19u;
 inline constexpr uint32_t kSlotEdgeBlurOff = 34u;
 inline constexpr uint32_t kSlotDepthPrepOff = 38u;
 inline constexpr uint32_t kSlotTemporalBorderOff = 42u;
-inline constexpr uint32_t kAuxDescsPerPresentSlot = 47u;
+inline constexpr uint32_t kAuxDescsPerPresentSlot = 48u;
 inline constexpr uint32_t kAuxHeapDescriptors = FrameWarpEngine::kPresentSlots * kAuxDescsPerPresentSlot;
 
 template <typename T> inline void safeRelease(T*& ptr)

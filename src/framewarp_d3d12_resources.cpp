@@ -548,7 +548,7 @@ bool FrameWarpEngine::ensureAuxPipelines()
     }
     if (!temporalBorderPso_)
     {
-        d3d12::createCbvComputePass(device_, serializeRootSig, 4u, 12u, kTemporalBorderCsBytecode,
+        d3d12::createCbvComputePass(device_, serializeRootSig, 5u, 16u, kTemporalBorderCsBytecode,
                                     sizeof(kTemporalBorderCsBytecode), temporalBorderRootSig_, temporalBorderPso_,
                                     true);
     }
@@ -580,6 +580,7 @@ bool FrameWarpEngine::ensureTextures(uint32_t width, uint32_t height, uint32_t d
     retireResource(colourCopy_);
     retireResource(uiColorAlphaTex_);
     retireResource(prevBackbuffer_);
+    retirePrevBorderMaskTexture();
     retireResource(temporalHudConf_[0]);
     retireResource(temporalHudConf_[1]);
     retireResource(edgeBlurTex_);
@@ -603,6 +604,10 @@ bool FrameWarpEngine::ensureTextures(uint32_t width, uint32_t height, uint32_t d
     temporalHudPing_ = 0;
     prevBackbufferFrameId_ = 0;
     hasPrevBackbufferFrameId_ = false;
+    prevBorderCam_ = CameraConstants {};
+    prevBorderFrameId_ = 0;
+    prevBorderUniversal_ = false;
+    hasPrevBorderCam_ = false;
     temporalHud_.reset();
     edgeBlurW_ = 0;
     edgeBlurH_ = 0;
@@ -778,6 +783,7 @@ bool FrameWarpEngine::ensureTemporalHudTextures(uint32_t width, uint32_t height,
     }
 
     retireResource(prevBackbuffer_);
+    retirePrevBorderMaskTexture();
     retireResource(temporalHudConf_[0]);
     retireResource(temporalHudConf_[1]);
     prevBackbuffer_ = nullptr;
@@ -789,6 +795,10 @@ bool FrameWarpEngine::ensureTemporalHudTextures(uint32_t width, uint32_t height,
     temporalHudPing_ = 0;
     prevBackbufferFrameId_ = 0;
     hasPrevBackbufferFrameId_ = false;
+    prevBorderCam_ = CameraConstants {};
+    prevBorderFrameId_ = 0;
+    prevBorderUniversal_ = false;
+    hasPrevBorderCam_ = false;
     temporalHud_.reset();
 
     const DXGI_FORMAT texFmt = d3d12::makeReadableColorFormat(static_cast<DXGI_FORMAT>(dxgiFormat));
@@ -820,6 +830,84 @@ bool FrameWarpEngine::ensureTemporalHudTextures(uint32_t width, uint32_t height,
     temporalHudW_ = width;
     temporalHudH_ = height;
     temporalHudFormat_ = dxgiFormat;
+    return true;
+}
+
+void FrameWarpEngine::retirePrevBorderMaskTexture()
+{
+    if (prevNoWarpMaskTex_)
+    {
+        retireResource(prevNoWarpMaskTex_);
+        prevNoWarpMaskTex_ = nullptr;
+    }
+    prevNoWarpMaskAllocW_ = 0u;
+    prevNoWarpMaskAllocH_ = 0u;
+    prevBorderMaskW_ = 0u;
+    prevBorderMaskH_ = 0u;
+    hasPrevBorderMask_ = false;
+}
+
+bool FrameWarpEngine::ensurePrevBackbufferTexture(uint32_t width, uint32_t height, uint32_t dxgiFormat)
+{
+    if (width == 0u || height == 0u)
+        return false;
+    if (prevBackbuffer_ && temporalHudW_ == width && temporalHudH_ == height && temporalHudFormat_ == dxgiFormat)
+        return true;
+
+    retireResource(prevBackbuffer_);
+    retireResource(temporalHudConf_[0]);
+    retireResource(temporalHudConf_[1]);
+    retirePrevBorderMaskTexture();
+    prevBackbuffer_ = nullptr;
+    temporalHudConf_[0] = nullptr;
+    temporalHudConf_[1] = nullptr;
+    temporalHudW_ = 0u;
+    temporalHudH_ = 0u;
+    temporalHudFormat_ = 0u;
+    temporalHudPing_ = 0u;
+    prevBackbufferFrameId_ = 0u;
+    hasPrevBackbufferFrameId_ = false;
+    prevBorderCam_ = CameraConstants {};
+    prevBorderFrameId_ = 0u;
+    prevBorderUniversal_ = false;
+    hasPrevBorderCam_ = false;
+    temporalHud_.reset();
+
+    const DXGI_FORMAT texFmt = d3d12::makeReadableColorFormat(static_cast<DXGI_FORMAT>(dxgiFormat));
+    const D3D12_HEAP_PROPERTIES defaultHeap = d3d12::makeHeapProps(D3D12_HEAP_TYPE_DEFAULT);
+    const D3D12_RESOURCE_DESC prevDesc = d3d12::makeTex2DDesc(width, height, texFmt, D3D12_RESOURCE_FLAG_NONE);
+    if (FAILED(device_->CreateCommittedResource(&defaultHeap, D3D12_HEAP_FLAG_NONE, &prevDesc,
+                                                D3D12_RESOURCE_STATE_NON_PIXEL_SHADER_RESOURCE, nullptr,
+                                                IID_PPV_ARGS(&prevBackbuffer_))))
+    {
+        return false;
+    }
+
+    temporalHudW_ = width;
+    temporalHudH_ = height;
+    temporalHudFormat_ = dxgiFormat;
+    return true;
+}
+
+bool FrameWarpEngine::ensurePrevNoWarpMaskTexture(uint32_t width, uint32_t height)
+{
+    if (width == 0u || height == 0u)
+        return false;
+    if (prevNoWarpMaskTex_ && prevNoWarpMaskAllocW_ == width && prevNoWarpMaskAllocH_ == height)
+        return true;
+
+    retirePrevBorderMaskTexture();
+    const D3D12_HEAP_PROPERTIES defaultHeap = d3d12::makeHeapProps(D3D12_HEAP_TYPE_DEFAULT);
+    const D3D12_RESOURCE_DESC desc =
+        d3d12::makeTex2DDesc(width, height, DXGI_FORMAT_R8_UNORM, D3D12_RESOURCE_FLAG_ALLOW_UNORDERED_ACCESS);
+    if (FAILED(device_->CreateCommittedResource(&defaultHeap, D3D12_HEAP_FLAG_NONE, &desc,
+                                                D3D12_RESOURCE_STATE_NON_PIXEL_SHADER_RESOURCE, nullptr,
+                                                IID_PPV_ARGS(&prevNoWarpMaskTex_))))
+    {
+        return false;
+    }
+    prevNoWarpMaskAllocW_ = width;
+    prevNoWarpMaskAllocH_ = height;
     return true;
 }
 
@@ -1551,6 +1639,7 @@ void FrameWarpEngine::releaseD3D12Resources()
     d3d12::safeRelease(depthPrepCleanTex_);
     d3d12::safeRelease(characterMaskTex_);
     d3d12::safeRelease(prevBackbuffer_);
+    d3d12::safeRelease(prevNoWarpMaskTex_);
     d3d12::safeRelease(temporalHudConf_[0]);
     d3d12::safeRelease(temporalHudConf_[1]);
     d3d12::safeRelease(mvProbeTex_);
@@ -1639,7 +1728,14 @@ void FrameWarpEngine::releaseD3D12Resources()
     prevBackbufferFrameId_ = 0;
     hasPrevBackbufferFrameId_ = false;
     prevBorderCam_ = CameraConstants {};
+    prevBorderFrameId_ = 0;
+    prevBorderUniversal_ = false;
     hasPrevBorderCam_ = false;
+    prevNoWarpMaskAllocW_ = 0;
+    prevNoWarpMaskAllocH_ = 0;
+    prevBorderMaskW_ = 0;
+    prevBorderMaskH_ = 0;
+    hasPrevBorderMask_ = false;
     prevTemporalUniversal_ = false;
     lastDepthSlot_ = -1;
     lastHudlessSlot_ = -1;

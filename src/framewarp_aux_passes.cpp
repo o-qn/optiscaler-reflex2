@@ -920,9 +920,10 @@ bool FrameWarpEngine::dispatchTemporalBorderPass(uint32_t presentSlotIdx, ID3D12
                                                  uint32_t height, uint32_t bbFormat, uint32_t bbComparableFmt,
                                                  bool depthInverted, const CameraConstants& sourceCam,
                                                  const CameraConstants& targetCam, const CameraConstants* prevCam,
-                                                 bool hasPrevFrame, bool hasPrevMask, ID3D12Resource* noWarpMaskForEval,
-                                                 uint32_t maskW, uint32_t maskH, ID3D12Resource* depthTex,
-                                                 uint32_t depthSrvFmt, bool& inOutUiMaskInSrvState)
+                                                 bool hasPrevFrame, bool hasPrevMask, uint32_t prevMaskW,
+                                                 uint32_t prevMaskH, ID3D12Resource* noWarpMaskForEval, uint32_t maskW,
+                                                 uint32_t maskH, ID3D12Resource* depthTex, uint32_t depthSrvFmt,
+                                                 bool& inOutUiMaskInSrvState)
 {
     (void) inOutUiMaskInSrvState;
     FrameSlot& slot = slots_[presentSlotIdx];
@@ -969,6 +970,8 @@ bool FrameWarpEngine::dispatchTemporalBorderPass(uint32_t presentSlotIdx, ID3D12
     const DXGI_FORMAT bbFmt = static_cast<DXGI_FORMAT>(bbComparableFmt);
     const bool hasDepth = depthTex != nullptr && (depthSrvFmt == static_cast<uint32_t>(DXGI_FORMAT_R32_FLOAT) ||
                                                   depthSrvFmt == static_cast<uint32_t>(DXGI_FORMAT_R16_UNORM));
+    const bool usePrevMask =
+        usePrev && hasPrevMask && prevNoWarpMaskTex_ != nullptr && prevMaskW > 0u && prevMaskH > 0u;
 
     d3d12::writeTex2DSrv(device_, outputTex_, bbFmt, cpu);
     cpu.ptr += descInc;
@@ -992,6 +995,11 @@ bool FrameWarpEngine::dispatchTemporalBorderPass(uint32_t presentSlotIdx, ID3D12
     else
         d3d12::writeTex2DSrv(device_, outputTex_, bbFmt, cpu);
     cpu.ptr += descInc;
+    if (usePrevMask)
+        d3d12::writeTex2DSrv(device_, prevNoWarpMaskTex_, DXGI_FORMAT_R8_UNORM, cpu);
+    else
+        d3d12::writeTex2DSrv(device_, outputTex_, bbFmt, cpu);
+    cpu.ptr += descInc;
     d3d12::writeTex2DUav(device_, edgeBlurTex_,
                          d3d12::makeReadableColorFormat(static_cast<DXGI_FORMAT>(edgeBlurFormat_)), cpu);
 
@@ -999,13 +1007,15 @@ bool FrameWarpEngine::dispatchTemporalBorderPass(uint32_t presentSlotIdx, ID3D12
     const float strength = std::clamp(presentConfig_.edgeBlurStrength, 0.1f, 1.5f);
     const float hasPrevFlag = usePrev ? 1.0f : 0.0f;
     const float hasMaskFlag = noWarpMaskForEval ? 1.0f : 0.0f;
-    const float hasPrevMaskFlag = (usePrev && hasPrevMask && noWarpMaskForEval) ? 1.0f : 0.0f;
+    const float hasPrevMaskFlag = usePrevMask ? 1.0f : 0.0f;
     const float padMarginUv = 0.01f;
     const float mWf = static_cast<float>(noWarpMaskForEval ? maskW : 0u);
     const float mHf = static_cast<float>(noWarpMaskForEval ? maskH : 0u);
     const float hasDepthFlag = hasDepth ? 1.0f : 0.0f;
+    const float pmWf = static_cast<float>(usePrevMask ? prevMaskW : 0u);
+    const float pmHf = static_cast<float>(usePrevMask ? prevMaskH : 0u);
     const float pad0 = 0.0f;
-    uint32_t borderConsts[12] {};
+    uint32_t borderConsts[16] {};
     borderConsts[0] = width;
     borderConsts[1] = height;
     std::memcpy(&borderConsts[2], &farZ, sizeof(float));
@@ -1017,8 +1027,12 @@ bool FrameWarpEngine::dispatchTemporalBorderPass(uint32_t presentSlotIdx, ID3D12
     std::memcpy(&borderConsts[8], &mWf, sizeof(float));
     std::memcpy(&borderConsts[9], &mHf, sizeof(float));
     std::memcpy(&borderConsts[10], &hasDepthFlag, sizeof(float));
-    std::memcpy(&borderConsts[11], &pad0, sizeof(float));
-    cmdList_->SetComputeRoot32BitConstants(1, 12, borderConsts, 0);
+    std::memcpy(&borderConsts[11], &pmWf, sizeof(float));
+    std::memcpy(&borderConsts[12], &pmHf, sizeof(float));
+    std::memcpy(&borderConsts[13], &pad0, sizeof(float));
+    std::memcpy(&borderConsts[14], &pad0, sizeof(float));
+    std::memcpy(&borderConsts[15], &pad0, sizeof(float));
+    cmdList_->SetComputeRoot32BitConstants(1, 16, borderConsts, 0);
     cmdList_->SetComputeRootDescriptorTable(2, gpu);
     cmdList_->Dispatch((width + 7u) / 8u, (height + 7u) / 8u, 1u);
 

@@ -227,6 +227,9 @@ class FrameWarpEngine
     bool ensureCharacterMaskTexture(uint32_t width, uint32_t height);
     void retireCharacterMaskTexture();
     bool ensureTemporalHudTextures(uint32_t width, uint32_t height, uint32_t dxgiFormat);
+    bool ensurePrevBackbufferTexture(uint32_t width, uint32_t height, uint32_t dxgiFormat);
+    bool ensurePrevNoWarpMaskTexture(uint32_t width, uint32_t height);
+    void retirePrevBorderMaskTexture();
     bool ensureEdgeBlurTexture(uint32_t width, uint32_t height, uint32_t dxgiFormat);
     bool ensureMirrorPadTextures(uint32_t width, uint32_t height, uint32_t padPx, uint32_t dxgiFormat,
                                  uint32_t depthSubW, uint32_t depthSubH, bool needHudPair, bool needMask);
@@ -300,8 +303,9 @@ class FrameWarpEngine
                                     uint32_t height, uint32_t bbFormat, uint32_t bbComparableFmt, bool depthInverted,
                                     const CameraConstants& sourceCam, const CameraConstants& targetCam,
                                     const CameraConstants* prevCam, bool hasPrevFrame, bool hasPrevMask,
-                                    ID3D12Resource* noWarpMaskForEval, uint32_t maskW, uint32_t maskH,
-                                    ID3D12Resource* depthTex, uint32_t depthSrvFmt, bool& inOutUiMaskInSrvState);
+                                    uint32_t prevMaskW, uint32_t prevMaskH, ID3D12Resource* noWarpMaskForEval,
+                                    uint32_t maskW, uint32_t maskH, ID3D12Resource* depthTex, uint32_t depthSrvFmt,
+                                    bool& inOutUiMaskInSrvState);
     bool dispatchEdgeBlurPass(uint32_t presentSlotIdx, ID3D12Resource* backbuffer, uint32_t width, uint32_t height,
                               uint32_t bbFormat, uint32_t bbComparableFmt, bool depthInverted, bool useHudPairThisFrame,
                               bool& inOutUiMaskInSrvState, ID3D12Resource* noWarpMaskForEval, uint32_t maskW,
@@ -476,6 +480,7 @@ class FrameWarpEngine
     ID3D12Resource* depthPrepCleanTex_ = nullptr;
     ID3D12Resource* characterMaskTex_ = nullptr;
     ID3D12Resource* prevBackbuffer_ = nullptr;
+    ID3D12Resource* prevNoWarpMaskTex_ = nullptr;
     ID3D12Resource* temporalHudConf_[2] {};
     ID3D12Resource* mvProbeTex_ = nullptr;
     ID3D12Resource* edgeBlurTex_ = nullptr;
@@ -548,7 +553,14 @@ class FrameWarpEngine
     uint32_t prevBackbufferFrameId_ = 0;
     bool hasPrevBackbufferFrameId_ = false;
     CameraConstants prevBorderCam_ {};
+    uint32_t prevBorderFrameId_ = 0;
+    bool prevBorderUniversal_ = false;
     bool hasPrevBorderCam_ = false;
+    uint32_t prevNoWarpMaskAllocW_ = 0;
+    uint32_t prevNoWarpMaskAllocH_ = 0;
+    uint32_t prevBorderMaskW_ = 0;
+    uint32_t prevBorderMaskH_ = 0;
+    bool hasPrevBorderMask_ = false;
     bool prevTemporalUniversal_ = false;
     float turnLatencyEmaMs_ = 0.0f;
     float nativeLatencyEmaMs_ = 0.0f;

@@ -191,7 +191,14 @@ void FrameWarpEngine::shutdown()
     prevBackbufferFrameId_ = 0;
     hasPrevBackbufferFrameId_ = false;
     prevBorderCam_ = CameraConstants {};
+    prevBorderFrameId_ = 0;
+    prevBorderUniversal_ = false;
     hasPrevBorderCam_ = false;
+    prevNoWarpMaskAllocW_ = 0;
+    prevNoWarpMaskAllocH_ = 0;
+    prevBorderMaskW_ = 0;
+    prevBorderMaskH_ = 0;
+    hasPrevBorderMask_ = false;
     prevTemporalUniversal_ = false;
     liveMouseActive_.store(false, std::memory_order_release);
     hostFgActive_.store(false, std::memory_order_release);
@@ -235,6 +242,7 @@ void FrameWarpEngine::onSwapChainResize()
     retireResource(noWarpMaskTex_, 0u);
     retireResource(characterMaskTex_, 0u);
     retireResource(prevBackbuffer_, 0u);
+    retirePrevBorderMaskTexture();
     retireResource(temporalHudConf_[0], 0u);
     retireResource(temporalHudConf_[1], 0u);
     retireResource(edgeBlurTex_, 0u);
@@ -267,6 +275,8 @@ void FrameWarpEngine::onSwapChainResize()
     prevBackbufferFrameId_ = 0;
     hasPrevBackbufferFrameId_ = false;
     prevBorderCam_ = CameraConstants {};
+    prevBorderFrameId_ = 0;
+    prevBorderUniversal_ = false;
     hasPrevBorderCam_ = false;
     temporalHud_.reset();
     edgeBlurW_ = 0;
@@ -1663,6 +1673,10 @@ bool FrameWarpEngine::onBeforePresent(ID3D12CommandQueue* queue, ID3D12Resource*
     {
         pauseDrawAhead();
         reversalScaleEma_ = 1.0f;
+        hasPrevBorderCam_ = false;
+        hasPrevBorderMask_ = false;
+        prevBorderMaskW_ = 0u;
+        prevBorderMaskH_ = 0u;
         recordWarpSkip(presentStatus_, reason, bucket);
         releaseLiveRefsAndReserved(false, 0ull, false, false, -1, -1);
         return false;
@@ -2986,6 +3000,133 @@ bool FrameWarpEngine::onBeforePresent(ID3D12CommandQueue* queue, ID3D12Resource*
     CameraConstants borderTargetCam = targetCam;
     borderTargetCam.viewToClip = targetProj;
 
+    const bool allowTemporalBorder = (activeLatchMode != LateLatchMode::QueueWait) && presentConfig_.edgeBlur &&
+                                     presentConfig_.edgeBlurStrength > 0.01f && temporalBorderPso_ &&
+                                     temporalBorderRootSig_ && auxHeap_ && slot.temporalBorderCbBuf &&
+                                     slot.temporalBorderCbMap;
+    const bool wantBorderHistory = allowTemporalBorder && steady1xForMask && !useMirrorPad;
+
+    bool saveHudlessPrevCopy = false;
+    bool saveBorderPrevSwap = false;
+    if (wantBorderHistory && !updatePrevBackbuffer)
+    {
+        if (useHudPairThisFrame && usedHudlessSlot >= 0 && usedHudlessSlot < static_cast<int>(kSnapshotSlots))
+        {
+            const HudlessSnapshot& hl = hudlessRing_[usedHudlessSlot];
+            const DXGI_FORMAT hlReadableFmt = d3d12::makeReadableColorFormat(static_cast<DXGI_FORMAT>(hl.format));
+            const DXGI_FORMAT bbReadableFmt = d3d12::makeReadableColorFormat(static_cast<DXGI_FORMAT>(bbDesc.Format));
+            if (hl.tex && hl.width == width && hl.height == height && hlReadableFmt == bbReadableFmt &&
+                ensurePrevBackbufferTexture(width, height, static_cast<uint32_t>(bbDesc.Format)))
+            {
+                saveHudlessPrevCopy = true;
+            }
+        }
+        else if (!useHudPairThisFrame &&
+                 ensurePrevBackbufferTexture(width, height, static_cast<uint32_t>(bbDesc.Format)))
+        {
+            saveBorderPrevSwap = true;
+        }
+    }
+
+    const bool doPingPongSwap = (updatePrevBackbuffer || saveBorderPrevSwap) && prevBackbuffer_ != nullptr;
+    const bool willSavePrevBorder = (doPingPongSwap || saveHudlessPrevCopy) && prevBackbuffer_ != nullptr;
+
+    ID3D12Resource* srcPrevMaskRes = nullptr;
+    uint32_t srcPrevMaskAllocW = 0u;
+    uint32_t srcPrevMaskAllocH = 0u;
+    bool swapPrevMaskFromGun = false;
+    bool swapPrevMaskFromChar = false;
+    bool copyPrevMask = false;
+    if (willSavePrevBorder && allowTemporalBorder && !useMirrorPad && noWarpMaskForEval != nullptr && maskW > 0u &&
+        maskH > 0u)
+    {
+        if (noWarpMaskForEval == noWarpMaskTex_ && maskTexWidth_ > 0u && maskTexHeight_ > 0u)
+        {
+            srcPrevMaskRes = noWarpMaskTex_;
+            srcPrevMaskAllocW = maskTexWidth_;
+            srcPrevMaskAllocH = maskTexHeight_;
+            if (prevNoWarpMaskTex_ && prevNoWarpMaskAllocW_ == srcPrevMaskAllocW &&
+                prevNoWarpMaskAllocH_ == srcPrevMaskAllocH)
+            {
+                swapPrevMaskFromGun = true;
+            }
+        }
+        else if (noWarpMaskForEval == characterMaskTex_ && charMaskW_ > 0u && charMaskH_ > 0u)
+        {
+            srcPrevMaskRes = characterMaskTex_;
+            srcPrevMaskAllocW = charMaskW_;
+            srcPrevMaskAllocH = charMaskH_;
+            if (prevNoWarpMaskTex_ && prevNoWarpMaskAllocW_ == srcPrevMaskAllocW &&
+                prevNoWarpMaskAllocH_ == srcPrevMaskAllocH)
+            {
+                swapPrevMaskFromChar = true;
+            }
+        }
+        if (srcPrevMaskRes && !swapPrevMaskFromGun && !swapPrevMaskFromChar)
+        {
+            if (ensurePrevNoWarpMaskTexture(srcPrevMaskAllocW, srcPrevMaskAllocH))
+                copyPrevMask = true;
+        }
+    }
+
+    const auto commitPrevBorderHistory = [&]()
+    {
+        if (doPingPongSwap)
+        {
+            std::swap(colourCopy_, prevBackbuffer_);
+            if (updatePrevBackbuffer)
+            {
+                temporalHudPing_ = nextTemporalPing;
+                prevBackbufferFrameId_ = targetFrameId;
+                hasPrevBackbufferFrameId_ = true;
+            }
+        }
+        else if (saveHudlessPrevCopy)
+        {
+            hasPrevBackbufferFrameId_ = false;
+        }
+        if (willSavePrevBorder)
+        {
+            prevBorderCam_ = sourceCam;
+            prevBorderFrameId_ = targetFrameId;
+            prevBorderUniversal_ = useUniversalPath;
+            hasPrevBorderCam_ = true;
+            if (swapPrevMaskFromGun)
+            {
+                std::swap(noWarpMaskTex_, prevNoWarpMaskTex_);
+                prevBorderMaskW_ = maskW;
+                prevBorderMaskH_ = maskH;
+                hasPrevBorderMask_ = true;
+            }
+            else if (swapPrevMaskFromChar)
+            {
+                std::swap(characterMaskTex_, prevNoWarpMaskTex_);
+                prevBorderMaskW_ = maskW;
+                prevBorderMaskH_ = maskH;
+                hasPrevBorderMask_ = true;
+            }
+            else if (copyPrevMask)
+            {
+                prevBorderMaskW_ = maskW;
+                prevBorderMaskH_ = maskH;
+                hasPrevBorderMask_ = true;
+            }
+            else
+            {
+                prevBorderMaskW_ = 0u;
+                prevBorderMaskH_ = 0u;
+                hasPrevBorderMask_ = false;
+            }
+        }
+        else
+        {
+            hasPrevBorderCam_ = false;
+            prevBorderMaskW_ = 0u;
+            prevBorderMaskH_ = 0u;
+            hasPrevBorderMask_ = false;
+        }
+    };
+
     const auto recordStage2OutputAndClose = [&](bool evalOkLocal, bool& outResolvedTs) -> bool
     {
         presentStatus_.lastNgxResult = latewarp_.lastResult();
@@ -2995,13 +3136,14 @@ bool FrameWarpEngine::onBeforePresent(ID3D12CommandQueue* queue, ID3D12Resource*
         d3d12::BarrierBatch<8> postCopyBarriers;
         if (evalOkLocal)
         {
-            const bool temporalBorderHasPrev = hasPrevBorderCam_ && hasPrevBackbufferFrameId_ &&
-                                               prevBackbuffer_ != nullptr && !useHudPairThisFrame && steady1xForMask &&
-                                               targetFrameId >= prevBackbufferFrameId_ &&
-                                               (targetFrameId - prevBackbufferFrameId_) <=
-                                                   (useUniversalPath ? 1u : TemporalHudTracker::kMaxFrameGap) &&
-                                               (useUniversalPath == prevTemporalUniversal_);
-            const bool allowTemporalBorder = (activeLatchMode != LateLatchMode::QueueWait) && !useHudPairThisFrame;
+            const bool temporalBorderHasPrev =
+                hasPrevBorderCam_ && prevBackbuffer_ != nullptr && steady1xForMask &&
+                targetFrameId >= prevBorderFrameId_ &&
+                (targetFrameId - prevBorderFrameId_) <= (useUniversalPath ? 1u : TemporalHudTracker::kMaxFrameGap) &&
+                (useUniversalPath == prevBorderUniversal_);
+            const bool temporalBorderHasPrevMask = temporalBorderHasPrev && hasPrevBorderMask_ &&
+                                                   prevNoWarpMaskTex_ != nullptr && prevBorderMaskW_ > 0u &&
+                                                   prevBorderMaskH_ > 0u;
 
             if (useMirrorPad)
             {
@@ -3042,8 +3184,9 @@ bool FrameWarpEngine::onBeforePresent(ID3D12CommandQueue* queue, ID3D12Resource*
                      dispatchTemporalBorderPass(
                          presentSlotIdx, backbuffer, width, height, static_cast<uint32_t>(bbDesc.Format),
                          static_cast<uint32_t>(bbComparableFmt), depthInverted, sourceCam, borderTargetCam,
-                         temporalBorderHasPrev ? &prevBorderCam_ : nullptr, temporalBorderHasPrev, false,
-                         noWarpMaskForEval, maskW, maskH, depthTex, depthSrvFmt, nextUiMaskInSrvState))
+                         temporalBorderHasPrev ? &prevBorderCam_ : nullptr, temporalBorderHasPrev,
+                         temporalBorderHasPrevMask, prevBorderMaskW_, prevBorderMaskH_, noWarpMaskForEval, maskW, maskH,
+                         depthTex, depthSrvFmt, nextUiMaskInSrvState))
             {
                 presentStatus_.edgeBlurActive = true;
             }
@@ -3081,6 +3224,50 @@ bool FrameWarpEngine::onBeforePresent(ID3D12CommandQueue* queue, ID3D12Resource*
             postCopyBarriers.transition(cmdList_, depthTex, D3D12_RESOURCE_STATE_NON_PIXEL_SHADER_RESOURCE,
                                         depthOrigState);
 
+        // Save HUD-less scenery (format-checked) and/or non-swappable mask history after Stage 2 reads.
+        const bool doHudlessCopyLocal = evalOkLocal && saveHudlessPrevCopy && prevBackbuffer_ != nullptr &&
+                                        usedHudlessSlot >= 0 && usedHudlessSlot < static_cast<int>(kSnapshotSlots) &&
+                                        hudlessRing_[usedHudlessSlot].tex != nullptr;
+        const bool doMaskCopyLocal =
+            evalOkLocal && copyPrevMask && srcPrevMaskRes != nullptr && prevNoWarpMaskTex_ != nullptr;
+        if (doHudlessCopyLocal || doMaskCopyLocal)
+        {
+            d3d12::BarrierBatch<4> preSaveBarriers;
+            if (doHudlessCopyLocal)
+            {
+                preSaveBarriers.transition(cmdList_, prevBackbuffer_, D3D12_RESOURCE_STATE_NON_PIXEL_SHADER_RESOURCE,
+                                           D3D12_RESOURCE_STATE_COPY_DEST);
+                preSaveBarriers.transition(cmdList_, hudlessRing_[usedHudlessSlot].tex,
+                                           D3D12_RESOURCE_STATE_NON_PIXEL_SHADER_RESOURCE,
+                                           D3D12_RESOURCE_STATE_COPY_SOURCE);
+            }
+            if (doMaskCopyLocal)
+            {
+                preSaveBarriers.transition(cmdList_, prevNoWarpMaskTex_, D3D12_RESOURCE_STATE_NON_PIXEL_SHADER_RESOURCE,
+                                           D3D12_RESOURCE_STATE_COPY_DEST);
+                preSaveBarriers.transition(cmdList_, srcPrevMaskRes, D3D12_RESOURCE_STATE_NON_PIXEL_SHADER_RESOURCE,
+                                           D3D12_RESOURCE_STATE_COPY_SOURCE);
+            }
+            preSaveBarriers.flush(cmdList_);
+            if (doHudlessCopyLocal)
+            {
+                cmdList_->CopyResource(prevBackbuffer_, hudlessRing_[usedHudlessSlot].tex);
+                postCopyBarriers.transition(cmdList_, hudlessRing_[usedHudlessSlot].tex,
+                                            D3D12_RESOURCE_STATE_COPY_SOURCE,
+                                            D3D12_RESOURCE_STATE_NON_PIXEL_SHADER_RESOURCE);
+                postCopyBarriers.transition(cmdList_, prevBackbuffer_, D3D12_RESOURCE_STATE_COPY_DEST,
+                                            D3D12_RESOURCE_STATE_NON_PIXEL_SHADER_RESOURCE);
+            }
+            if (doMaskCopyLocal)
+            {
+                cmdList_->CopyResource(prevNoWarpMaskTex_, srcPrevMaskRes);
+                postCopyBarriers.transition(cmdList_, srcPrevMaskRes, D3D12_RESOURCE_STATE_COPY_SOURCE,
+                                            D3D12_RESOURCE_STATE_NON_PIXEL_SHADER_RESOURCE);
+                postCopyBarriers.transition(cmdList_, prevNoWarpMaskTex_, D3D12_RESOURCE_STATE_COPY_DEST,
+                                            D3D12_RESOURCE_STATE_NON_PIXEL_SHADER_RESOURCE);
+            }
+        }
+
         outResolvedTs = canQueryTimestamps && wroteStartTimestamp && evalOkLocal;
         if (outResolvedTs)
         {
@@ -3089,8 +3276,7 @@ bool FrameWarpEngine::onBeforePresent(ID3D12CommandQueue* queue, ID3D12Resource*
                                        static_cast<UINT64>(tsBase) * sizeof(uint64_t));
         }
 
-        const bool doPingPongSwapLocal = updatePrevBackbuffer && prevBackbuffer_ != nullptr;
-        if (doPingPongSwapLocal)
+        if (doPingPongSwap)
         {
             postCopyBarriers.transition(cmdList_, prevBackbuffer_, D3D12_RESOURCE_STATE_NON_PIXEL_SHADER_RESOURCE,
                                         D3D12_RESOURCE_STATE_COPY_DEST);
@@ -3138,7 +3324,6 @@ bool FrameWarpEngine::onBeforePresent(ID3D12CommandQueue* queue, ID3D12Resource*
 
     bool evalOk = false;
     bool resolvedTimestamps = false;
-    const bool doPingPongSwap = updatePrevBackbuffer && prevBackbuffer_ != nullptr;
     uint64_t nextFence = fenceValue_.load(std::memory_order_relaxed) + 1ull;
     uint64_t submitDoneUs = 0ull;
     uint64_t recordedCpuLatchUs = 0ull;
@@ -3184,19 +3369,7 @@ bool FrameWarpEngine::onBeforePresent(ID3D12CommandQueue* queue, ID3D12Resource*
         }
 
         uiMaskInSrvState_ = nextUiMaskInSrvState;
-        if (doPingPongSwap)
-        {
-            std::swap(colourCopy_, prevBackbuffer_);
-            temporalHudPing_ = nextTemporalPing;
-            prevBackbufferFrameId_ = targetFrameId;
-            hasPrevBackbufferFrameId_ = true;
-            prevBorderCam_ = sourceCam;
-            hasPrevBorderCam_ = true;
-        }
-        else
-        {
-            hasPrevBorderCam_ = false;
-        }
+        commitPrevBorderHistory();
 
         const uint64_t latchSeq = ++nextLatchSeq_;
         latchJob.latchSeq = latchSeq;
@@ -3368,19 +3541,7 @@ bool FrameWarpEngine::onBeforePresent(ID3D12CommandQueue* queue, ID3D12Resource*
         }
 
         uiMaskInSrvState_ = nextUiMaskInSrvState;
-        if (doPingPongSwap)
-        {
-            std::swap(colourCopy_, prevBackbuffer_);
-            temporalHudPing_ = nextTemporalPing;
-            prevBackbufferFrameId_ = targetFrameId;
-            hasPrevBackbufferFrameId_ = true;
-            prevBorderCam_ = sourceCam;
-            hasPrevBorderCam_ = true;
-        }
-        else
-        {
-            hasPrevBorderCam_ = false;
-        }
+        commitPrevBorderHistory();
 
         ID3D12CommandList* warpLists[] = { cmdListWarp_ };
         queue->ExecuteCommandLists(1, warpLists);
@@ -3415,19 +3576,7 @@ bool FrameWarpEngine::onBeforePresent(ID3D12CommandQueue* queue, ID3D12Resource*
         }
 
         uiMaskInSrvState_ = nextUiMaskInSrvState;
-        if (doPingPongSwap)
-        {
-            std::swap(colourCopy_, prevBackbuffer_);
-            temporalHudPing_ = nextTemporalPing;
-            prevBackbufferFrameId_ = targetFrameId;
-            hasPrevBackbufferFrameId_ = true;
-            prevBorderCam_ = sourceCam;
-            hasPrevBorderCam_ = true;
-        }
-        else
-        {
-            hasPrevBorderCam_ = false;
-        }
+        commitPrevBorderHistory();
 
         ID3D12CommandList* lists[] = { cmdList_ };
         queue->ExecuteCommandLists(1, lists);
@@ -3452,6 +3601,10 @@ bool FrameWarpEngine::onBeforePresent(ID3D12CommandQueue* queue, ID3D12Resource*
     {
         pauseDrawAhead();
         reversalScaleEma_ = 1.0f;
+        hasPrevBorderCam_ = false;
+        hasPrevBorderMask_ = false;
+        prevBorderMaskW_ = 0u;
+        prevBorderMaskH_ = 0u;
         recordWarpSkip(presentStatus_, WarpPauseReason::NgxUnavailable, WarpSkipBucket::Other);
         releaseLiveRefsAndReserved(true, nextFence, didDepthExtract, submitMvProbe, usedHudlessSlot, usedCharMvSlot);
         return false;
