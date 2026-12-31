@@ -772,6 +772,59 @@ bool testRingCapacityAndEvictedMinSeqTotalsAt()
     return true;
 }
 
+bool testBurstTimestampInterpolationAndPollingSnap()
+{
+    // Polling interval snapping across 125 Hz -> 8 kHz.
+    if (MouseDeltaRing::snapPollingIntervalUs(120ull) != 125ull ||
+        MouseDeltaRing::snapPollingIntervalUs(240ull) != 250ull ||
+        MouseDeltaRing::snapPollingIntervalUs(490ull) != 500ull ||
+        MouseDeltaRing::snapPollingIntervalUs(980ull) != 1000ull ||
+        MouseDeltaRing::snapPollingIntervalUs(2050ull) != 2000ull ||
+        MouseDeltaRing::snapPollingIntervalUs(4100ull) != 4000ull ||
+        MouseDeltaRing::snapPollingIntervalUs(7900ull) != 8000ull)
+    {
+        std::fprintf(stderr, "snapPollingIntervalUs failed\n");
+        return false;
+    }
+
+    // 8 kHz burst of 4 packets ending at t = 100000 us -> [99625, 99750, 99875, 100000].
+    uint64_t ts8k[4] {};
+    MouseDeltaRing::interpolateBurstTimestamps(100000ull, 4u, 125ull, ts8k);
+    if (ts8k[0] != 99625ull || ts8k[1] != 99750ull || ts8k[2] != 99875ull || ts8k[3] != 100000ull)
+    {
+        std::fprintf(stderr, "8 kHz burst interpolation mismatch\n");
+        return false;
+    }
+
+    // 4 kHz burst of 3 packets ending at t = 50000 us -> [49500, 49750, 50000].
+    uint64_t ts4k[3] {};
+    MouseDeltaRing::interpolateBurstTimestamps(50000ull, 3u, 250ull, ts4k);
+    if (ts4k[0] != 49500ull || ts4k[1] != 49750ull || ts4k[2] != 50000ull)
+    {
+        std::fprintf(stderr, "4 kHz burst interpolation mismatch\n");
+        return false;
+    }
+
+    // 1 kHz burst of 3 packets ending at t = 20000 us -> [18000, 19000, 20000].
+    uint64_t ts1k[3] {};
+    MouseDeltaRing::interpolateBurstTimestamps(20000ull, 3u, 1000ull, ts1k);
+    if (ts1k[0] != 18000ull || ts1k[1] != 19000ull || ts1k[2] != 20000ull)
+    {
+        std::fprintf(stderr, "1 kHz burst interpolation mismatch\n");
+        return false;
+    }
+
+    // Underflow safety near t = 0.
+    uint64_t tsZero[3] {};
+    MouseDeltaRing::interpolateBurstTimestamps(500ull, 3u, 1000ull, tsZero);
+    if (tsZero[0] != 0ull || tsZero[1] != 0ull || tsZero[2] != 500ull)
+    {
+        std::fprintf(stderr, "burst interpolation underflow safety failed\n");
+        return false;
+    }
+    return true;
+}
+
 } // namespace
 
 int main()
@@ -801,6 +854,8 @@ int main()
     if (!testRawMouseInputLifecycle())
         return 1;
     if (!testRingCapacityAndEvictedMinSeqTotalsAt())
+        return 1;
+    if (!testBurstTimestampInterpolationAndPollingSnap())
         return 1;
     std::printf("test_raw_input: all tests passed\n");
     return 0;
