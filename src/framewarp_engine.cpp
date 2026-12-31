@@ -168,8 +168,6 @@ void FrameWarpEngine::shutdown()
     taggedDepthPersistent_ = false;
     taggedDepthLiveUsable_ = false;
     taggedHudless_ = nullptr;
-    taggedHudlessW_ = 0;
-    taggedHudlessH_ = 0;
     taggedHudlessState_ = kUnknownResourceState;
     taggedHudlessLifecycle_ = 0;
     taggedHudlessFrameId_ = 0;
@@ -212,6 +210,7 @@ void FrameWarpEngine::shutdown()
     prevTemporalUniversal_ = false;
     liveMouseActive_.store(false, std::memory_order_release);
     hostFgActive_.store(false, std::memory_order_release);
+    backbufferHasSrvUsage_.store(false, std::memory_order_release);
     swapChainColorSpace_.store(kUnspecifiedColorSpace, std::memory_order_release);
     turnLatencyEmaMs_ = 0.0f;
     nativeLatencyEmaMs_ = 0.0f;
@@ -236,6 +235,11 @@ void FrameWarpEngine::setHostFrameGenActive(bool active) { hostFgActive_.store(a
 void FrameWarpEngine::setSwapChainColorSpace(uint32_t dxgiColorSpace)
 {
     swapChainColorSpace_.store(dxgiColorSpace, std::memory_order_release);
+}
+
+void FrameWarpEngine::setBackbufferHasShaderResourceUsage(bool hasSrvUsage)
+{
+    backbufferHasSrvUsage_.store(hasSrvUsage, std::memory_order_release);
 }
 
 void FrameWarpEngine::onSwapChainResize()
@@ -1175,8 +1179,6 @@ void FrameWarpEngine::onStreamlineResources(const StreamlineResourceTag& tag, ID
                                   hasLatestCam, latest.frameId, latestHudlessSnapshotted);
 
         setTaggedResource(taggedHudless_, hudless);
-        taggedHudlessW_ = 0u;
-        taggedHudlessH_ = 0u;
         taggedHudlessState_ = tag.hudlessState;
         taggedHudlessLifecycle_ = tag.hudlessLifecycle;
         taggedHudlessPersistent_ = hudlessRes.markPersistent;
@@ -1865,6 +1867,9 @@ bool FrameWarpEngine::onBeforePresentEx(ID3D12CommandQueue* queue, ID3D12Resourc
     uint32_t prevDepthSubW = 0u;
     uint32_t prevDepthSubH = 0u;
     bool prevDepthReady = false;
+    CameraConstants reprojPrevCam {};
+    CameraConstants reprojCurCam {};
+    bool hasReprojCamPair = false;
     bool nativeUiAlphaValid = false;
     bool nativeUiAlphaPremul = false;
     ID3D12Resource* nativeUiAlphaTex = nullptr;
@@ -2307,22 +2312,36 @@ bool FrameWarpEngine::onBeforePresentEx(ID3D12CommandQueue* queue, ID3D12Resourc
             taggedHudlessPending_ = false;
         }
 
-        if (fgPhase.isGenerated && depthSlot >= 0)
+        if (fgPhase.isGenerated)
         {
-            const uint32_t prevDepthTargetFid =
-                (explicitPrevFrameId != 0u) ? explicitPrevFrameId : ((targetFrameId > 0u) ? (targetFrameId - 1u) : 0u);
-            if (prevDepthTargetFid != 0u)
+            bool gotPair = false;
+            if (explicitPrevFrameId != 0u && explicitCurFrameId != 0u)
             {
-                const uint32_t prevSlotIdx = prevDepthTargetFid % kSnapshotSlots;
-                const DepthSnapshot& pd = depthSnapshotAt(static_cast<int>(prevSlotIdx), depthFromUpscaler);
-                if (pd.valid && pd.tex && pd.frameId == prevDepthTargetFid && (!pd.needsExtract || pd.extracted))
+                bool prevExact = false;
+                bool curExact = false;
+                gotPair = cameraTracker_.findCamera(explicitPrevFrameId, reprojPrevCam, &prevExact) &&
+                          cameraTracker_.findCamera(explicitCurFrameId, reprojCurCam, &curExact) && prevExact &&
+                          curExact;
+            }
+            if (!gotPair)
+                gotPair = cameraTracker_.findCameraPair(targetFrameId, reprojPrevCam, reprojCurCam);
+            if (gotPair)
+            {
+                hasReprojCamPair = true;
+                if (depthSlot >= 0 && reprojPrevCam.frameId != 0u)
                 {
-                    prevDepthSlot = static_cast<int>(prevSlotIdx);
-                    prevDepthTex = pd.tex;
-                    prevDepthSrvFmt = pd.format;
-                    prevDepthSubW = (pd.depthW > 0u && pd.depthW <= pd.width) ? pd.depthW : pd.width;
-                    prevDepthSubH = (pd.depthH > 0u && pd.depthH <= pd.height) ? pd.depthH : pd.height;
-                    prevDepthReady = true;
+                    // Bind prevDepth strictly to the matched camera pair's prevFrameId (never an evicted token).
+                    const uint32_t prevSlotIdx = reprojPrevCam.frameId % kSnapshotSlots;
+                    const DepthSnapshot& pd = depthSnapshotAt(static_cast<int>(prevSlotIdx), depthFromUpscaler);
+                    if (pd.valid && pd.tex && pd.frameId == reprojPrevCam.frameId && (!pd.needsExtract || pd.extracted))
+                    {
+                        prevDepthSlot = static_cast<int>(prevSlotIdx);
+                        prevDepthTex = pd.tex;
+                        prevDepthSrvFmt = pd.format;
+                        prevDepthSubW = (pd.depthW > 0u && pd.depthW <= pd.width) ? pd.depthW : pd.width;
+                        prevDepthSubH = (pd.depthH > 0u && pd.depthH <= pd.height) ? pd.depthH : pd.height;
+                        prevDepthReady = true;
+                    }
                 }
             }
         }
@@ -2459,22 +2478,9 @@ bool FrameWarpEngine::onBeforePresentEx(ID3D12CommandQueue* queue, ID3D12Resourc
 
     const CameraConstants anchorCam = renderedCam;
     CameraConstants sourceCam = renderedCam;
-    CameraConstants reprojPrevCam {};
-    CameraConstants reprojCurCam {};
-    bool hasReprojCamPair = false;
     if (fgPhase.isGenerated)
     {
-        bool gotPair = false;
-        if (explicitPrevFrameId != 0u && explicitCurFrameId != 0u)
-        {
-            bool prevExact = false;
-            bool curExact = false;
-            gotPair = cameraTracker_.findCamera(explicitPrevFrameId, reprojPrevCam, &prevExact) &&
-                      cameraTracker_.findCamera(explicitCurFrameId, reprojCurCam, &curExact) && prevExact && curExact;
-        }
-        if (!gotPair)
-            gotPair = cameraTracker_.findCameraPair(targetFrameId, reprojPrevCam, reprojCurCam);
-        if (!gotPair)
+        if (!hasReprojCamPair)
             return skipAndPause(WarpPauseReason::NoCameraConstants, WarpSkipBucket::Camera);
 
         const float fwdDot =
@@ -2483,7 +2489,6 @@ bool FrameWarpEngine::onBeforePresentEx(ID3D12CommandQueue* queue, ID3D12Resourc
             return skipAndPause(WarpPauseReason::NoCameraConstants, WarpSkipBucket::Camera);
 
         sourceCam = interpolateCamera(reprojPrevCam, reprojCurCam, fgPhase.phaseT);
-        hasReprojCamPair = true;
     }
 
     // Determine anchor mouse totals and floored target mouse totals.
@@ -3025,11 +3030,33 @@ bool FrameWarpEngine::onBeforePresentEx(ID3D12CommandQueue* queue, ID3D12Resourc
 
     bool nextUiMaskInSrvState = uiMaskInSrvState_;
 
-    // Copy rendered backbuffer into colourCopy_ for Latewarp SRV input.
-    d3d12::pushTransition(cmdList_, backbuffer, D3D12_RESOURCE_STATE_PRESENT, D3D12_RESOURCE_STATE_COPY_SOURCE);
-    cmdList_->CopyResource(colourCopy_, backbuffer);
-    d3d12::pushTransition(cmdList_, colourCopy_, D3D12_RESOURCE_STATE_COPY_DEST,
-                          D3D12_RESOURCE_STATE_NON_PIXEL_SHADER_RESOURCE);
+    // Opt-in direct swapchain backbuffer SRV fast path (requires DXGI_USAGE_SHADER_INPUT from host).
+    // Skips full-screen backbuffer -> colourCopy_ copy when HUD, border-history, mirror-pad, and host-FG are inactive.
+    const bool steady1xPre = !hostFgActive && !fgPhase.isGenerated && fgPhase.multiplier == 1u && fgPhase.isSteady;
+    const bool mayNeedColourCopy =
+        presentConfig_.autoStaticHud || (!meta.forceDisableUiHud && presentConfig_.useHudless) ||
+        (!meta.forceDisableUiHud && nativeUiAlphaValid) || expectMirrorPad || hostFgActive ||
+        (presentConfig_.edgeBlur && presentConfig_.edgeBlurStrength > 0.01f &&
+         activeLatchMode != LateLatchMode::QueueWait && temporalBorderPso_ && temporalBorderRootSig_ && auxHeap_ &&
+         slot.temporalBorderCbBuf && slot.temporalBorderCbMap && steady1xPre);
+    const bool useDirectBackbufferSrv = backbufferHasSrvUsage_.load(std::memory_order_acquire) && !mayNeedColourCopy &&
+                                        (bbDesc.Flags & D3D12_RESOURCE_FLAG_DENY_SHADER_RESOURCE) == 0u &&
+                                        d3d12::makeReadableColorFormat(bbDesc.Format) != DXGI_FORMAT_UNKNOWN;
+
+    ID3D12Resource* colourForWarp = useDirectBackbufferSrv ? backbuffer : colourCopy_;
+    if (useDirectBackbufferSrv)
+    {
+        d3d12::pushTransition(cmdList_, backbuffer, D3D12_RESOURCE_STATE_PRESENT,
+                              D3D12_RESOURCE_STATE_NON_PIXEL_SHADER_RESOURCE);
+    }
+    else
+    {
+        // Copy rendered backbuffer into colourCopy_ for Latewarp SRV input.
+        d3d12::pushTransition(cmdList_, backbuffer, D3D12_RESOURCE_STATE_PRESENT, D3D12_RESOURCE_STATE_COPY_SOURCE);
+        cmdList_->CopyResource(colourCopy_, backbuffer);
+        d3d12::pushTransition(cmdList_, colourCopy_, D3D12_RESOURCE_STATE_COPY_DEST,
+                              D3D12_RESOURCE_STATE_NON_PIXEL_SHADER_RESOURCE);
+    }
 
     // Transition live depth to NON_PIXEL_SHADER_RESOURCE once before aux passes and Latewarp so
     // gun mask, 3P character mask, mirror pad, and Latewarp all read it safely.
@@ -3044,7 +3071,6 @@ bool FrameWarpEngine::onBeforePresentEx(ID3D12CommandQueue* queue, ID3D12Resourc
         d3d12::resolveDepthInverted(sourceCam.depthInverted, presentConfig_.depthInvertedOverride);
 
     // HUD separation: prefer Streamline native UIColorAlpha when available, else linear HUD matting / hud_diff_cs.
-    ID3D12Resource* colourForWarp = colourCopy_;
     int usedHudlessSlot = -1;
     bool useNativeUiAlpha = false;
     bool useNativePremulUi = false;
@@ -3341,7 +3367,7 @@ bool FrameWarpEngine::onBeforePresentEx(ID3D12CommandQueue* queue, ID3D12Resourc
                                      presentConfig_.edgeBlurStrength > 0.01f && temporalBorderPso_ &&
                                      temporalBorderRootSig_ && auxHeap_ && slot.temporalBorderCbBuf &&
                                      slot.temporalBorderCbMap;
-    const bool wantBorderHistory = allowTemporalBorder && steady1xForMask && !useMirrorPad;
+    const bool wantBorderHistory = allowTemporalBorder && steady1xForMask && !useMirrorPad && !useDirectBackbufferSrv;
 
     bool saveHudlessPrevCopy = false;
     bool saveBorderPrevSwap = false;
@@ -3478,6 +3504,16 @@ bool FrameWarpEngine::onBeforePresentEx(ID3D12CommandQueue* queue, ID3D12Resourc
         presentStatus_.statusText = latewarp_.status();
 
         d3d12::BarrierBatch<8> postCopyBarriers;
+        D3D12_RESOURCE_STATES bbCurState =
+            useDirectBackbufferSrv ? D3D12_RESOURCE_STATE_NON_PIXEL_SHADER_RESOURCE : D3D12_RESOURCE_STATE_COPY_SOURCE;
+        const auto ensureBackbufferCopySource = [&]()
+        {
+            if (bbCurState != D3D12_RESOURCE_STATE_COPY_SOURCE)
+            {
+                d3d12::pushTransition(cmdList_, backbuffer, bbCurState, D3D12_RESOURCE_STATE_COPY_SOURCE);
+                bbCurState = D3D12_RESOURCE_STATE_COPY_SOURCE;
+            }
+        };
         if (evalOkLocal)
         {
             const bool temporalBorderHasPrev =
@@ -3489,13 +3525,13 @@ bool FrameWarpEngine::onBeforePresentEx(ID3D12CommandQueue* queue, ID3D12Resourc
                                                    prevNoWarpMaskTex_ != nullptr && prevBorderMaskW_ > 0u &&
                                                    prevBorderMaskH_ > 0u;
 
+            bool wroteBackbuffer = false;
             if (useMirrorPad)
             {
                 d3d12::BarrierBatch<4> preCopyBarriers;
                 preCopyBarriers.transition(cmdList_, paddedOutputTex_, D3D12_RESOURCE_STATE_UNORDERED_ACCESS,
                                            D3D12_RESOURCE_STATE_COPY_SOURCE);
-                preCopyBarriers.transition(cmdList_, backbuffer, D3D12_RESOURCE_STATE_COPY_SOURCE,
-                                           D3D12_RESOURCE_STATE_COPY_DEST);
+                preCopyBarriers.transition(cmdList_, backbuffer, bbCurState, D3D12_RESOURCE_STATE_COPY_DEST);
                 preCopyBarriers.flush(cmdList_);
 
                 D3D12_TEXTURE_COPY_LOCATION dstLoc {};
@@ -3523,31 +3559,41 @@ bool FrameWarpEngine::onBeforePresentEx(ID3D12CommandQueue* queue, ID3D12Resourc
                                             D3D12_RESOURCE_STATE_UNORDERED_ACCESS);
                 presentStatus_.edgeBlurActive = false;
                 presentStatus_.mirrorEdgePadActive = true;
+                wroteBackbuffer = true;
             }
-            else if (allowTemporalBorder &&
-                     dispatchTemporalBorderPass(
-                         presentSlotIdx, backbuffer, width, height, static_cast<uint32_t>(bbDesc.Format),
-                         static_cast<uint32_t>(bbComparableFmt), depthInverted, sourceCam, borderTargetCam,
-                         temporalBorderHasPrev ? &prevBorderCam_ : nullptr, temporalBorderHasPrev,
-                         temporalBorderHasPrevMask, prevBorderMaskW_, prevBorderMaskH_, noWarpMaskForEval, maskW, maskH,
-                         depthTexForWarp, depthSrvFmtForWarp, nextUiMaskInSrvState))
+            if (!wroteBackbuffer && allowTemporalBorder)
             {
-                presentStatus_.edgeBlurActive = true;
+                ensureBackbufferCopySource();
+                if (dispatchTemporalBorderPass(
+                        presentSlotIdx, backbuffer, width, height, static_cast<uint32_t>(bbDesc.Format),
+                        static_cast<uint32_t>(bbComparableFmt), depthInverted, sourceCam, borderTargetCam,
+                        temporalBorderHasPrev ? &prevBorderCam_ : nullptr, temporalBorderHasPrev,
+                        temporalBorderHasPrevMask, prevBorderMaskW_, prevBorderMaskH_, noWarpMaskForEval, maskW, maskH,
+                        depthTexForWarp, depthSrvFmtForWarp, nextUiMaskInSrvState))
+                {
+                    presentStatus_.edgeBlurActive = true;
+                    wroteBackbuffer = true;
+                }
             }
-            else if (dispatchEdgeBlurPass(presentSlotIdx, backbuffer, width, height,
-                                          static_cast<uint32_t>(bbDesc.Format), static_cast<uint32_t>(bbComparableFmt),
-                                          depthInverted, useHudPairThisFrame, nextUiMaskInSrvState, noWarpMaskForEval,
-                                          maskW, maskH))
+            if (!wroteBackbuffer && presentConfig_.edgeBlur && presentConfig_.edgeBlurStrength > 0.01f &&
+                edgeBlurPso_ && edgeBlurRootSig_ && auxHeap_)
             {
-                presentStatus_.edgeBlurActive = true;
+                ensureBackbufferCopySource();
+                if (dispatchEdgeBlurPass(presentSlotIdx, backbuffer, width, height,
+                                         static_cast<uint32_t>(bbDesc.Format), static_cast<uint32_t>(bbComparableFmt),
+                                         depthInverted, useHudPairThisFrame, nextUiMaskInSrvState, noWarpMaskForEval,
+                                         maskW, maskH))
+                {
+                    presentStatus_.edgeBlurActive = true;
+                    wroteBackbuffer = true;
+                }
             }
-            else
+            if (!wroteBackbuffer)
             {
                 d3d12::BarrierBatch<4> preCopyBarriers;
                 preCopyBarriers.transition(cmdList_, outputTex_, D3D12_RESOURCE_STATE_UNORDERED_ACCESS,
                                            D3D12_RESOURCE_STATE_COPY_SOURCE);
-                preCopyBarriers.transition(cmdList_, backbuffer, D3D12_RESOURCE_STATE_COPY_SOURCE,
-                                           D3D12_RESOURCE_STATE_COPY_DEST);
+                preCopyBarriers.transition(cmdList_, backbuffer, bbCurState, D3D12_RESOURCE_STATE_COPY_DEST);
                 preCopyBarriers.flush(cmdList_);
                 cmdList_->CopyResource(backbuffer, outputTex_);
                 postCopyBarriers.transition(cmdList_, backbuffer, D3D12_RESOURCE_STATE_COPY_DEST,
@@ -3559,8 +3605,7 @@ bool FrameWarpEngine::onBeforePresentEx(ID3D12CommandQueue* queue, ID3D12Resourc
         }
         else
         {
-            postCopyBarriers.transition(cmdList_, backbuffer, D3D12_RESOURCE_STATE_COPY_SOURCE,
-                                        D3D12_RESOURCE_STATE_PRESENT);
+            postCopyBarriers.transition(cmdList_, backbuffer, bbCurState, D3D12_RESOURCE_STATE_PRESENT);
         }
 
         // Restore live depth after temporal_border_cs finishes reading t3.
@@ -3624,14 +3669,13 @@ bool FrameWarpEngine::onBeforePresentEx(ID3D12CommandQueue* queue, ID3D12Resourc
         {
             postCopyBarriers.transition(cmdList_, prevBackbuffer_, D3D12_RESOURCE_STATE_NON_PIXEL_SHADER_RESOURCE,
                                         D3D12_RESOURCE_STATE_COPY_DEST);
-            postCopyBarriers.flush(cmdList_);
         }
-        else
+        else if (!useDirectBackbufferSrv)
         {
             postCopyBarriers.transition(cmdList_, colourCopy_, D3D12_RESOURCE_STATE_NON_PIXEL_SHADER_RESOURCE,
                                         D3D12_RESOURCE_STATE_COPY_DEST);
-            postCopyBarriers.flush(cmdList_);
         }
+        postCopyBarriers.flush(cmdList_);
         return SUCCEEDED(cmdList_->Close());
     };
 

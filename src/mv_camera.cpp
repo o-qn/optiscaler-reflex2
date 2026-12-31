@@ -6,6 +6,7 @@
 #include <array>
 #include <cmath>
 #include <cstddef>
+#include <vector>
 
 namespace reflex2
 {
@@ -687,6 +688,417 @@ MvRotationEstimate estimateRotationFromMvGrid(const MvProbeSample samples[64], u
     result.usedSamples = static_cast<uint32_t>(finalInliers);
     result.valid = true;
     return result;
+}
+
+namespace
+{
+
+bool solve6x6(const double a[6][6], const double b[6], double x[6])
+{
+    double aug[6][7] {};
+    for (int r = 0; r < 6; ++r)
+    {
+        for (int c = 0; c < 6; ++c)
+            aug[r][c] = a[r][c];
+        aug[r][6] = b[r];
+    }
+
+    for (int col = 0; col < 6; ++col)
+    {
+        int pivot = col;
+        double maxAbs = std::fabs(aug[col][col]);
+        for (int r = col + 1; r < 6; ++r)
+        {
+            const double cand = std::fabs(aug[r][col]);
+            if (cand > maxAbs)
+            {
+                maxAbs = cand;
+                pivot = r;
+            }
+        }
+        if (maxAbs < 1e-14 || !std::isfinite(maxAbs))
+            return false;
+        if (pivot != col)
+        {
+            for (int c = 0; c < 7; ++c)
+                std::swap(aug[col][c], aug[pivot][c]);
+        }
+        const double invP = 1.0 / aug[col][col];
+        for (int c = 0; c < 7; ++c)
+            aug[col][c] *= invP;
+        for (int r = 0; r < 6; ++r)
+        {
+            if (r == col)
+                continue;
+            const double f = aug[r][col];
+            if (f == 0.0)
+                continue;
+            for (int c = 0; c < 7; ++c)
+                aug[r][c] -= f * aug[col][c];
+        }
+    }
+
+    for (int r = 0; r < 6; ++r)
+    {
+        if (!std::isfinite(aug[r][6]))
+            return false;
+        x[r] = aug[r][6];
+    }
+    return true;
+}
+
+Vec3d mat3dMulT(const Mat3d& r, const Vec3d& v)
+{
+    return { r.m[0][0] * v.x + r.m[1][0] * v.y + r.m[2][0] * v.z, r.m[0][1] * v.x + r.m[1][1] * v.y + r.m[2][1] * v.z,
+             r.m[0][2] * v.x + r.m[1][2] * v.y + r.m[2][2] * v.z };
+}
+
+double linearInvZ(float depth, float effM10, float projM14, bool depthInverted)
+{
+    if (isFarPlaneDepth(depth, depthInverted))
+        return 0.0;
+    const double absM14 = std::fabs(static_cast<double>(projM14));
+    if (absM14 <= 1e-6)
+        return 0.0;
+    const double raw = std::fabs(static_cast<double>(depth) - static_cast<double>(effM10)) / absM14;
+    if (!std::isfinite(raw) || raw < 0.0)
+        return 0.0;
+    return (std::min) (raw, 10.0); // clamp near-plane Z >= 0.1m
+}
+
+struct Obs6Dof
+{
+    double curX = 0.0;
+    double curY = 0.0;
+    double obsX = 0.0;
+    double obsY = 0.0;
+    double invZ = 0.0;
+    double pxScaleX = 1.0;
+    double pxScaleY = 1.0;
+};
+
+} // namespace
+
+bool estimateCamera6DofFromMvGrid(const MvProbeSample* samples, uint32_t count, float fovYRad, float aspect,
+                                  bool depthInverted, float projM10, float projM14, MvCamera6DofEstimate& out,
+                                  uint32_t mvWidth, uint32_t mvHeight)
+{
+    out = MvCamera6DofEstimate {};
+    if (!samples || count < 12u || mvWidth == 0u || mvHeight == 0u)
+        return false;
+    if (!std::isfinite(fovYRad) || fovYRad < 0.15f || fovYRad > 2.8f)
+        return false;
+    if (!std::isfinite(projM10) || !std::isfinite(projM14))
+        return false;
+
+    const float safeAspect = (std::isfinite(aspect) && aspect > 0.1f && aspect < 10.0f) ? aspect : (16.0f / 9.0f);
+    const double fy = 1.0 / std::tan(static_cast<double>(fovYRad) * 0.5);
+    const double fx = fy / static_cast<double>(safeAspect);
+    const double invW = 2.0 / static_cast<double>(mvWidth);
+    const double invH = 2.0 / static_cast<double>(mvHeight);
+    const double pxScaleX = 0.5 * static_cast<double>(mvWidth) * fx;
+    const double pxScaleY = 0.5 * static_cast<double>(mvHeight) * fy;
+    const float maxMvX = static_cast<float>(mvWidth) * 0.45f;
+    const float maxMvY = static_cast<float>(mvHeight) * 0.45f;
+
+    uint32_t gridW = 0u;
+    uint32_t gridH = 0u;
+    double uMin = 0.20;
+    double vMin = 0.20;
+    double uSpan = 0.60;
+    double vSpan = 0.60;
+    if (count == 192u)
+    {
+        gridW = 16u;
+        gridH = 12u;
+        uMin = 0.08;
+        vMin = 0.08;
+        uSpan = 0.84;
+        vSpan = 0.84;
+    }
+    else if (count == 64u)
+    {
+        gridW = 8u;
+        gridH = 8u;
+    }
+    else
+    {
+        gridW = (std::max) (1u, static_cast<uint32_t>(std::round(std::sqrt(static_cast<double>(count)))));
+        gridH = (count + gridW - 1u) / gridW;
+        uMin = 0.08;
+        vMin = 0.08;
+        uSpan = 0.84;
+        vSpan = 0.84;
+    }
+
+    std::vector<Obs6Dof> obs;
+    obs.reserve(count);
+    std::vector<double> initYaws;
+    std::vector<double> initPitches;
+    initYaws.reserve(count);
+    initPitches.reserve(count);
+
+    for (uint32_t idx = 0u; idx < count; ++idx)
+    {
+        const MvProbeSample& s = samples[idx];
+        if (s.valid <= 0.5f || !std::isfinite(s.mvPxX) || !std::isfinite(s.mvPxY) || !std::isfinite(s.depth))
+            continue;
+        if (std::fabs(s.mvPxX) > maxMvX || std::fabs(s.mvPxY) > maxMvY)
+            continue;
+        if (isFarPlaneDepth(s.depth, depthInverted) && std::fabs(s.mvPxX) <= kSkyboxZeroMvPx &&
+            std::fabs(s.mvPxY) <= kSkyboxZeroMvPx)
+        {
+            continue;
+        }
+
+        const uint32_t col = idx % gridW;
+        const uint32_t row = idx / gridW;
+        const double u = uMin + (static_cast<double>(col) + 0.5) * (uSpan / static_cast<double>(gridW));
+        const double v = vMin + (static_cast<double>(row) + 0.5) * (vSpan / static_cast<double>(gridH));
+        const double ndcX = u * 2.0 - 1.0;
+        const double ndcY = 1.0 - v * 2.0;
+        const double prevNdcX = ndcX + static_cast<double>(s.mvPxX) * invW;
+        const double prevNdcY = ndcY - static_cast<double>(s.mvPxY) * invH;
+        if (std::fabs(prevNdcX) > 2.5 || std::fabs(prevNdcY) > 2.5)
+            continue;
+
+        Obs6Dof o {};
+        o.curX = ndcX / fx;
+        o.curY = ndcY / fy;
+        o.obsX = prevNdcX / fx;
+        o.obsY = prevNdcY / fy;
+        o.invZ = linearInvZ(s.depth, projM10, projM14, depthInverted);
+        o.pxScaleX = pxScaleX;
+        o.pxScaleY = pxScaleY;
+        obs.push_back(o);
+
+        initYaws.push_back(std::atan2(o.obsX, 1.0) - std::atan2(o.curX, 1.0));
+        initPitches.push_back(std::atan2(o.obsY, 1.0) - std::atan2(o.curY, 1.0));
+    }
+
+    if (obs.size() < 12u)
+        return false;
+
+    const double medYaw = computeMedianDouble(initYaws.data(), initYaws.size());
+    const double medPitch = computeMedianDouble(initPitches.data(), initPitches.size());
+
+    // Initialize rotation R (cur -> prev) from median yaw & pitch; t = 0.
+    // Note: in prev frame, cur.fwd = R*(0,0,1) tilts toward (+yaw, +pitch).
+    Mat3d rot = orthonormalizeRows(so3Exp({ -medPitch, medYaw, 0.0 }));
+    Vec3d trans { 0.0, 0.0, 0.0 };
+
+    std::vector<double> invZList;
+    invZList.reserve(obs.size());
+    for (const Obs6Dof& o : obs)
+        invZList.push_back(o.invZ);
+    const double medInvZ = computeMedianDouble(invZList.data(), invZList.size());
+    const double leverageScale = (std::max) (2.0 * medInvZ, 0.25);
+
+    // 7 nonlinear Gauss-Newton IRLS iterations with Tikhonov ridge regularization:
+    //   - Iterations 0..1 cap near-field invZ leverage (weapons/hands) while seeding (R, t).
+    //   - Iterations 2..6 drop the invZ cap and use redescending weight 1/(1 + (r/s)^2)^2 so
+    //     high-leverage moving foreground outliers collapse while genuine near static geometry refines t.
+    constexpr double kSigmasPx[7] = { 24.0, 12.0, 8.0, 5.0, 3.0, 2.0, 1.5 };
+    for (int iter = 0; iter < 7; ++iter)
+    {
+        double h[6][6] {};
+        double g[6] {};
+        const double invSigma2 = 1.0 / (kSigmasPx[iter] * kSigmasPx[iter]);
+
+        for (const Obs6Dof& o : obs)
+        {
+            const Vec3d rp = mat3dMulVec(rot, { o.curX, o.curY, 1.0 });
+            const double px = rp.x + o.invZ * trans.x;
+            const double py = rp.y + o.invZ * trans.y;
+            const double pz = rp.z + o.invZ * trans.z;
+            if (!std::isfinite(pz) || pz <= 0.1)
+                continue;
+
+            const double invPz = 1.0 / pz;
+            const double xHat = px * invPz;
+            const double yHat = py * invPz;
+            const double rx = o.obsX - xHat;
+            const double ry = o.obsY - yHat;
+            const double errPxX = rx * o.pxScaleX;
+            const double errPxY = ry * o.pxScaleY;
+            const double errPxSq = errPxX * errPxX + errPxY * errPxY;
+            const double cauchy = 1.0 / (1.0 + errPxSq * invSigma2);
+            double w = (iter < 2) ? cauchy : (cauchy * cauchy);
+            if (iter < 2 && o.invZ > leverageScale)
+            {
+                const double ratio = o.invZ / leverageScale;
+                w /= (ratio * ratio);
+            }
+
+            // Parameter vector delta = [dYaw, dPitch, dRoll, dTx, dTy, dTz]
+            // where p' = p + [dY*pz + dZ*py, dX*pz - dZ*px, -dY*px - dX*py] + invZ * dT.
+            const double jx[6] = {
+                1.0 + xHat * xHat, xHat * yHat, yHat, o.invZ * invPz, 0.0, -xHat * o.invZ * invPz,
+            };
+            const double jy[6] = {
+                xHat * yHat, 1.0 + yHat * yHat, -xHat, 0.0, o.invZ * invPz, -yHat * o.invZ * invPz,
+            };
+
+            const double wx = w * o.pxScaleX * o.pxScaleX;
+            const double wy = w * o.pxScaleY * o.pxScaleY;
+            for (int r = 0; r < 6; ++r)
+            {
+                g[r] += wx * jx[r] * rx + wy * jy[r] * ry;
+                for (int c = r; c < 6; ++c)
+                    h[r][c] += wx * jx[r] * jx[c] + wy * jy[r] * jy[c];
+            }
+        }
+
+        for (int r = 0; r < 6; ++r)
+            for (int c = 0; c < r; ++c)
+                h[r][c] = h[c][r];
+
+        // Scale-aware Tikhonov ridge keeps skybox-only (invZ == 0) systems positive-definite.
+        const double ridgeRot = 1e-3;
+        const double ridgeTrans = 1e-1;
+        h[0][0] += ridgeRot;
+        h[1][1] += ridgeRot;
+        h[2][2] += ridgeRot;
+        h[3][3] += ridgeTrans;
+        h[4][4] += ridgeTrans;
+        h[5][5] += ridgeTrans;
+
+        double delta[6] {};
+        if (!solve6x6(h, g, delta))
+            break;
+
+        const double rotNorm = std::sqrt(delta[0] * delta[0] + delta[1] * delta[1] + delta[2] * delta[2]);
+        if (rotNorm > 0.35)
+        {
+            const double sc = 0.35 / rotNorm;
+            delta[0] *= sc;
+            delta[1] *= sc;
+            delta[2] *= sc;
+        }
+        const double transNorm = std::sqrt(delta[3] * delta[3] + delta[4] * delta[4] + delta[5] * delta[5]);
+        if (transNorm > 1.5)
+        {
+            const double sc = 1.5 / transNorm;
+            delta[3] *= sc;
+            delta[4] *= sc;
+            delta[5] *= sc;
+        }
+
+        const Mat3d rStep = so3Exp({ -delta[1], delta[0], -delta[2] });
+        rot = orthonormalizeRows(mat3dMul(rStep, rot));
+        const Vec3d rTrans = mat3dMulVec(rStep, trans);
+        trans = { rTrans.x + delta[3], rTrans.y + delta[4], rTrans.z + delta[5] };
+    }
+
+    constexpr double kInlierTolPx = 2.5;
+    uint32_t inliers = 0u;
+    double sumSqPx = 0.0;
+    for (const Obs6Dof& o : obs)
+    {
+        const Vec3d rp = mat3dMulVec(rot, { o.curX, o.curY, 1.0 });
+        const double px = rp.x + o.invZ * trans.x;
+        const double py = rp.y + o.invZ * trans.y;
+        const double pz = rp.z + o.invZ * trans.z;
+        if (!std::isfinite(pz) || pz <= 0.1)
+            continue;
+        const double ex = (o.obsX - px / pz) * o.pxScaleX;
+        const double ey = (o.obsY - py / pz) * o.pxScaleY;
+        const double errPx = std::hypot(ex, ey);
+        if (errPx <= kInlierTolPx)
+        {
+            ++inliers;
+            sumSqPx += errPx * errPx;
+        }
+    }
+
+    const float inlierRatio = static_cast<float>(inliers) / static_cast<float>(obs.size());
+    if (inliers < 10u || inlierRatio < 0.45f)
+        return false;
+
+    // Decompose R (columns = cur axes expressed in prev frame) into yaw, pitch, and decoupled roll.
+    const Vec3d col0 { rot.m[0][0], rot.m[1][0], rot.m[2][0] };
+    const Vec3d col2 { rot.m[0][2], rot.m[1][2], rot.m[2][2] };
+    const double yawRad = std::atan2(col2.x, col2.z);
+    const double pitchRad = std::asin(std::clamp(col2.y, -1.0, 1.0));
+    const double cy = std::cos(yawRad);
+    const double sy = std::sin(yawRad);
+    const double cp = std::cos(pitchRad);
+    const double sp = std::sin(pitchRad);
+    const Vec3d rYp { cy, 0.0, -sy };
+    const Vec3d uYp { -sy * sp, cp, -cy * sp };
+    const double rollRad = std::atan2(-vec3dDot(col0, uYp), vec3dDot(col0, rYp));
+    const Vec3d transCur = mat3dMulT(rot, trans);
+
+    if (!std::isfinite(yawRad) || !std::isfinite(pitchRad) || !std::isfinite(rollRad) || !std::isfinite(transCur.x) ||
+        !std::isfinite(transCur.y) || !std::isfinite(transCur.z))
+    {
+        return false;
+    }
+
+    out.valid = true;
+    out.yawDeg = math::radToDeg(static_cast<float>(yawRad));
+    out.pitchDeg = math::radToDeg(static_cast<float>(pitchRad));
+    out.rollDeg = math::radToDeg(static_cast<float>(rollRad));
+    out.transX = static_cast<float>(transCur.x);
+    out.transY = static_cast<float>(transCur.y);
+    out.transZ = static_cast<float>(transCur.z);
+    out.inlierRatio = inlierRatio;
+    out.residualPx = static_cast<float>(std::sqrt(sumSqPx / static_cast<double>(inliers)));
+    out.inliers = inliers;
+    return true;
+}
+
+void VirtualPitchEstimator::reset(float initialPitchDeg)
+{
+    pitchDeg_ = std::isfinite(initialPitchDeg) ? std::clamp(initialPitchDeg, -80.0f, 80.0f) : 0.0f;
+    observations_ = 0u;
+}
+
+void VirtualPitchEstimator::update(float localYawDeg, float localPitchDeg, float localRollDeg)
+{
+    if (!std::isfinite(localYawDeg) || !std::isfinite(localPitchDeg) || !std::isfinite(localRollDeg))
+        return;
+
+    pitchDeg_ = std::clamp(pitchDeg_ + localPitchDeg, -80.0f, 80.0f);
+
+    if (std::fabs(localYawDeg) < 0.5f || std::fabs(pitchDeg_) > 80.0f)
+        return;
+
+    // For a world-up horizontal turn dPsi at pitch theta:
+    //   omega_yaw = dPsi * cos(theta), omega_roll = -dPsi * sin(theta).
+    // Aligning by sign(localYawDeg) handles both left and right turns cleanly.
+    const float sign = (localYawDeg >= 0.0f) ? 1.0f : -1.0f;
+    const float obsPitchDeg = math::radToDeg(std::atan2(-sign * localRollDeg, sign * localYawDeg));
+    if (!std::isfinite(obsPitchDeg) || std::fabs(obsPitchDeg) > 85.0f)
+        return;
+
+    const float clampedObs = std::clamp(obsPitchDeg, -80.0f, 80.0f);
+    if (observations_ == 0u)
+    {
+        pitchDeg_ = std::clamp(pitchDeg_ + std::clamp(clampedObs - pitchDeg_, -25.0f, 25.0f), -80.0f, 80.0f);
+    }
+    else
+    {
+        const float err = std::clamp(clampedObs - pitchDeg_, -12.0f, 12.0f);
+        pitchDeg_ = std::clamp(pitchDeg_ + 0.25f * err, -80.0f, 80.0f);
+    }
+    ++observations_;
+}
+
+float VirtualPitchEstimator::worldUpYawDeg(float localYawDeg, float localRollDeg) const
+{
+    const float theta = math::degToRad(pitchDeg_);
+    return localYawDeg * std::cos(theta) - localRollDeg * std::sin(theta);
+}
+
+void VirtualPitchEstimator::applyVirtualPitchCorrection(float localYawDeg, float localPitchDeg, float localRollDeg,
+                                                        float& outWorldYawDeg, float& outWorldPitchDeg,
+                                                        float& outResidualRollDeg) const
+{
+    const float theta = math::degToRad(pitchDeg_);
+    outWorldYawDeg = localYawDeg * std::cos(theta) - localRollDeg * std::sin(theta);
+    outWorldPitchDeg = localPitchDeg;
+    outResidualRollDeg = localRollDeg + outWorldYawDeg * std::sin(theta);
 }
 
 } // namespace reflex2

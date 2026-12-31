@@ -6,64 +6,72 @@ A C++20 module that runs NVIDIA Reflex 2 Frame Warp (`nvngx_latewarp.dll`, NGX f
 
 Existing Frame Warp mods ship as ReShade add-ons, which run into two walls on Linux under Wine and Proton. First, ReShade's separate overlay presenter relies on Windows DirectComposition, which fails with `0x80004001` (`E_NOTIMPL`). Second, compiling helper HLSL compute shaders at runtime through Wine's builtin `d3dcompiler_47.dll` (`vkd3d-shader`) rejects `RWByteAddressBuffer.InterlockedAdd`.
 
-Running inside OptiScaler avoids both issues. Frame Warp writes into the game's swapchain backbuffer right before `Present`, so there is no extra overlay window or DirectComposition dependency. The helper compute shaders in `shaders/` use plain SM5.0 `Texture2D`/`RWTexture2D` operations and ship as precompiled `fxc` bytecode headers. Instead of initializing a competing NGX runtime or calling `Shutdown`, the module takes D3D12 NGX function pointers from OptiScaler and reuses its Streamline and upscaler camera, HUD-less, motion-vector, and depth hooks.
+Running inside OptiScaler avoids both issues. Frame Warp operates directly on the game's swapchain backbuffer right before `Present`, with no overlay window or DirectComposition dependency. The helper compute shaders in `shaders/` use plain SM5.0 `Texture2D`/`RWTexture2D` operations and ship as precompiled `fxc` bytecode headers. Instead of initializing a competing NGX runtime or calling `Shutdown`, the module takes D3D12 NGX function pointers from OptiScaler and reuses its Streamline and upscaler camera, HUD-less, UI-alpha, motion-vector, and depth hooks.
 
-All of the non-D3D12 code (matrix math, `Latewarp.MatrixBuffer` packing, camera history, pitched world-up calibration, menu pause detection, FG cadence tracking, temporal HUD tracking, MV rotation estimation, Draw Ahead prediction, `LatewarpSession` lifecycle, and the lock-free mouse delta ring) is portable C++20 and tested directly on Linux.
+All non-D3D12 code (matrix/SO(3) math, `Latewarp.MatrixBuffer` packing, camera history, pitched world-up calibration, menu pause detection, FG cadence & DLSS-G FIFO tracking, temporal HUD & border reprojection, depth reprojection & linear HUD matting, MV rotation estimation, Draw Ahead prediction, late-latching math, `LatewarpSession` lifecycle, JSONL tracing, and the lock-free mouse delta ring) is portable C++20 and tested directly on Linux.
 
-## Current features
-
-Tested in Cyberpunk 2077 under Linux/Proton (`vkd3d-proton`) on RTX 3080 Ti:
+## Key capabilities (v0.8+)
 
 - **1x Frame Warp (Streamline & Universal):**
-  - Streamline mode uses exact-frame `sl::Constants` camera poses, `eSimulationStart` / `ePresentStart` markers, and HUD-less / depth snapshots (with SDR, 10-bit HDR10 PQ, and FP16 linear scRGB normalization).
-  - Universal view-space mode (`CameraSourceMode::Auto` / `Universal`) drives non-Streamline games from OptiScaler's DX12 upscaler depth and motion vectors, estimating camera rotation via an 8x8 MV probe for sensitivity auto-calibration and menu pause detection.
-  - Packed depth-stencil extraction (`depth_extract_cs`) copies plane 0 into clean `R32_FLOAT` for Latewarp and aux compute passes.
-- **Masking & edge handling:**
-  - Temporal static-HUD lock (`autoStaticHud`) protects static HUD elements in steady 1x when Streamline HUD-less buffers are unavailable.
-  - First-person viewmodel exclusion mask (0.0 to 2.0 m, default 0.75 m).
-  - Third-person character protection mask with automatic orbit-pivot distance estimation and MV residual checks.
-  - Optional mirrored border padding (`mirrorEdgePadPx`, 0 to 128 px) with shared color/depth frustum scaling, narrow-strip post-warp edge reflection (`edgeBlur`), Edge Overscan (`overscanZoomIn`), and Zoom Out debug projection (`debugZoomOut`).
-- **Input & latency tuning:**
-  - Live pre-game mouse anchoring with world-up-aware yaw/pitch auto-calibration, smooth trust fade, reversal clamping, FOV-scaled max warp angle, artificial Input Delay (0 to 30 ms), optional Draw Ahead velocity/braking predictor (offline single-player only), and GPU-fence Turn-to-GPU latency tracking.
-  - Transient `LatewarpSession::createFeature` recovery with exponential backoff, lazy `uiColorAlphaTex_` allocation, safe GPU fence-timeout handling, and optional `LogCallback` diagnostics.
-- **Frame Generation (2x and higher, experimental):** `FgTimingMode` supports `Auto`, `Original`, and `Spaced` cadence tracking, the 2x+ lock rides through single-frame stalls, and the host FG guard keeps 1x HUD/mask passes from firing during active FG. Because `sl.dlss_g` presents asynchronously with variable queue depth relative to game-thread `ePresentStart` markers, fast turns can still show phase drift or edge artifacts.
+  - Streamline mode consumes exact-frame `sl::Constants` camera poses, `eSimulationStart` / `ePresentStart` markers, typed `StreamlineResourceTag` resources (depth, HUD-less, motion vectors, and optional native `eBufferTypeUIColorAndAlpha` with `uiPremultiplied`), and SDR / HDR10 PQ / FP16 scRGB swapchains.
+  - Universal view-space mode (`CameraSourceMode::Auto` / `Universal`) drives non-Streamline games from OptiScaler's DX12 upscaler depth and motion vectors using an 8x8 MV camera probe.
+  - Fused `depth_prep_cs` extracts plane 0 of packed depth-stencil buffers, builds a 1/4-res min/max depth pyramid, and optionally emits the viewmodel mask in a single pass (with fallback to `depth_extract_cs`).
+  - Opt-in zero-copy direct swapchain SRV read (`setBackbufferHasShaderResourceUsage(true)`) skips the `backbuffer -> colourCopy_` copy when HUD, border-history, mirror-pad, and host-FG passes are inactive.
+- **Masking, HUD matting & border reconstruction:**
+  - Linear-light color-line HUD matting (`hud_matte_linear_cs`) recovers HDR/SDR alpha with 1-px grain suppression and solid-panel closure (defaulting to alpha-only backcompat `OutputMode = 2` with fallback to `hud_diff_cs`).
+  - Native `UIColorAlpha` forwarding (`Latewarp.UsePremultiplyUIAlpha`), temporal static-HUD locking (`autoStaticHud`), first-person viewmodel exclusion, and 1/4-res third-person character protection (`character_mask_qres_cs`, falling back to `character_mask_cs` for full-res incoming masks).
+  - Temporal previous-frame border reprojection (`temporal_border_cs` with dedicated `t4 PrevNoWarpMaskTex` and `prevBackbuffer_` color history across `autoStaticHud`, non-HUD-less, and format-checked HUD-less modes), falling back to `edge_blur_cs` in `QueueWait` or when unavailable.
+  - Optional mirrored border padding (`mirrorEdgePadPx`, 0 to 128 px), Edge Overscan (`overscanZoomIn`), and Zoom Out debug projection (`debugZoomOut`).
+- **Low-latency scheduling, SO(3) roll & parallax:**
+  - `LateLatchMode`: `Off` (single-stage default), `QueueWait` (two-stage async worker thread updating `Latewarp.MatrixBuffer`), and `BoundedPresentWait` (capped wait for pre-warp completion before latching fresh input).
+  - GPU-clock calibration telemetry via `GetClockCalibration()` timestamps, plus optional `TraceRecorder` JSONL recording (`recordPresentWithTelemetry()`, `recordPresentEx()`).
+  - `preserveCameraRoll` (SO(3) log/exp composition) and opt-in bounded `translationLeadScale` camera-velocity parallax lead (applied cleanly inside `recomputeLateLatchMatrix()`).
+  - Per-slot N-4 GPU fence pipelining, `kUnknownResourceState` (`UINT32_MAX`) vs `COMMON` (`0u`) safety, `onSwapChainResize()`, splash-format recovery, and `LatewarpSession` create/eval backoff.
+- **Frame Generation (2x–4x+):**
+  - `onDlssgEvaluate(...)` + `DlssgQueueTracker` match `slEvaluateFeature(kFeatureDLSS_G)` calls to Presents in deterministic FIFO order (handling variable queue depth and dynamic multiplier switches).
+  - `onBeforePresentEx(..., PresentFrameMeta)` accepts explicit OptiFG/FSR-FG or DLSS-G metadata and falls back to `FgCadenceTracker` (`Auto` / `Original` / `Spaced`).
+  - `computeUnifiedFgMaxAngleDeg(...)` shares one C0-continuous `anchorCam -> targetCam` soft-cap across real and generated frames (preventing sawtooth wobble).
+  - `depth_reproject_cs` reprojects generated-frame depth into `sourceCam(phaseT)` (`HasMv = 0.0f` until object-relative MVs are supplied), and `Latewarp.MotionVectors` / `MV.Scale.X/Y` forward exact-frame MVs when unpadded.
 
 ## What you need
 
-You must supply your own `nvngx_latewarp.dll` (placed next to the game executable or OptiScaler DLL). No NVIDIA runtime binaries or proprietary NGX SDK headers are included in this repository.
+Supply your own `nvngx_latewarp.dll` next to the game executable or OptiScaler DLL. No NVIDIA runtime binaries or proprietary NGX SDK headers are included in this repository.
 
 ## Project layout
 
 ```text
-CMakeLists.txt                   Portable CMake build (reflex2::reflex2 static library + CTest)
-scripts/shader_bytecode.py       SM5.0 HLSL compile, header wrap, verify, and self-check tool
+CMakeLists.txt                   Portable CMake build (reflex2::reflex2 static lib, tools, 16 CTest targets)
+scripts/shader_bytecode.py       SM5.0 HLSL compile, canonical header wrap, verify, and self-check tool
 include/reflex2/
   types.h                        Log callback types, camera constants, config, input, and status structs
-  math.h                         Row-major 4x4 math, world-up helpers, mirror-pad layout, MatrixBuffer builder
-  camera_tracker.h               Camera history, frame-pair lookup, pitched calibration, pivot & pause detection
+  math.h                         Row-major 4x4 math, SO(3) log/exp/compose, world-up & MatrixBuffer helpers
+  camera_tracker.h               Camera history, frame-pair lookup, pitched calibration, parallax & pause logic
   draw_ahead.h                   Header-only Draw Ahead velocity & braking predictor
-  engine_policy.h                Header-only snapshot freshness, legacy tag, universal ring, and pivot policies
+  engine_policy.h                Snapshot freshness, StreamlineResourceTag, PresentFrameMeta & unified FG cap
   fg_cadence.h                   Frame Generation cadence and spaced-present phase tracker
+  dlssg_queue.h                  Header-only bounded FIFO DLSS-G evaluate-to-Present tracker (1x..6x)
+  fg_depth_and_hud.h             Header-only FP64 depth reprojection & linear-light HUD matting references
   temporal_hud.h                 Temporal static-HUD reprojection matrix & update gating
+  temporal_border.h              Header-only FP64 temporal border matrices, depth pyramid & qres mask refs
   mv_camera.h                    8x8 motion-vector camera rotation estimator
   raw_input.h                    Lock-free atomic seqlock mouse delta ring and Win32 Raw Input reader
-  latewarp_ngx.h                 Host-injected NGX feature 15 session wrapper with create retry backoff
-  framewarp_engine.h             D3D12 pre-Present Frame Warp coordinator
-  *_cs_bytecode.h                Precompiled SM5.0 compute shader bytecodes (fxc)
+  late_latch.h                   Two-stage late-latch job, state machine, clock calibration & EMA/p95 metrics
+  latewarp_ngx.h                 Host-injected NGX feature 15 wrapper (MV, UIAlpha, EvalFlags, FrameID)
+  trace_log.h                    Optional JSONL trace recorder/reader (Phase 1-3 compatible)
+  framewarp_engine.h             D3D12 pre-Present Frame Warp orchestrator
+  *_cs_bytecode.h                17 precompiled SM5.0 compute shader bytecodes (fxc)
 src/                             Implementations (portable core plus _WIN32 D3D12 and Raw Input code)
-shaders/                         12 SM5.0 HLSL compute shaders:
-                                   character_mask_cs, depth_extract_cs, edge_blur_cs, fg_apart_cs,
-                                   fg_unhud_cs, gun_mask_cs, hud_diff_cs, mirror_pad_r_cs,
-                                   mirror_pad_rgba_cs, mv_camera_probe_cs, temporal_hud_mask_cs,
-                                   temporal_hud_update_cs
-tests/                           9 standalone C++20 unit tests (math, camera_tracker, raw_input,
-                                 fg_cadence, temporal_hud, mv_camera, draw_ahead, latewarp_ngx,
-                                 engine_policy)
+shaders/                         17 SM5.0 HLSL compute shaders:
+                                   character_mask_cs, character_mask_qres_cs, depth_extract_cs,
+                                   depth_prep_cs, depth_reproject_cs, edge_blur_cs, fg_apart_cs,
+                                   fg_unhud_cs, gun_mask_cs, hud_diff_cs, hud_matte_linear_cs,
+                                   mirror_pad_r_cs, mirror_pad_rgba_cs, mv_camera_probe_cs,
+                                   temporal_border_cs, temporal_hud_mask_cs, temporal_hud_update_cs
+tools/reflex2_debug.cpp          Offline diagnostic CLI (doctor, replay, inspect-fg/hud/border, diff-traces, ...)
+tests/                           16 CTest checks (15 C++20 unit/CLI tests + shader_bytecode self-check)
 ```
 
 ## Building and running tests
-
-### CMake + CTest (Linux and Windows)
 
 ```bash
 cmake -S . -B build -DCMAKE_BUILD_TYPE=Release -DREFLEX2_BUILD_TESTS=ON -DREFLEX2_WARNINGS_AS_ERRORS=ON
@@ -71,40 +79,38 @@ cmake --build build --parallel
 ctest --test-dir build --output-on-failure
 ```
 
-### Direct `g++` on Linux
+Verify the 17 canonical SM5.0 shader headers:
 
 ```bash
-mkdir -p build
-g++ -std=c++20 -Wall -Wextra -Werror -Iinclude src/math.cpp tests/test_math.cpp -o build/test_math && ./build/test_math
-g++ -std=c++20 -Wall -Wextra -Werror -Iinclude src/math.cpp src/camera_tracker.cpp tests/test_camera_tracker.cpp -o build/test_camera && ./build/test_camera
-g++ -std=c++20 -Wall -Wextra -Werror -Iinclude src/raw_input_win32.cpp tests/test_raw_input.cpp -o build/test_raw_input && ./build/test_raw_input
-g++ -std=c++20 -Wall -Wextra -Werror -Iinclude src/math.cpp src/fg_cadence.cpp tests/test_fg_cadence.cpp -o build/test_fg_cadence && ./build/test_fg_cadence
-g++ -std=c++20 -Wall -Wextra -Werror -Iinclude src/math.cpp src/temporal_hud.cpp tests/test_temporal_hud.cpp -o build/test_temporal_hud && ./build/test_temporal_hud
-g++ -std=c++20 -Wall -Wextra -Werror -Iinclude src/math.cpp src/mv_camera.cpp tests/test_mv_camera.cpp -o build/test_mv_camera && ./build/test_mv_camera
-g++ -std=c++20 -Wall -Wextra -Werror -Iinclude tests/test_draw_ahead.cpp -o build/test_draw_ahead && ./build/test_draw_ahead
-g++ -std=c++20 -Wall -Wextra -Werror -Iinclude src/latewarp_ngx_d3d12.cpp tests/test_latewarp_ngx.cpp -o build/test_latewarp_ngx && ./build/test_latewarp_ngx
-g++ -std=c++20 -Wall -Wextra -Werror -Iinclude src/math.cpp src/temporal_hud.cpp tests/test_engine_policy.cpp -o build/test_engine_policy && ./build/test_engine_policy
+python3 scripts/shader_bytecode.py self-check --header-dir include/reflex2
+```
+
+Run the offline diagnostic CLI (see [tools/README.md](tools/README.md) for all subcommands):
+
+```bash
+./build/reflex2_debug doctor --repo .
+./build/reflex2_debug inspect-fg --mult 3 --queue-depth 3 --yaw-dps 240 --fps 60 --fov-deg 60
+./build/reflex2_debug inspect-hud --mode pq --ui-nits 250 --bg-nits 20 --bg2-nits 100 --alpha 1.0 --ui-peak-nits 250 --compare-matte
 ```
 
 ## Host integration guide
 
-Consume the module in CMake via `add_subdirectory(optiscaler-reflex2)` and link against `reflex2::reflex2` (sets C++20 and public include paths automatically).
+Consume via `add_subdirectory(optiscaler-reflex2)` and link `reflex2::reflex2` (C++20, public `include/`). The repo compiles cleanly on Windows MSVC **without `NOMINMAX`**.
 
 1. **Initialize once per D3D12 device:**
-   Populate `NgxD3D12Callbacks` (all callbacks except `init`/`destroyParams` are required by `isComplete()`), optionally register `engine.setLogCallback(...)`, and call `engine.initialize(device, callbacks, latewarpDir, logDir, startOwnRawInput)`. Pass `startOwnRawInput = false` if the host feeds raw mouse input directly.
+   Populate `NgxD3D12Callbacks` (`init`, `destroyParams`, and `setFloat` are optional), optionally call `setLogCallback(...)` / `setTraceRecorder(...)`, and call `engine.initialize(device, callbacks, latewarpDir, logDir, startOwnRawInput)`.
 2. **Per-frame hook order:**
-   - **Input thread (lock-free, no GPU wait):** `onRawMouseArrived(dx, dy)` → optional `computeDrawAheadPacketDelta(...)` → `onRawMouseConsumed(seq, leadTotalX, leadTotalY)` (or `pollDrawAheadSettle(...)` when idle).
-   - **Simulation start (Streamline):** `onSimulationStart(frameId)` from `slReflexSetMarker` / `slPCLSetMarker`.
-   - **Camera & resource hooks:**
-     - Streamline games: `onStreamlineConstants(cam)` → `onStreamlineResources(depth, ..., hudless, ...)` → `onStreamlineEvaluate(frameId, cmdList)`.
-     - Non-Streamline games (or fallback): `onUpscalerInputs(inputs, cmdList)`.
-   - **Present boundary:** `onPresentStart(frameId)` (when available), then `onBeforePresent(queue, backbuffer, frameId)` right before `IDXGISwapChain::Present`.
-3. **Resource state & threading contracts:**
-   - `onBeforePresent()` expects `backbuffer` in `D3D12_RESOURCE_STATE_PRESENT` and leaves it in `D3D12_RESOURCE_STATE_PRESENT`.
-   - Pass accurate `D3D12_RESOURCE_STATES` for depth/HUD-less/MV snapshots (`kUnknownResourceState` / `UINT32_MAX` skips snapshots and live reads; `0` is strictly `D3D12_RESOURCE_STATE_COMMON` and emits explicit `COMMON ↔ COPY_SOURCE` barriers).
-   - Call `setSwapChainColorSpace(dxgiColorSpace)` when `SetColorSpace1` is observed so 10-bit SDR is not misclassified as HDR10 PQ, and call `onSwapChainResize()` before `IDXGISwapChain::ResizeBuffers()`.
-   - Call `setHostFrameGenActive(active)` when external Frame Generation is active so 1x HUD and mask passes stay disabled.
-   - Call `shutdown()` before destroying the D3D12 device. `LatewarpSession` intentionally never calls the host's NGX `Shutdown`.
+   - **Input thread (lock-free, no GPU wait):** `onRawMouseArrived(dx, dy)` -> optional `computeDrawAheadPacketDelta(...)` -> `onRawMouseConsumed(seq, leadTotalX, leadTotalY)`.
+   - **Simulation start (Streamline):** `onSimulationStart(frameId)` (and optional `onSimulationEnd(frameId)`).
+   - **Camera, FG & resources:**
+     - Streamline: `onStreamlineConstants(cam)` -> `onStreamlineResources(StreamlineResourceTag, cmdList)` (legacy 12-arg overload also supported) -> `onStreamlineEvaluate(frameId, cmdList)` -> optional `onDlssgEvaluate(frameToken, prevFrameToken, numFramesToGenerate, evalUs, backbufferHint)`.
+     - Non-Streamline / fallback: `onUpscalerInputs(inputs, cmdList)`.
+   - **Present boundary:** `onPresentStart(frameId)` (when available), then `onBeforePresentEx(queue, backbuffer, PresentFrameMeta)` (or legacy `onBeforePresent(queue, backbuffer, frameId)`) right before `IDXGISwapChain::Present`.
+3. **Resource state & lifecycle contracts:**
+   - `onBeforePresentEx()` expects `backbuffer` in `D3D12_RESOURCE_STATE_PRESENT` and leaves it in `D3D12_RESOURCE_STATE_PRESENT`.
+   - Call `setBackbufferHasShaderResourceUsage(true)` only when swapchain buffers include `DXGI_USAGE_SHADER_INPUT`.
+   - Pass accurate `D3D12_RESOURCE_STATES`: `kUnknownResourceState` (`UINT32_MAX`) skips snapshots and live reads; `0u` is strictly `D3D12_RESOURCE_STATE_COMMON` and emits explicit `COMMON <-> COPY_SOURCE` barriers.
+   - Call `setSwapChainColorSpace(dxgiColorSpace)` on `SetColorSpace1`, `onSwapChainResize()` before `ResizeBuffers()`, `setHostFrameGenActive(active)` when external FG is running, and `shutdown()` before destroying the D3D12 device. `LatewarpSession` never calls the host's NGX `Shutdown`.
 
 ## Contributing
 
