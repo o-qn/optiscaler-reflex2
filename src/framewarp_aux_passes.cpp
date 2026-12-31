@@ -3,6 +3,7 @@
 #ifdef _WIN32
 
 #include "d3d12_helpers.h"
+#include "reflex2/fg_depth_and_hud.h"
 #include "reflex2/math.h"
 #include "reflex2/temporal_border.h"
 
@@ -185,6 +186,93 @@ bool FrameWarpEngine::dispatchDepthPrepPass(uint32_t presentSlotIdx, ID3D12Resou
     return true;
 }
 
+bool FrameWarpEngine::dispatchDepthReprojectPass(uint32_t presentSlotIdx, const CameraConstants& phaseCam,
+                                                 const CameraConstants& curCam, const CameraConstants* prevCam,
+                                                 float phaseT, ID3D12Resource* curDepthTex, uint32_t curDepthSrvFmt,
+                                                 uint32_t curDepthSubW, uint32_t curDepthSubH,
+                                                 ID3D12Resource* prevDepthTex, uint32_t prevDepthSrvFmt,
+                                                 uint32_t prevDepthSubW, uint32_t prevDepthSubH, bool depthInverted)
+{
+    FrameSlot& slot = slots_[presentSlotIdx];
+    if (!depthReprojectPso_ || !depthReprojectRootSig_ || !auxHeap_ || !slot.depthReprojectCbBuf ||
+        !slot.depthReprojectCbMap || !curDepthTex || curDepthSubW == 0u || curDepthSubH == 0u ||
+        (curDepthSrvFmt != static_cast<uint32_t>(DXGI_FORMAT_R32_FLOAT) &&
+         curDepthSrvFmt != static_cast<uint32_t>(DXGI_FORMAT_R16_UNORM)))
+    {
+        return false;
+    }
+
+    const bool hasPrev = prevCam != nullptr && prevCam->valid && prevDepthTex != nullptr && prevDepthSubW > 0u &&
+                         prevDepthSubH > 0u &&
+                         (prevDepthSrvFmt == static_cast<uint32_t>(DXGI_FORMAT_R32_FLOAT) ||
+                          prevDepthSrvFmt == static_cast<uint32_t>(DXGI_FORMAT_R16_UNORM));
+    Mat4 phaseToCur {};
+    Mat4 phaseToPrev {};
+    if (!buildDepthReprojectMatrices(phaseCam, curCam, hasPrev ? prevCam : nullptr, phaseToCur, phaseToPrev))
+        return false;
+
+    if (!ensureReprojectedDepthTexture(curDepthSubW, curDepthSubH))
+        return false;
+
+    std::memcpy(slot.depthReprojectCbMap + 0u, phaseToCur.m, sizeof(phaseToCur.m));
+    std::memcpy(slot.depthReprojectCbMap + 64u, phaseToPrev.m, sizeof(phaseToPrev.m));
+
+    D3D12_CPU_DESCRIPTOR_HANDLE cpu {};
+    D3D12_GPU_DESCRIPTOR_HANDLE gpu {};
+    UINT descInc = 0;
+    d3d12::auxDescriptorHandles(device_, auxHeap_, presentSlotIdx, d3d12::kSlotDepthReprojectOff, cpu, gpu, descInc);
+
+    const DXGI_FORMAT curFmt = static_cast<DXGI_FORMAT>(curDepthSrvFmt);
+    d3d12::writeTex2DSrv(device_, curDepthTex, curFmt, cpu);
+    cpu.ptr += descInc;
+    if (hasPrev)
+        d3d12::writeTex2DSrv(device_, prevDepthTex, static_cast<DXGI_FORMAT>(prevDepthSrvFmt), cpu);
+    else
+        d3d12::writeTex2DSrv(device_, curDepthTex, curFmt, cpu);
+    cpu.ptr += descInc;
+    // t2 requires object-relative MVs (camera rotation subtracted out); bind safe dummy SRV with HasMv = 0.0f.
+    d3d12::writeTex2DSrv(device_, curDepthTex, curFmt, cpu);
+    cpu.ptr += descInc;
+    d3d12::writeTex2DUav(device_, reprojectedDepthTex_, DXGI_FORMAT_R32_FLOAT, cpu);
+
+    d3d12::pushTransition(cmdList_, reprojectedDepthTex_, D3D12_RESOURCE_STATE_NON_PIXEL_SHADER_RESOURCE,
+                          D3D12_RESOURCE_STATE_UNORDERED_ACCESS);
+    cmdList_->SetComputeRootSignature(depthReprojectRootSig_);
+    cmdList_->SetPipelineState(depthReprojectPso_);
+    cmdList_->SetComputeRootConstantBufferView(0, slot.depthReprojectCbBuf->GetGPUVirtualAddress());
+
+    const float mvScaleOne = 1.0f;
+    const float phaseClamped = std::clamp(phaseT, 0.0f, 1.0f);
+    const float hasPrevFlag = hasPrev ? 1.0f : 0.0f;
+    const float hasMvFlag = 0.0f;
+    const float invFlag = depthInverted ? 1.0f : 0.0f;
+    const float farZ = depthInverted ? 0.0f : 1.0f;
+    const float pad0 = 0.0f;
+    uint32_t rpConsts[16] {};
+    rpConsts[0] = curDepthSubW;
+    rpConsts[1] = curDepthSubH;
+    rpConsts[2] = curDepthSubW;
+    rpConsts[3] = curDepthSubH;
+    rpConsts[4] = hasPrev ? prevDepthSubW : 0u;
+    rpConsts[5] = hasPrev ? prevDepthSubH : 0u;
+    rpConsts[6] = 0u;
+    rpConsts[7] = 0u;
+    std::memcpy(&rpConsts[8], &mvScaleOne, sizeof(float));
+    std::memcpy(&rpConsts[9], &mvScaleOne, sizeof(float));
+    std::memcpy(&rpConsts[10], &phaseClamped, sizeof(float));
+    std::memcpy(&rpConsts[11], &hasPrevFlag, sizeof(float));
+    std::memcpy(&rpConsts[12], &hasMvFlag, sizeof(float));
+    std::memcpy(&rpConsts[13], &invFlag, sizeof(float));
+    std::memcpy(&rpConsts[14], &farZ, sizeof(float));
+    std::memcpy(&rpConsts[15], &pad0, sizeof(float));
+    cmdList_->SetComputeRoot32BitConstants(1, 16, rpConsts, 0);
+    cmdList_->SetComputeRootDescriptorTable(2, gpu);
+    cmdList_->Dispatch((curDepthSubW + 7u) / 8u, (curDepthSubH + 7u) / 8u, 1u);
+    d3d12::pushTransition(cmdList_, reprojectedDepthTex_, D3D12_RESOURCE_STATE_UNORDERED_ACCESS,
+                          D3D12_RESOURCE_STATE_NON_PIXEL_SHADER_RESOURCE);
+    return true;
+}
+
 bool FrameWarpEngine::dispatchHudCoverPass(uint32_t presentSlotIdx, uint32_t width, uint32_t height, uint32_t bbRawFmt,
                                            uint32_t bbComparableFmt, uint32_t colorSpace, uint32_t targetFrameId,
                                            uint32_t snapSlot, bool hostFgActive, const FgPresentPhase& fgPhase,
@@ -197,7 +285,8 @@ bool FrameWarpEngine::dispatchHudCoverPass(uint32_t presentSlotIdx, uint32_t wid
     outUsedHudlessSlot = -1;
 
     if (!presentConfig_.useHudless || hostFgActive || fgPhase.multiplier != 1u || !fgPhase.isSteady ||
-        fgPhase.isGenerated || !auxHeap_ || !hudCoverPso_ || !hudCoverRootSig_)
+        fgPhase.isGenerated || !auxHeap_ ||
+        (!(hudMatteLinearPso_ && hudMatteLinearRootSig_) && !(hudCoverPso_ && hudCoverRootSig_)))
     {
         return false;
     }
@@ -265,15 +354,42 @@ bool FrameWarpEngine::dispatchHudCoverPass(uint32_t presentSlotIdx, uint32_t wid
         (std::isfinite(presentConfig_.hudDiffThreshold) && presentConfig_.hudDiffThreshold > 0.0f)
             ? std::clamp(presentConfig_.hudDiffThreshold, 0.003f, 0.30f)
             : 0.03f;
-    uint32_t rootConsts[4] { width, height, 0u, 0u };
-    std::memcpy(&rootConsts[2], &hudColorMode, sizeof(float));
-    std::memcpy(&rootConsts[3], &hudDiffThreshold, sizeof(float));
 
-    cmdList_->SetComputeRootSignature(hudCoverRootSig_);
-    cmdList_->SetPipelineState(hudCoverPso_);
-    cmdList_->SetComputeRoot32BitConstants(0, 4, rootConsts, 0);
-    cmdList_->SetComputeRootDescriptorTable(1, gpu);
-    cmdList_->Dispatch((width + 7u) / 8u, (height + 7u) / 8u, 1u);
+    if (hudMatteLinearPso_ && hudMatteLinearRootSig_)
+    {
+        // OutputMode = 2.0f (alpha-only backcompat) keeps existing Latewarp Backbuffer+Hudless+UIColorAlpha
+        // pairing regression-free while upgrading alpha recovery to linear-light matting + grain/closure filters.
+        const float outputMode = 2.0f;
+        const float uiPeakNits = 250.0f;
+        const float grainSuppress = 0.75f;
+        const float closureStrength = 0.75f;
+        uint32_t matteConsts[8] {};
+        matteConsts[0] = width;
+        matteConsts[1] = height;
+        std::memcpy(&matteConsts[2], &hudColorMode, sizeof(float));
+        std::memcpy(&matteConsts[3], &outputMode, sizeof(float));
+        std::memcpy(&matteConsts[4], &hudDiffThreshold, sizeof(float));
+        std::memcpy(&matteConsts[5], &uiPeakNits, sizeof(float));
+        std::memcpy(&matteConsts[6], &grainSuppress, sizeof(float));
+        std::memcpy(&matteConsts[7], &closureStrength, sizeof(float));
+        cmdList_->SetComputeRootSignature(hudMatteLinearRootSig_);
+        cmdList_->SetPipelineState(hudMatteLinearPso_);
+        cmdList_->SetComputeRoot32BitConstants(0, 8, matteConsts, 0);
+        cmdList_->SetComputeRootDescriptorTable(1, gpu);
+        cmdList_->Dispatch((width + 7u) / 8u, (height + 7u) / 8u, 1u);
+    }
+    else
+    {
+        uint32_t rootConsts[4] { width, height, 0u, 0u };
+        std::memcpy(&rootConsts[2], &hudColorMode, sizeof(float));
+        std::memcpy(&rootConsts[3], &hudDiffThreshold, sizeof(float));
+
+        cmdList_->SetComputeRootSignature(hudCoverRootSig_);
+        cmdList_->SetPipelineState(hudCoverPso_);
+        cmdList_->SetComputeRoot32BitConstants(0, 4, rootConsts, 0);
+        cmdList_->SetComputeRootDescriptorTable(1, gpu);
+        cmdList_->Dispatch((width + 7u) / 8u, (height + 7u) / 8u, 1u);
+    }
 
     d3d12::pushTransition(cmdList_, uiColorAlphaTex_, D3D12_RESOURCE_STATE_UNORDERED_ACCESS,
                           D3D12_RESOURCE_STATE_NON_PIXEL_SHADER_RESOURCE);
