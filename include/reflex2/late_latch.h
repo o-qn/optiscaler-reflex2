@@ -215,9 +215,9 @@ class LateLatchMetrics
     void recordLatch(double gainMs, double preWarpWaitMs)
     {
         const float safeGain =
-            (std::isfinite(gainMs) && gainMs > 0.0) ? static_cast<float>(std::min(gainMs, 200.0)) : 0.0f;
+            (std::isfinite(gainMs) && gainMs > 0.0) ? static_cast<float>((std::min) (gainMs, 200.0)) : 0.0f;
         const float safeWait = (std::isfinite(preWarpWaitMs) && preWarpWaitMs > 0.0)
-                                   ? static_cast<float>(std::min(preWarpWaitMs, 200.0))
+                                   ? static_cast<float>((std::min) (preWarpWaitMs, 200.0))
                                    : 0.0f;
 
         gainWindow_[gainNext_] = safeGain;
@@ -242,7 +242,7 @@ class LateLatchMetrics
     {
         if (std::isfinite(preWarpWaitMs) && preWarpWaitMs > 0.0)
         {
-            const float safeWait = static_cast<float>(std::min(preWarpWaitMs, 200.0));
+            const float safeWait = static_cast<float>((std::min) (preWarpWaitMs, 200.0));
             avgPreWarpWaitMs_ = (avgPreWarpWaitMs_ <= 0.0f) ? safeWait : (avgPreWarpWaitMs_ * 0.88f + safeWait * 0.12f);
         }
         ++missedCount_;
@@ -261,7 +261,7 @@ class LateLatchMetrics
         std::memcpy(sorted.data(), gainWindow_.data(), gainCount_ * sizeof(float));
         std::sort(sorted.begin(), sorted.begin() + static_cast<ptrdiff_t>(gainCount_));
         const size_t idx = static_cast<size_t>(std::ceil(0.95 * static_cast<double>(gainCount_))) - 1u;
-        return sorted[std::min(idx, gainCount_ - 1u)];
+        return sorted[(std::min) (idx, gainCount_ - 1u)];
     }
 
   private:
@@ -286,6 +286,8 @@ struct LateLatchJob
 
     CameraConstants sourceCam {};
     CameraConstants anchorCam {};
+    Vec3 worldUpHint {};
+    bool hasWorldUpHint = false;
     Mat4 centeredRenderedW2V {};
     Mat4 renderedProjForWarp {};
     float overscanZoomIn = 0.0f;
@@ -296,6 +298,7 @@ struct LateLatchJob
 
     float orbitMeters = 0.0f;
     float orbitLateralMeters = 0.0f;
+    float translationLeadOffset[3] {};
     float latencyReduction = 1.0f;
     float maxAngleDeg = 20.0f;
     bool fovScaledMaxAngle = false;
@@ -415,6 +418,7 @@ inline bool recomputeLateLatchMatrix(const LateLatchJob& job, const MouseDeltaRi
 
     float relYawDeg = 0.0f;
     float relPitchDeg = 0.0f;
+    const Vec3* upHint = job.hasWorldUpHint ? &job.worldUpHint : nullptr;
     if (sameBasis)
     {
         relYawDeg = softCap(static_cast<float>(anchorDx) * job.signedYawDegPerCount * scale, maxAngle);
@@ -426,23 +430,28 @@ inline bool recomputeLateLatchMatrix(const LateLatchJob& job, const MouseDeltaRi
         const float fullPitchDeg = softCap(static_cast<float>(anchorDy) * job.signedPitchDegPerCount, 45.0f);
         Vec3 fullRight {}, fullUp {}, fullFwd {};
         math::rotateCameraBasis(job.anchorCam.right, job.anchorCam.up, job.anchorCam.fwd, math::degToRad(fullYawDeg),
-                                math::degToRad(fullPitchDeg), fullRight, fullUp, fullFwd);
+                                math::degToRad(fullPitchDeg), fullRight, fullUp, fullFwd, upHint);
         float relYawRad = 0.0f;
         float relPitchRad = 0.0f;
         math::extractCameraDeltaAngles(job.sourceCam.right, job.sourceCam.up, job.sourceCam.fwd, fullRight, fullUp,
-                                       fullFwd, relYawRad, relPitchRad);
+                                       fullFwd, relYawRad, relPitchRad, upHint);
         relYawDeg = softCap(math::radToDeg(relYawRad) * scale, maxAngle);
         relPitchDeg = softCap(math::radToDeg(relPitchRad) * scale, maxAngle);
     }
 
     Vec3 newRight {}, newUp {}, newFwd {};
     math::rotateCameraBasis(job.sourceCam.right, job.sourceCam.up, job.sourceCam.fwd, math::degToRad(relYawDeg),
-                            math::degToRad(relPitchDeg), newRight, newUp, newFwd);
+                            math::degToRad(relPitchDeg), newRight, newUp, newFwd, upHint);
 
     const Vec3 orbitEyeOffset = math::computeOrbitEyeOffset(job.sourceCam.fwd, newFwd, job.orbitMeters,
                                                             job.sourceCam.right, newRight, job.orbitLateralMeters);
-    const Mat4 targetW2V = math::buildWorldToView(orbitEyeOffset, newRight, newUp, newFwd,
-                                                  math::isRightHandedViewToClip(job.sourceCam.viewToClip));
+    Mat4 targetW2V = math::buildWorldToView(orbitEyeOffset, newRight, newUp, newFwd,
+                                            math::isRightHandedViewToClip(job.sourceCam.viewToClip));
+    if (job.translationLeadOffset[0] != 0.0f || job.translationLeadOffset[1] != 0.0f ||
+        job.translationLeadOffset[2] != 0.0f)
+    {
+        math::applyTranslationLeadToWorldToView(targetW2V, job.translationLeadOffset);
+    }
     Mat4 targetProj = math::applyProjectionZoom(job.sourceCam.viewToClip, job.overscanZoomIn, job.debugZoomOut);
     if (job.mirrorPadActive)
     {

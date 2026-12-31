@@ -25,6 +25,9 @@ SHADERS: tuple[tuple[str, str], ...] = (
     ("mirror_pad_rgba_cs", "kMirrorPadRgbaCsBytecode"),
     ("mirror_pad_r_cs", "kMirrorPadRCsBytecode"),
     ("character_mask_cs", "kCharacterMaskCsBytecode"),
+    ("depth_prep_cs", "kDepthPrepCsBytecode"),
+    ("character_mask_qres_cs", "kCharacterMaskQresCsBytecode"),
+    ("temporal_border_cs", "kTemporalBorderCsBytecode"),
 )
 
 

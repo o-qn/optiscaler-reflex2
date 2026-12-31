@@ -2262,6 +2262,18 @@ bool CameraTracker::computeTranslationLeadOffset(float anchorAgeSec, const WarpC
     return true;
 }
 
+bool CameraTracker::getWorldUpHint(Vec3& outHint) const
+{
+    std::scoped_lock lock(mutex_);
+    if (!hasWorldUpHint_)
+    {
+        outHint = Vec3 {};
+        return false;
+    }
+    outHint = worldUpHint_;
+    return true;
+}
+
 size_t CameraTracker::cachedFovBucketCount() const
 {
     std::scoped_lock lock(mutex_);
