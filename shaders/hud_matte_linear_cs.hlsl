@@ -117,7 +117,20 @@ float3 perceptualForGap(float3 raw, float mode)
     return saturate(c);
 }
 
-float singlePixelAlphaBound(float3 bLin, float3 hLin)
+float singlePixelTightBound(float3 bLin, float3 hLin)
+{
+    const float3 bP = max(bLin, 0.0f);
+    const float3 hP = max(hLin, 0.0f);
+    // For hP >= 1.0 (above UI peak white), (bP - hP) / (1 - hP) is invalid for brightening;
+    // rely on color-line regression (dB = (1 - a) * dH) instead of saturating to 1.0.
+    const float3 litDen = max(1.0f - hP, 1.0f / 255.0f);
+    const float3 lit = (bP - hP) / litDen * step(hP, 1.0f - 1.0f / 255.0f);
+    const float3 dim = (hP - bP) / max(hP, 1.0f / 255.0f);
+    const float3 each = max(lit, dim);
+    return saturate(max(each.r, max(each.g, each.b)));
+}
+
+float singlePixelFlatBound(float3 bLin, float3 hLin)
 {
     const float3 bP = max(bLin, 0.0f);
     const float3 hP = max(hLin, 0.0f);
@@ -152,7 +165,8 @@ void main(uint3 dtid : SV_DispatchThreadID)
     const float3 hCenter = decodeToLinearUi(rawHc, ColorMode, peakNits);
     const float gapCenter = maxRgb(abs(perceptualForGap(rawBc, ColorMode) - perceptualForGap(rawHc, ColorMode)));
 
-    const float aBound = singlePixelAlphaBound(bCenter, hCenter);
+    const float tightBound = singlePixelTightBound(bCenter, hCenter);
+    const float flatBound = singlePixelFlatBound(bCenter, hCenter);
     const float gateCenter = smoothstep(lo, hi, gapCenter);
 
     // Accumulate 3x3 neighborhood stats for:
@@ -181,7 +195,7 @@ void main(uint3 dtid : SV_DispatchThreadID)
             if (gapN > lo)
             {
                 ++activeNeighbors;
-                const float an = singlePixelAlphaBound(bn, hn) * smoothstep(lo, hi, gapN);
+                const float an = singlePixelFlatBound(bn, hn) * smoothstep(lo, hi, gapN);
                 if (an >= 0.70f)
                     ++strongNeighbors;
             }
@@ -194,9 +208,11 @@ void main(uint3 dtid : SV_DispatchThreadID)
         }
     }
 
-    float alpha = aBound * gateCenter;
+    float alpha = flatBound * gateCenter;
 
     // Color-line matting refinement when background H varies cleanly across the 3x3 patch.
+    // Uses tightBound (without raw |B - H| apart) so translucent UI over >UiPeakNits HDR highlights
+    // recovers true alpha instead of saturating to 1.0 and trapping the bright background.
     if (sumHH > 0.002f && gapCenter > lo)
     {
         const float oneMinusA = clamp(sumBH / sumHH, 0.0f, 1.0f);
@@ -204,7 +220,7 @@ void main(uint3 dtid : SV_DispatchThreadID)
         const float fitQuality = 1.0f - saturate(residualSq / max(sumHH * 0.25f, 1e-4f));
         const float aLine = 1.0f - oneMinusA;
         if (fitQuality > 0.5f)
-            alpha = max(alpha, lerp(alpha, max(aLine, aBound), fitQuality) * gateCenter);
+            alpha = lerp(alpha, max(aLine, tightBound) * gateCenter, fitQuality);
     }
 
     // Isolated 1-px grain/dither suppression (preserve bright high-contrast 1-px crosshair dots).

@@ -207,7 +207,20 @@ inline HudRgb perceptualForGap(HudRgb raw, int colorMode)
     return { sat(c.r), sat(c.g), sat(c.b) };
 }
 
-inline float singlePixelAlphaBound(HudRgb bLin, HudRgb hLin)
+inline float singlePixelTightBound(HudRgb bLin, HudRgb hLin)
+{
+    auto ch = [](float bc, float hc)
+    {
+        const float bp = (std::max) (bc, 0.0f);
+        const float hp = (std::max) (hc, 0.0f);
+        const float lit = (hp <= 1.0f - 1.0f / 255.0f) ? ((bp - hp) / (std::max) (1.0f - hp, 1.0f / 255.0f)) : 0.0f;
+        const float dim = (hp - bp) / (std::max) (hp, 1.0f / 255.0f);
+        return (std::max) (lit, dim);
+    };
+    return sat((std::max) (ch(bLin.r, hLin.r), (std::max) (ch(bLin.g, hLin.g), ch(bLin.b, hLin.b))));
+}
+
+inline float singlePixelFlatBound(HudRgb bLin, HudRgb hLin)
 {
     auto ch = [](float bc, float hc)
     {
@@ -414,7 +427,8 @@ inline HudMatteResult evaluateLinearHudMattePixel(const HudRgb bb3x3[9], const H
     const float gapCenter = fgdetail::maxRgb(fgdetail::absRgb(fgdetail::subRgb(
         fgdetail::perceptualForGap(bb3x3[4], colorMode), fgdetail::perceptualForGap(hl3x3[4], colorMode))));
 
-    const float aBound = fgdetail::singlePixelAlphaBound(bCenter, hCenter);
+    const float tightBound = fgdetail::singlePixelTightBound(bCenter, hCenter);
+    const float flatBound = fgdetail::singlePixelFlatBound(bCenter, hCenter);
     const float gateCenter = fgdetail::smooth(lo, hi, gapCenter);
 
     float sumBH = 0.0f;
@@ -434,7 +448,7 @@ inline HudMatteResult evaluateLinearHudMattePixel(const HudRgb bb3x3[9], const H
         if (gapN > lo)
         {
             ++activeNeighbors;
-            const float an = fgdetail::singlePixelAlphaBound(bn, hn) * fgdetail::smooth(lo, hi, gapN);
+            const float an = fgdetail::singlePixelFlatBound(bn, hn) * fgdetail::smooth(lo, hi, gapN);
             if (an >= 0.70f)
                 ++strongNeighbors;
         }
@@ -445,7 +459,7 @@ inline HudMatteResult evaluateLinearHudMattePixel(const HudRgb bb3x3[9], const H
         sumBB += fgdetail::dotRgb(dB, dB);
     }
 
-    float alpha = aBound * gateCenter;
+    float alpha = flatBound * gateCenter;
     if (sumHH > 0.002f && gapCenter > lo)
     {
         const float oneMinusA = std::clamp(sumBH / sumHH, 0.0f, 1.0f);
@@ -453,7 +467,7 @@ inline HudMatteResult evaluateLinearHudMattePixel(const HudRgb bb3x3[9], const H
         const float fitQuality = 1.0f - fgdetail::sat(residualSq / (std::max) (sumHH * 0.25f, 1e-4f));
         const float aLine = 1.0f - oneMinusA;
         if (fitQuality > 0.5f)
-            alpha = (std::max) (alpha, (alpha + ((std::max) (aLine, aBound) - alpha) * fitQuality) * gateCenter);
+            alpha = alpha + ((std::max) (aLine, tightBound) * gateCenter - alpha) * fitQuality;
     }
 
     if (grainSuppress > 0.01f && activeNeighbors == 0 && gapCenter < hi * 4.0f)

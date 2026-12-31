@@ -230,6 +230,31 @@ void testSemiTransparentColorLineMatting()
     assert(approxEq(comp.r, expectedComp.r, 0.02f));
     assert(approxEq(comp.g, expectedComp.g, 0.02f));
     assert(approxEq(comp.b, expectedComp.b, 0.02f));
+
+    // 2. Regression: 50% translucent HUD (U = 0.5) over varying 500-1200 nit HDR sun/sky highlights
+    //    (H = 2.0..4.8 in 250-nit UI units) must NOT saturate alpha to 1.0 via raw |B - H| apart.
+    const HudRgb uHalf { 0.5f, 0.5f, 0.5f };
+    const HudRgb hSun1 { 2.0f, 1.8f, 1.6f }; // ~500 nits
+    const HudRgb hSun2 { 4.8f, 4.4f, 4.0f }; // ~1200 nits
+    HudRgb bbSun[9] {};
+    HudRgb hlSun[9] {};
+    for (int i = 0; i < 9; ++i)
+    {
+        const HudRgb h = ((i % 2) == 0) ? hSun2 : hSun1;
+        hlSun[i] = toScrgb(h);
+        const float peakScale = 250.0f / 80.0f;
+        bbSun[i] = {
+            (0.5f * uHalf.r + 0.5f * h.r) * peakScale,
+            (0.5f * uHalf.g + 0.5f * h.g) * peakScale,
+            (0.5f * uHalf.b + 0.5f * h.b) * peakScale,
+        };
+    }
+    const HudMatteResult sunRes = evaluateLinearHudMattePixel(bbSun, hlSun, 2, 1, 0.03f, 250.0f, 1.0f, 0.75f);
+    assert(!sunRes.hasNonFinite);
+    assert(approxEq(sunRes.alpha, 0.5f, 0.02f));
+    assert(approxEq(sunRes.uiPremul.r, 0.25f, 0.02f));
+    assert(approxEq(sunRes.uiPremul.g, 0.25f, 0.02f));
+    assert(approxEq(sunRes.uiPremul.b, 0.25f, 0.02f));
 }
 
 void testGrainRejectionClosureAndExtremeHdrSafety()

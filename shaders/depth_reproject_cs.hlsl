@@ -7,7 +7,10 @@
 // Resource & CB Layout (for Phase 3 engine wiring):
 //   t0: CurDepthTex         (Texture2D<float>, frame N depth)
 //   t1: PrevDepthTex        (Texture2D<float>, optional frame N-1 depth; bind t0 dummy if unused)
-//   t2: MvTex               (Texture2D<float4>, optional motion vectors cur->prev in px; dummy if unused)
+//   t2: MvTex               (Texture2D<float4>, optional OBJECT-RELATIVE motion vectors cur->prev in px;
+//                            camera rotation MUST be subtracted out first because PhaseToCurClip/PhaseToPrevClip
+//                            already account for camera rotation; feeding full DLSS/FSR camera+object MVs directly
+//                            would double-count camera rotation. Bind dummy if unused.)
 //   u0: ReprojectedDepthOut (RWTexture2D<float>, R32_FLOAT, Width x Height)
 //   b0: DepthReprojectCameras (128B CBV):
 //         @0  row_major float4x4 PhaseToCurClip  (phaseT clip -> frame N clip)
