@@ -83,6 +83,7 @@ if(REFLEX2_BUILD_TESTS)
     reflex2_add_test(test_engine_policy tests/test_engine_policy.cpp)
     reflex2_add_test(test_shader_math tests/test_shader_math.cpp)
     reflex2_add_test(test_depth_prep_and_border tests/test_depth_prep_and_border.cpp)
+    reflex2_add_test(test_fg_depth_and_hud tests/test_fg_depth_and_hud.cpp)
 
     find_package(Python3 COMPONENTS Interpreter)
     if(Python3_FOUND)
