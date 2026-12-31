@@ -124,6 +124,7 @@ class CameraTracker
     float estimatedPivotVerticalOffset() const;
     uint32_t pivotSampleCount() const;
     Vec3 estimatedLinearVelocity() const;
+    bool getWorldUpHint(Vec3& outHint) const;
     bool computeTranslationLeadOffset(float anchorAgeSec, const WarpConfig& cfg, float outOffset[3]) const;
     size_t cachedFovBucketCount() const;
 

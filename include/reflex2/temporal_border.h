@@ -128,7 +128,7 @@ inline Mat4 tbDToMat4(const double d[16])
 
 inline float tbLinearDist(float d, float effM10, float projM14)
 {
-    return std::fabs(projM14 / std::max(std::fabs(d - effM10), 1e-6f));
+    return std::fabs(projM14 / (std::max) (std::fabs(d - effM10), 1e-6f));
 }
 
 inline bool tbIsHeldDepth(float d, float nearestDepth, bool inverted)
@@ -157,7 +157,7 @@ struct TemporalBorderStats
 // Matches shaders/temporal_border_cs.hlsl and shaders/edge_blur_cs.hlsl perceptualLuma().
 inline float evaluateTemporalBorderPerceptualLuma(float r, float g, float b)
 {
-    const float y = std::max(0.0f, r * 0.2126f + g * 0.7152f + b * 0.0722f);
+    const float y = (std::max) (0.0f, r * 0.2126f + g * 0.7152f + b * 0.0722f);
     return (y <= 1.0f) ? y : (1.0f + 0.25f * std::log2(y));
 }
 
@@ -274,10 +274,10 @@ inline void evaluateDepthPrepGunMask(const float* rawDepth, uint32_t width, uint
                 {
                     const uint32_t sx = tx * 2u;
                     const uint32_t sy = ty * 2u;
-                    sMin8[ty][tx] = std::min(std::min(sMin16[sy][sx], sMin16[sy][sx + 1u]),
-                                             std::min(sMin16[sy + 1u][sx], sMin16[sy + 1u][sx + 1u]));
-                    sMax8[ty][tx] = std::max(std::max(sMax16[sy][sx], sMax16[sy][sx + 1u]),
-                                             std::max(sMax16[sy + 1u][sx], sMax16[sy + 1u][sx + 1u]));
+                    sMin8[ty][tx] = (std::min) ((std::min) (sMin16[sy][sx], sMin16[sy][sx + 1u]),
+                                                (std::min) (sMin16[sy + 1u][sx], sMin16[sy + 1u][sx + 1u]));
+                    sMax8[ty][tx] = (std::max) ((std::max) (sMax16[sy][sx], sMax16[sy][sx + 1u]),
+                                                (std::max) (sMax16[sy + 1u][sx], sMax16[sy + 1u][sx + 1u]));
                 }
             }
 
@@ -291,10 +291,10 @@ inline void evaluateDepthPrepGunMask(const float* rawDepth, uint32_t width, uint
                         continue;
                     const uint32_t sx = tx * 2u;
                     const uint32_t sy = ty * 2u;
-                    const float mn = std::min(std::min(sMin8[sy][sx], sMin8[sy][sx + 1u]),
-                                              std::min(sMin8[sy + 1u][sx], sMin8[sy + 1u][sx + 1u]));
-                    const float mx = std::max(std::max(sMax8[sy][sx], sMax8[sy][sx + 1u]),
-                                              std::max(sMax8[sy + 1u][sx], sMax8[sy + 1u][sx + 1u]));
+                    const float mn = (std::min) ((std::min) (sMin8[sy][sx], sMin8[sy][sx + 1u]),
+                                                 (std::min) (sMin8[sy + 1u][sx], sMin8[sy + 1u][sx + 1u]));
+                    const float mx = (std::max) ((std::max) (sMax8[sy][sx], sMax8[sy][sx + 1u]),
+                                                 (std::max) (sMax8[sy + 1u][sx], sMax8[sy + 1u][sx + 1u]));
                     outPyramid[static_cast<size_t>(py) * outPyrW + px] = { mn, mx };
                 }
             }
@@ -329,7 +329,7 @@ inline void evaluateDepthPrepGunMask(const float* rawDepth, uint32_t width, uint
                         if (ox == 0 || oy == 0)
                         {
                             ++held4Neighbors;
-                            minHeldZ = std::min(minHeldZ, detail::tbLinearDist(dn, effM10, projM14));
+                            minHeldZ = (std::min) (minHeldZ, detail::tbLinearDist(dn, effM10, projM14));
                         }
                     }
                 }
@@ -372,23 +372,24 @@ inline void evaluateQuarterResCharMask(const DepthPyramidTexel* pyramid, uint32_
     { return detail::tbLinearDist(nearDepthAt(x, y), effM10, projM14); };
 
     const int stepX =
-        std::max(2, static_cast<int>(std::min(static_cast<float>(outW) * 0.04f, static_cast<float>(outH) * 0.085f)));
-    const int stepY = std::max(2, static_cast<int>(static_cast<float>(outH) * 0.055f));
+        (std::max) (2,
+                    static_cast<int>((std::min) (static_cast<float>(outW) * 0.04f, static_cast<float>(outH) * 0.085f)));
+    const int stepY = (std::max) (2, static_cast<int>(static_cast<float>(outH) * 0.055f));
 
     const auto isSilhouetteCore = [&](int x, int y, float z, float& outLeft, float& outRight) -> bool
     {
         const float zThresh = z * 1.09f;
         float left = nearDistAt(x - stepX, y);
         if (left <= zThresh)
-            left = std::max(left, nearDistAt(x - 3 * stepX, y));
+            left = (std::max) (left, nearDistAt(x - 3 * stepX, y));
         if (left <= zThresh)
-            left = std::max(left, nearDistAt(x - 6 * stepX, y));
+            left = (std::max) (left, nearDistAt(x - 6 * stepX, y));
 
         float right = nearDistAt(x + stepX, y);
         if (right <= zThresh)
-            right = std::max(right, nearDistAt(x + 3 * stepX, y));
+            right = (std::max) (right, nearDistAt(x + 3 * stepX, y));
         if (right <= zThresh)
-            right = std::max(right, nearDistAt(x + 6 * stepX, y));
+            right = (std::max) (right, nearDistAt(x + 6 * stepX, y));
 
         outLeft = left;
         outRight = right;
@@ -397,22 +398,22 @@ inline void evaluateQuarterResCharMask(const DepthPyramidTexel* pyramid, uint32_
 
         float up = nearDistAt(x, y - stepY);
         if (up <= zThresh)
-            up = std::max(up, nearDistAt(x, y - 3 * stepY));
+            up = (std::max) (up, nearDistAt(x, y - 3 * stepY));
         if (up <= zThresh)
-            up = std::max(up, nearDistAt(x, y - 6 * stepY));
+            up = (std::max) (up, nearDistAt(x, y - 6 * stepY));
         if (up > zThresh)
         {
             float down = nearDistAt(x, y + stepY);
             if (down <= zThresh)
-                down = std::max(down, nearDistAt(x, y + 3 * stepY));
+                down = (std::max) (down, nearDistAt(x, y + 3 * stepY));
             if (down <= zThresh)
-                down = std::max(down, nearDistAt(x, y + 6 * stepY));
+                down = (std::max) (down, nearDistAt(x, y + 6 * stepY));
             return (down > zThresh);
         }
         return false;
     };
 
-    const int footStepPx = std::max(1, static_cast<int>(static_cast<float>(outH) * 0.015f));
+    const int footStepPx = (std::max) (1, static_cast<int>(static_cast<float>(outH) * 0.015f));
     std::vector<uint8_t> core(total, 0u);
     const float invH = 1.0f / static_cast<float>(outH);
     const float halfW = 0.5f * static_cast<float>(outW);
@@ -543,10 +544,10 @@ inline TemporalBorderStats evaluateTemporalBorderCoverage(uint32_t width, uint32
                 continue;
 
             ++stats.uncoveredPixels;
-            const float overX = std::max(std::fabs(from[0]) / from[3] - 1.0f, 0.0f) * (0.5f * wF);
-            const float overY = std::max(std::fabs(from[1]) / from[3] - 1.0f, 0.0f) * (0.5f * hF);
-            const float seamRamp = detail::tbSmoothstep(0.0f, 5.0f, std::max(overX, overY));
-            stats.maxSeamBlend = std::max(stats.maxSeamBlend, seamRamp);
+            const float overX = (std::max) (std::fabs(from[0]) / from[3] - 1.0f, 0.0f) * (0.5f * wF);
+            const float overY = (std::max) (std::fabs(from[1]) / from[3] - 1.0f, 0.0f) * (0.5f * hF);
+            const float seamRamp = detail::tbSmoothstep(0.0f, 5.0f, (std::max) (overX, overY));
+            stats.maxSeamBlend = (std::max) (stats.maxSeamBlend, seamRamp);
 
             float prevConf = 0.0f;
             if (hasPrevFrame)
@@ -561,10 +562,10 @@ inline TemporalBorderStats evaluateTemporalBorderCoverage(uint32_t width, uint32
                 {
                     const float pu = (prevClip[0] / prevClip[3]) * 0.5f + 0.5f;
                     const float pv = (prevClip[1] / prevClip[3]) * -0.5f + 0.5f;
-                    const float edgeDist = std::min(std::min(pu - margin, (1.0f - margin) - pu),
-                                                    std::min(pv - margin, (1.0f - margin) - pv));
+                    const float edgeDist = (std::min) ((std::min) (pu - margin, (1.0f - margin) - pu),
+                                                       (std::min) (pv - margin, (1.0f - margin) - pv));
                     if (edgeDist >= 0.0f && sampleMask(prevMask, pu, pv) < 0.05f)
-                        prevConf = detail::tbSmoothstep(0.0f, std::max(margin, 0.005f), edgeDist);
+                        prevConf = detail::tbSmoothstep(0.0f, (std::max) (margin, 0.005f), edgeDist);
                 }
             }
 

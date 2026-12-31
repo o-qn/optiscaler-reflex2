@@ -566,8 +566,10 @@ void FrameWarpEngine::dispatchCharacterMaskPass(uint32_t presentSlotIdx, uint32_
         d3d12::resolveDepthInverted(sourceCam.depthInverted, presentConfig_.depthInvertedOverride);
     DepthMaskProjectionParams charProj {};
     const bool hasCharProj = tryComputeDepthMaskProjectionParams(sourceCam.viewToClip, 0.0f, charProj);
-    const bool useQres = depthPyramidReady && charMaskQresPso_ && charMaskQresRootSig_ && depthPyramidTex_ &&
-                         depthPyramidW_ > 0u && depthPyramidH_ > 0u;
+    // Keep full-res incoming masks (autoStaticHud / gunMask) on character_mask_cs so 1-2 px
+    // crosshairs/sights are not point-sampled down to 1/4-res.
+    const bool useQres = !inOutMask && depthPyramidReady && charMaskQresPso_ && charMaskQresRootSig_ &&
+                         depthPyramidTex_ && depthPyramidW_ > 0u && depthPyramidH_ > 0u;
     if (hostFgActive || fgPhase.isGenerated || fgPhase.multiplier != 1u || !depthMatchesFrame || !depthTex ||
         depthTexW == 0u || depthTexH == 0u || effectiveDepthInverted != sourceCam.depthInverted ||
         (!useQres && (!charMaskPso_ || !charMaskRootSig_)) || !auxHeap_ || !slot.charMaskCbBuf || !slot.charMaskCbMap ||

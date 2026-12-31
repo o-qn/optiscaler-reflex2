@@ -2611,7 +2611,7 @@ bool FrameWarpEngine::onBeforePresent(ID3D12CommandQueue* queue, ID3D12Resource*
     float transLeadMeters = 0.0f;
     const bool hasTransLead =
         (presentConfig_.translationLeadScale > 0.0f && !useUniversalPath &&
-         cameraTracker_.computeTranslationLeadOffset(std::max(0.0f, presentStatus_.lastAnchorAgeMs * 0.001f),
+         cameraTracker_.computeTranslationLeadOffset((std::max) (0.0f, presentStatus_.lastAnchorAgeMs * 0.001f),
                                                      presentConfig_, transLeadOffset));
     if (hasTransLead)
     {
@@ -2916,6 +2916,7 @@ bool FrameWarpEngine::onBeforePresent(ID3D12CommandQueue* queue, ID3D12Resource*
         latchJob.matrixMap = slot.matrixMap;
         latchJob.sourceCam = sourceCam;
         latchJob.anchorCam = anchorCam;
+        latchJob.hasWorldUpHint = cameraTracker_.getWorldUpHint(latchJob.worldUpHint);
         latchJob.centeredRenderedW2V = centeredRenderedW2V;
         latchJob.renderedProjForWarp = renderedProjForWarp;
         latchJob.overscanZoomIn = presentConfig_.overscanZoomIn;
@@ -3315,7 +3316,8 @@ bool FrameWarpEngine::onBeforePresent(ID3D12CommandQueue* queue, ID3D12Resource*
                 pitchDeltaDeg = fPitch;
                 math::rotateCameraBasis(latchJob.sourceCam.right, latchJob.sourceCam.up, latchJob.sourceCam.fwd,
                                         math::degToRad(fYaw), math::degToRad(fPitch), borderTargetCam.right,
-                                        borderTargetCam.up, borderTargetCam.fwd);
+                                        borderTargetCam.up, borderTargetCam.fwd,
+                                        latchJob.hasWorldUpHint ? &latchJob.worldUpHint : nullptr);
                 reversalScaleEma_ = fRev;
                 finalEndUs = (wakeUs > latchJob.totalBackUs) ? (wakeUs - latchJob.totalBackUs) : wakeUs;
                 if (haveAnchorMouse && finalEndUs < floorUs)
@@ -3470,10 +3472,10 @@ bool FrameWarpEngine::onBeforePresent(ID3D12CommandQueue* queue, ID3D12Resource*
         sourceCam.fovYRad < 3.0f && std::isfinite(yawDeltaDeg) && std::isfinite(pitchDeltaDeg))
     {
         const float aspect = static_cast<float>(width) / static_cast<float>(height);
-        const float tanHalfV = std::max(std::tan(sourceCam.fovYRad * 0.5f), 1e-4f);
-        const float tanHalfH = std::max(tanHalfV * aspect, 1e-4f);
-        const float rawFx = std::tan(std::min(std::fabs(math::degToRad(yawDeltaDeg)), 1.45f)) / (2.0f * tanHalfH);
-        const float rawFy = std::tan(std::min(std::fabs(math::degToRad(pitchDeltaDeg)), 1.45f)) / (2.0f * tanHalfV);
+        const float tanHalfV = (std::max) (std::tan(sourceCam.fovYRad * 0.5f), 1e-4f);
+        const float tanHalfH = (std::max) (tanHalfV * aspect, 1e-4f);
+        const float rawFx = std::tan((std::min) (std::fabs(math::degToRad(yawDeltaDeg)), 1.45f)) / (2.0f * tanHalfH);
+        const float rawFy = std::tan((std::min) (std::fabs(math::degToRad(pitchDeltaDeg)), 1.45f)) / (2.0f * tanHalfV);
         const float padFracX = useMirrorPad ? (static_cast<float>(padPx) / static_cast<float>(width)) : 0.0f;
         const float padFracY = useMirrorPad ? (static_cast<float>(padPx) / static_cast<float>(height)) : 0.0f;
         const float fx = std::clamp(rawFx - padFracX, 0.0f, 1.0f);
