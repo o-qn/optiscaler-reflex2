@@ -3080,10 +3080,16 @@ bool FrameWarpEngine::onBeforePresent(ID3D12CommandQueue* queue, ID3D12Resource*
                 prevBackbufferFrameId_ = targetFrameId;
                 hasPrevBackbufferFrameId_ = true;
             }
+            else
+            {
+                hasPrevBackbufferFrameId_ = false;
+                temporalHud_.reset();
+            }
         }
         else if (saveHudlessPrevCopy)
         {
             hasPrevBackbufferFrameId_ = false;
+            temporalHud_.reset();
         }
         if (willSavePrevBorder)
         {
