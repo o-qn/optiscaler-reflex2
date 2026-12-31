@@ -79,6 +79,27 @@ reflex2_debug inspect-fg --mult 3 --queue-depth 3 --yaw-dps 240 --fps 60 --fov-d
 reflex2_debug inspect-fg --mult 4 --queue-depth 4 --format json
 ```
 
+### 11. Inspect 6-DOF MV camera solver & virtual pitch (`inspect-mv6dof`)
+Builds a synthetic 16×12 full-frustum depth+MV grid with combat strafing and moving-object outliers, comparing `estimateRotationFromMvGrid` against joint 6-DOF `(ω, t)` Cauchy IRLS + virtual world-up pitch correction:
+```bash
+reflex2_debug inspect-mv6dof --yaw-deg 3 --pitch-deg 1.5 --strafe-mps 6 --fps 60 --depth-m 4 --outliers 20
+reflex2_debug inspect-mv6dof --format json
+```
+
+### 12. Inspect gamepad analog-stick curve calibration (`inspect-stick`)
+Simulates a deadzone + power-law analog-stick ramp (`ω = k * max(0, |s| - z)^p`), fits the response curve online, and reports recovered parameters, rate RMSE (°/s), and lead-angle error (°):
+```bash
+reflex2_debug inspect-stick --max-dps 360 --deadzone 0.10 --exp 2.0 --curve-frames 40 --anchor-age-ms 20
+reflex2_debug inspect-stick --format json
+```
+
+### 13. Benchmark Huber-IRLS calibration vs legacy median window (`inspect-calib`)
+Compares legacy `CameraTracker` median-window convergence/outlier resilience/fixed-FOV scaling/constant-gain residual against Huber-IRLS + continuous `tan(fov/2)^γ` + 2-parameter mouse-accel curve fitting:
+```bash
+reflex2_debug inspect-calib --sens 0.06 --fov-deg 70 --ads-fov-deg 30 --accel 0.00015
+reflex2_debug inspect-calib --format json
+```
+
 ## JSONL Trace Format (`include/reflex2/trace_log.h`)
 
 Each line is a compact JSON object with `"t"` (event type) and `"ts"` (microseconds):
