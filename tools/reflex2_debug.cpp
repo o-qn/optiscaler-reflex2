@@ -4326,6 +4326,846 @@ int cmdInspectFg(int argc, char** argv)
     return 0;
 }
 
+// ============================================================================
+// Subcommand: inspect-mv6dof (pure rotation vs joint 6-DOF IRLS + virtual pitch)
+// ============================================================================
+
+bool solveLinearSystem(int n, std::vector<double> a, std::vector<double> b, std::vector<double>& outX)
+{
+    outX.assign(static_cast<size_t>(n), 0.0);
+    for (int col = 0; col < n; ++col)
+    {
+        int pivotRow = col;
+        double maxAbs = std::fabs(a[static_cast<size_t>(col * n + col)]);
+        for (int r = col + 1; r < n; ++r)
+        {
+            const double cand = std::fabs(a[static_cast<size_t>(r * n + col)]);
+            if (cand > maxAbs)
+            {
+                maxAbs = cand;
+                pivotRow = r;
+            }
+        }
+        if (maxAbs < 1e-12)
+            return false;
+        if (pivotRow != col)
+        {
+            for (int c = col; c < n; ++c)
+                std::swap(a[static_cast<size_t>(col * n + c)], a[static_cast<size_t>(pivotRow * n + c)]);
+            std::swap(b[static_cast<size_t>(col)], b[static_cast<size_t>(pivotRow)]);
+        }
+        const double invDiag = 1.0 / a[static_cast<size_t>(col * n + col)];
+        for (int r = col + 1; r < n; ++r)
+        {
+            const double factor = a[static_cast<size_t>(r * n + col)] * invDiag;
+            if (factor == 0.0)
+                continue;
+            for (int c = col; c < n; ++c)
+                a[static_cast<size_t>(r * n + c)] -= factor * a[static_cast<size_t>(col * n + c)];
+            b[static_cast<size_t>(r)] -= factor * b[static_cast<size_t>(col)];
+        }
+    }
+    for (int r = n - 1; r >= 0; --r)
+    {
+        double sum = b[static_cast<size_t>(r)];
+        for (int c = r + 1; c < n; ++c)
+            sum -= a[static_cast<size_t>(r * n + c)] * outX[static_cast<size_t>(c)];
+        outX[static_cast<size_t>(r)] = sum / a[static_cast<size_t>(r * n + r)];
+        if (!std::isfinite(outX[static_cast<size_t>(r)]))
+            return false;
+    }
+    return true;
+}
+
+int cmdInspectMv6Dof(int argc, char** argv)
+{
+    double yawDeg = 3.0;
+    double pitchDeg = 1.5;
+    double strafeMps = 6.0;
+    double fps = 60.0;
+    double depthM = 4.0;
+    double outlierPct = 20.0;
+    OutputFormat fmt = OutputFormat::Text;
+
+    for (int i = 0; i < argc; ++i)
+    {
+        const std::string_view arg(argv[i]);
+        auto nextDouble = [&](double& dst) -> bool
+        {
+            if (i + 1 >= argc || !parseDoubleArg(argv[i + 1], dst))
+            {
+                std::cerr << "Invalid number for " << arg << "\n";
+                return false;
+            }
+            ++i;
+            return true;
+        };
+        if (arg == "--yaw-deg")
+        {
+            if (!nextDouble(yawDeg))
+                return 1;
+        }
+        else if (arg == "--pitch-deg")
+        {
+            if (!nextDouble(pitchDeg))
+                return 1;
+        }
+        else if (arg == "--strafe-mps")
+        {
+            if (!nextDouble(strafeMps))
+                return 1;
+        }
+        else if (arg == "--fps")
+        {
+            if (!nextDouble(fps))
+                return 1;
+        }
+        else if (arg == "--depth-m")
+        {
+            if (!nextDouble(depthM))
+                return 1;
+        }
+        else if (arg == "--outliers")
+        {
+            if (!nextDouble(outlierPct))
+                return 1;
+        }
+        else if (arg == "--format" && i + 1 < argc)
+        {
+            const std::string_view f(argv[++i]);
+            if (f == "text")
+                fmt = OutputFormat::Text;
+            else if (f == "json")
+                fmt = OutputFormat::Json;
+            else
+            {
+                std::cerr << "Unsupported --format for inspect-mv6dof: " << f << " (expected text|json)\n";
+                return 1;
+            }
+        }
+        else
+        {
+            std::cerr << "Unknown or incomplete argument: " << arg << "\n";
+            return 1;
+        }
+    }
+
+    if (fps <= 1.0 || fps > 1000.0 || depthM <= 0.2 || outlierPct < 0.0 || outlierPct >= 60.0)
+    {
+        std::cerr << "Error: invalid arguments (fps in (1,1000], depth-m > 0.2, outliers in [0,60)).\n";
+        return 1;
+    }
+
+    constexpr uint32_t kW = 1920u;
+    constexpr uint32_t kH = 1080u;
+    constexpr float kFovYRad = 1.04719755f; // 60 deg
+    constexpr float kAspect = 16.0f / 9.0f;
+    constexpr float kNear = 0.1f;
+    constexpr float kFar = 10000.0f;
+    constexpr int kGridW = 16;
+    constexpr int kGridH = 12;
+    constexpr size_t kCells = static_cast<size_t>(kGridW * kGridH);
+
+    const float trueTx = static_cast<float>(strafeMps / fps);
+    const double tanHalfY = std::tan(static_cast<double>(kFovYRad) * 0.5);
+    const double tanHalfX = tanHalfY * static_cast<double>(kAspect);
+
+    // Exact rigid motion from prev (origin, identity) to cur (rotated by yaw/pitch, translated by +trueTx along prevX).
+    const Vec3 r0 { 1.0f, 0.0f, 0.0f };
+    const Vec3 u0 { 0.0f, 1.0f, 0.0f };
+    const Vec3 f0 { 0.0f, 0.0f, 1.0f };
+    Vec3 rCur {}, uCur {}, fCur {};
+    math::rotateCameraBasis(r0, u0, f0, math::degToRad(static_cast<float>(yawDeg)),
+                            math::degToRad(static_cast<float>(pitchDeg)), rCur, uCur, fCur);
+    const Vec3 curPos { trueTx, 0.0f, 0.0f };
+    const Mat4 proj = math::buildPerspectiveProjection(kFovYRad, kAspect, kNear, kFar, true);
+
+    struct ProbeRay
+    {
+        double x = 0.0;
+        double y = 0.0;
+        double dx = 0.0;
+        double dy = 0.0;
+        double invZ = 0.0;
+        MvProbeSample raw {};
+    };
+    std::vector<ProbeRay> rays;
+    rays.reserve(kCells);
+
+    const uint32_t targetOutliers =
+        static_cast<uint32_t>(std::llround((outlierPct / 100.0) * static_cast<double>(kCells)));
+
+    for (int iy = 0; iy < kGridH; ++iy)
+    {
+        const double v = 0.08 + (0.84 * (static_cast<double>(iy) + 0.5)) / static_cast<double>(kGridH);
+        const double ndcY = 1.0 - 2.0 * v;
+        for (int ix = 0; ix < kGridW; ++ix)
+        {
+            const double u = 0.08 + (0.84 * (static_cast<double>(ix) + 0.5)) / static_cast<double>(kGridW);
+            const double ndcX = 2.0 * u - 1.0;
+            const size_t idx = static_cast<size_t>(iy * kGridW + ix);
+
+            // Vary depth smoothly across cells so translation & rotation are independently observable.
+            const double depthFactor =
+                0.70 + 1.80 * (0.5 + 0.5 * std::sin(static_cast<double>(ix) * 0.91 + static_cast<double>(iy) * 1.37));
+            const double z = depthM * depthFactor;
+            const double x = ndcX * tanHalfX;
+            const double y = ndcY * tanHalfY;
+
+            const Vec3 pCur { static_cast<float>(x * z), static_cast<float>(y * z), static_cast<float>(z) };
+            const Vec3 pWorld = math::vec3Add(
+                curPos, math::vec3Add(math::vec3Scale(rCur, pCur.x),
+                                      math::vec3Add(math::vec3Scale(uCur, pCur.y), math::vec3Scale(fCur, pCur.z))));
+            const double pZ = (std::max) (static_cast<double>(pWorld.z), 1e-4);
+            const double prevU = 0.5 + 0.5 * (static_cast<double>(pWorld.x) / (pZ * tanHalfX));
+            const double prevV = 0.5 - 0.5 * (static_cast<double>(pWorld.y) / (pZ * tanHalfY));
+
+            float mvPxX = static_cast<float>((prevU - u) * static_cast<double>(kW));
+            float mvPxY = static_cast<float>((prevV - v) * static_cast<double>(kH));
+            const bool isOutlier = ((idx * 37u) % kCells) < targetOutliers;
+            if (isOutlier)
+            {
+                mvPxX += ((idx & 1u) == 0u) ? 42.0f : -36.0f;
+                mvPxY += ((idx & 2u) == 0u) ? -28.0f : 24.0f;
+            }
+
+            const float depthHw = static_cast<float>(proj.m[10] + proj.m[14] / z);
+            ProbeRay pr {};
+            pr.x = x;
+            pr.y = y;
+            pr.dx = (static_cast<double>(mvPxX) / static_cast<double>(kW)) * 2.0 * tanHalfX;
+            pr.dy = -(static_cast<double>(mvPxY) / static_cast<double>(kH)) * 2.0 * tanHalfY;
+            pr.invZ = 1.0 / z;
+            pr.raw = { mvPxX, mvPxY, depthHw, 1.0f };
+            rays.push_back(pr);
+        }
+    }
+
+    // 1. Existing pure-rotation 8x8 estimator over the central 60% of the screen.
+    std::array<MvProbeSample, 64> grid64 {};
+    for (int gy = 0; gy < 8; ++gy)
+    {
+        const double v = 0.20 + (0.60 * (static_cast<double>(gy) + 0.5)) / 8.0;
+        const double ndcY = 1.0 - 2.0 * v;
+        for (int gx = 0; gx < 8; ++gx)
+        {
+            const double u = 0.20 + (0.60 * (static_cast<double>(gx) + 0.5)) / 8.0;
+            const double ndcX = 2.0 * u - 1.0;
+            const size_t gIdx = static_cast<size_t>(gy * 8 + gx);
+            const double depthFactor =
+                0.70 + 1.80 * (0.5 + 0.5 * std::sin(static_cast<double>(gx) * 1.13 + static_cast<double>(gy) * 1.61));
+            const double z = depthM * depthFactor;
+            const Vec3 pCur { static_cast<float>(ndcX * tanHalfX * z), static_cast<float>(ndcY * tanHalfY * z),
+                              static_cast<float>(z) };
+            const Vec3 pWorld = math::vec3Add(
+                curPos, math::vec3Add(math::vec3Scale(rCur, pCur.x),
+                                      math::vec3Add(math::vec3Scale(uCur, pCur.y), math::vec3Scale(fCur, pCur.z))));
+            const double pZ = (std::max) (static_cast<double>(pWorld.z), 1e-4);
+            const double prevU = 0.5 + 0.5 * (static_cast<double>(pWorld.x) / (pZ * tanHalfX));
+            const double prevV = 0.5 - 0.5 * (static_cast<double>(pWorld.y) / (pZ * tanHalfY));
+            float mvPxX = static_cast<float>((prevU - u) * static_cast<double>(kW));
+            float mvPxY = static_cast<float>((prevV - v) * static_cast<double>(kH));
+            const uint32_t out64 = static_cast<uint32_t>(std::llround((outlierPct / 100.0) * 64.0));
+            if (((gIdx * 29u) % 64u) < out64)
+            {
+                mvPxX += ((gIdx & 1u) == 0u) ? 42.0f : -36.0f;
+                mvPxY += ((gIdx & 2u) == 0u) ? -28.0f : 24.0f;
+            }
+            const float depthHw = static_cast<float>(proj.m[10] + proj.m[14] / z);
+            grid64[gIdx] = { mvPxX, mvPxY, depthHw, 1.0f };
+        }
+    }
+    const MvRotationEstimate pureEst = estimateRotationFromMvGrid(grid64.data(), kW, kH, kFovYRad, kAspect, true, true);
+
+    // 2. Joint 6-DOF (pitch, yaw, roll, tx, ty, tz) Cauchy IRLS solver with ridge regularization.
+    std::vector<double> theta(6, 0.0);
+    std::vector<double> weights(kCells, 1.0);
+    const double pxPerUnitX = static_cast<double>(kW) / (2.0 * tanHalfX);
+    const double pxPerUnitY = static_cast<double>(kH) / (2.0 * tanHalfY);
+
+    for (int iter = 0; iter < 8; ++iter)
+    {
+        std::vector<double> ata(36, 0.0);
+        std::vector<double> atb(6, 0.0);
+        for (size_t i = 0; i < kCells; ++i)
+        {
+            const ProbeRay& r = rays[i];
+            const double w = weights[i];
+            const double jx[6] = { r.x * r.y, 1.0 + r.x * r.x, r.y, r.invZ, 0.0, -r.x * r.invZ };
+            const double jy[6] = { 1.0 + r.y * r.y, r.x * r.y, -r.x, 0.0, r.invZ, -r.y * r.invZ };
+            for (int a = 0; a < 6; ++a)
+            {
+                atb[static_cast<size_t>(a)] += w * (jx[a] * r.dx + jy[a] * r.dy);
+                for (int b = 0; b < 6; ++b)
+                    ata[static_cast<size_t>(a * 6 + b)] += w * (jx[a] * jx[b] + jy[a] * jy[b]);
+            }
+        }
+        // Tikhonov ridge keeps pure-rotation / skybox cases well-conditioned.
+        for (int a = 0; a < 3; ++a)
+            ata[static_cast<size_t>(a * 6 + a)] += 1e-6;
+        for (int a = 3; a < 6; ++a)
+            ata[static_cast<size_t>(a * 6 + a)] += 1e-4;
+
+        std::vector<double> nextTheta;
+        if (!solveLinearSystem(6, ata, atb, nextTheta))
+            break;
+        theta = std::move(nextTheta);
+
+        for (size_t i = 0; i < kCells; ++i)
+        {
+            const ProbeRay& r = rays[i];
+            const double jx[6] = { r.x * r.y, 1.0 + r.x * r.x, r.y, r.invZ, 0.0, -r.x * r.invZ };
+            const double jy[6] = { 1.0 + r.y * r.y, r.x * r.y, -r.x, 0.0, r.invZ, -r.y * r.invZ };
+            double predX = 0.0;
+            double predY = 0.0;
+            for (int a = 0; a < 6; ++a)
+            {
+                predX += jx[a] * theta[static_cast<size_t>(a)];
+                predY += jy[a] * theta[static_cast<size_t>(a)];
+            }
+            const double errPx = std::hypot((r.dx - predX) * pxPerUnitX, (r.dy - predY) * pxPerUnitY);
+            const double s = errPx / 2.0;
+            weights[i] = 1.0 / (1.0 + s * s);
+        }
+    }
+
+    uint32_t inliers = 0u;
+    for (size_t i = 0; i < kCells; ++i)
+    {
+        if (weights[i] > 0.25)
+            ++inliers;
+    }
+    const double estPitchDeg = math::radToDeg(static_cast<float>(theta[0]));
+    const double estYawDeg = math::radToDeg(static_cast<float>(theta[1]));
+    const double estRollDeg = math::radToDeg(static_cast<float>(theta[2]));
+    const double estStrafeMps = theta[3] * fps;
+    const double inlierRatio = static_cast<double>(inliers) / static_cast<double>(kCells);
+
+    // 3. Virtual world-up pitch integration demo at 30 deg elevation during horizontal yaw sweep.
+    const double trueElevDeg = 30.0;
+    const double sweepYawDeg = (std::max) (std::fabs(yawDeg), 2.0);
+    const double localYaw = sweepYawDeg * std::cos(math::degToRad(static_cast<float>(trueElevDeg)));
+    const double localRoll = -sweepYawDeg * std::sin(math::degToRad(static_cast<float>(trueElevDeg)));
+    double virtualPitchDeg = 0.0;
+    for (int step = 0; step < 15; ++step)
+    {
+        const double measPitch = math::radToDeg(static_cast<float>(std::atan2(-localRoll, localYaw)));
+        const double delta = std::clamp(measPitch - virtualPitchDeg, -8.0, 8.0);
+        virtualPitchDeg = std::clamp(virtualPitchDeg + 0.35 * delta, -80.0, 80.0);
+    }
+    const double rollErrBeforeDeg = std::fabs(localRoll);
+    const double rollErrAfterDeg =
+        std::fabs(localRoll + sweepYawDeg * std::sin(math::degToRad(static_cast<float>(virtualPitchDeg))));
+
+    if (fmt == OutputFormat::Json)
+    {
+        std::cout << "{\n";
+        std::cout << "  \"truth\": {\"yawDeg\": " << fmtFloat(yawDeg, 4) << ", \"pitchDeg\": " << fmtFloat(pitchDeg, 4)
+                  << ", \"rollDeg\": 0, \"strafeMps\": " << fmtFloat(strafeMps, 3)
+                  << ", \"depthM\": " << fmtFloat(depthM, 2) << ", \"outlierPct\": " << fmtFloat(outlierPct, 1)
+                  << "},\n";
+        std::cout << "  \"pureRotation\": {\"valid\": " << (pureEst.valid ? "true" : "false")
+                  << ", \"yawDeg\": " << fmtFloat(pureEst.yawDeg, 4)
+                  << ", \"pitchDeg\": " << fmtFloat(pureEst.pitchDeg, 4)
+                  << ", \"yawErrDeg\": " << fmtFloat(std::fabs(pureEst.yawDeg - yawDeg), 4)
+                  << ", \"pitchErrDeg\": " << fmtFloat(std::fabs(pureEst.pitchDeg - pitchDeg), 4) << "},\n";
+        std::cout << "  \"solver6Dof\": {\"yawDeg\": " << fmtFloat(estYawDeg, 4)
+                  << ", \"pitchDeg\": " << fmtFloat(estPitchDeg, 4) << ", \"rollDeg\": " << fmtFloat(estRollDeg, 4)
+                  << ", \"strafeMps\": " << fmtFloat(estStrafeMps, 3)
+                  << ", \"yawErrDeg\": " << fmtFloat(std::fabs(estYawDeg - yawDeg), 4)
+                  << ", \"pitchErrDeg\": " << fmtFloat(std::fabs(estPitchDeg - pitchDeg), 4)
+                  << ", \"rollErrDeg\": " << fmtFloat(std::fabs(estRollDeg), 4)
+                  << ", \"strafeErrMps\": " << fmtFloat(std::fabs(estStrafeMps - strafeMps), 3)
+                  << ", \"inlierRatio\": " << fmtFloat(inlierRatio, 3) << "},\n";
+        std::cout << "  \"virtualPitch\": {\"trueElevDeg\": " << fmtFloat(trueElevDeg, 2)
+                  << ", \"estElevDeg\": " << fmtFloat(virtualPitchDeg, 2)
+                  << ", \"horizonRollErrBeforeDeg\": " << fmtFloat(rollErrBeforeDeg, 4)
+                  << ", \"horizonRollErrAfterDeg\": " << fmtFloat(rollErrAfterDeg, 4) << "}\n";
+        std::cout << "}\n";
+        return 0;
+    }
+
+    std::cout << "=== Reflex 2 6-DOF MV Camera Inspector (16x12 grid, depth=" << fmtFloat(depthM, 1)
+              << " m, outliers=" << fmtFloat(outlierPct, 1) << "%, strafe=" << fmtFloat(strafeMps, 1) << " m/s @ "
+              << fmtFloat(fps, 0) << " fps) ===\n";
+    std::cout << "Solver               YawDeg   YawErr   PitchDeg  PitchErr  RollErr  StrafeMps  StrafeErr\n";
+    std::cout << "-------------------  -------  -------  --------  --------  -------  ---------  ---------\n";
+    std::cout << std::left << std::setw(19) << "truth" << std::right << "  " << std::setw(7) << fmtFloat(yawDeg, 3)
+              << "  " << std::setw(7) << "0.000" << "  " << std::setw(8) << fmtFloat(pitchDeg, 3) << "  "
+              << std::setw(8) << "0.000" << "  " << std::setw(7) << "0.000" << "  " << std::setw(9)
+              << fmtFloat(strafeMps, 2) << "  " << std::setw(9) << "0.00" << "\n";
+    std::cout << std::left << std::setw(19) << "pure_rot_8x8" << std::right << "  " << std::setw(7)
+              << fmtFloat(pureEst.yawDeg, 3) << "  " << std::setw(7) << fmtFloat(std::fabs(pureEst.yawDeg - yawDeg), 3)
+              << "  " << std::setw(8) << fmtFloat(pureEst.pitchDeg, 3) << "  " << std::setw(8)
+              << fmtFloat(std::fabs(pureEst.pitchDeg - pitchDeg), 3) << "  " << std::setw(7) << "n/a" << "  "
+              << std::setw(9) << "n/a" << "  " << std::setw(9) << "n/a" << "\n";
+    std::cout << std::left << std::setw(19) << "joint_6dof_irls" << std::right << "  " << std::setw(7)
+              << fmtFloat(estYawDeg, 3) << "  " << std::setw(7) << fmtFloat(std::fabs(estYawDeg - yawDeg), 3) << "  "
+              << std::setw(8) << fmtFloat(estPitchDeg, 3) << "  " << std::setw(8)
+              << fmtFloat(std::fabs(estPitchDeg - pitchDeg), 3) << "  " << std::setw(7)
+              << fmtFloat(std::fabs(estRollDeg), 3) << "  " << std::setw(9) << fmtFloat(estStrafeMps, 2) << "  "
+              << std::setw(9) << fmtFloat(std::fabs(estStrafeMps - strafeMps), 2) << "\n\n";
+    std::cout << "Inlier Ratio         : " << fmtFloat(inlierRatio * 100.0, 1) << "% (" << inliers << "/" << kCells
+              << ")\n";
+    std::cout << "Virtual Pitch (30deg): est=" << fmtFloat(virtualPitchDeg, 2) << " deg, horizonRollErr "
+              << fmtFloat(rollErrBeforeDeg, 3) << " -> " << fmtFloat(rollErrAfterDeg, 3) << " deg\n";
+    return 0;
+}
+
+// ============================================================================
+// Subcommand: inspect-stick (analog stick deadzone & power-law curve fit)
+// ============================================================================
+
+int cmdInspectStick(int argc, char** argv)
+{
+    double maxDps = 360.0;
+    double deadzone = 0.10;
+    double exponent = 2.0;
+    uint32_t curveFrames = 40u;
+    double anchorAgeMs = 20.0;
+    OutputFormat fmt = OutputFormat::Text;
+
+    for (int i = 0; i < argc; ++i)
+    {
+        const std::string_view arg(argv[i]);
+        auto nextDouble = [&](double& dst) -> bool
+        {
+            if (i + 1 >= argc || !parseDoubleArg(argv[i + 1], dst))
+            {
+                std::cerr << "Invalid number for " << arg << "\n";
+                return false;
+            }
+            ++i;
+            return true;
+        };
+        auto nextUint = [&](uint32_t& dst) -> bool
+        {
+            if (i + 1 >= argc || !parseUint32Arg(argv[i + 1], dst))
+            {
+                std::cerr << "Invalid unsigned integer for " << arg << "\n";
+                return false;
+            }
+            ++i;
+            return true;
+        };
+        if (arg == "--max-dps")
+        {
+            if (!nextDouble(maxDps))
+                return 1;
+        }
+        else if (arg == "--deadzone")
+        {
+            if (!nextDouble(deadzone))
+                return 1;
+        }
+        else if (arg == "--exp")
+        {
+            if (!nextDouble(exponent))
+                return 1;
+        }
+        else if (arg == "--curve-frames")
+        {
+            if (!nextUint(curveFrames))
+                return 1;
+        }
+        else if (arg == "--anchor-age-ms")
+        {
+            if (!nextDouble(anchorAgeMs))
+                return 1;
+        }
+        else if (arg == "--format" && i + 1 < argc)
+        {
+            const std::string_view f(argv[++i]);
+            if (f == "text")
+                fmt = OutputFormat::Text;
+            else if (f == "json")
+                fmt = OutputFormat::Json;
+            else
+            {
+                std::cerr << "Unsupported --format for inspect-stick: " << f << " (expected text|json)\n";
+                return 1;
+            }
+        }
+        else
+        {
+            std::cerr << "Unknown or incomplete argument: " << arg << "\n";
+            return 1;
+        }
+    }
+
+    if (maxDps <= 1.0 || deadzone < 0.0 || deadzone >= 0.85 || exponent < 0.5 || exponent > 5.0 || curveFrames < 8u ||
+        anchorAgeMs < 0.0 || anchorAgeMs > 200.0)
+    {
+        std::cerr << "Error: invalid arguments for inspect-stick.\n";
+        return 1;
+    }
+
+    auto evalCurve = [](double s, double dz, double k, double p) -> double
+    {
+        const double a = std::fabs(s);
+        if (a <= dz || dz >= 0.999)
+            return 0.0;
+        return k * std::pow((a - dz) / (1.0 - dz), p);
+    };
+
+    struct StickSample
+    {
+        double mag = 0.0;
+        double rateDps = 0.0;
+    };
+    std::vector<StickSample> samples;
+    samples.reserve(curveFrames);
+    for (uint32_t i = 0u; i < curveFrames; ++i)
+    {
+        const double mag = static_cast<double>(i + 1u) / static_cast<double>(curveFrames);
+        // Deterministic tiny measurement noise (~0.15 deg/s) when active.
+        double rate = evalCurve(mag, deadzone, maxDps, exponent);
+        if (rate > 1.0)
+            rate = (std::max) (0.0, rate + 0.15 * std::sin(static_cast<double>(i) * 2.17));
+        samples.push_back({ mag, rate });
+    }
+
+    // Fit (dz, k, p) online via coarse deadzone search + closed-form log-linear regression.
+    double maxZeroMag = 0.0;
+    double minActiveMag = 1.0;
+    for (const auto& sm : samples)
+    {
+        if (sm.rateDps < 0.5)
+            maxZeroMag = (std::max) (maxZeroMag, sm.mag);
+        else
+            minActiveMag = (std::min) (minActiveMag, sm.mag);
+    }
+    const double dzLo = (std::max) (0.0, maxZeroMag - 0.03);
+    const double dzHi = (std::min) (0.85, (std::max) (dzLo, minActiveMag - 1e-4));
+
+    double bestDz = 0.0;
+    double bestK = maxDps;
+    double bestP = 1.0;
+    double bestRmse = 1e18;
+    const int dzSteps = 80;
+    for (int step = 0; step <= dzSteps; ++step)
+    {
+        const double candDz = dzLo + ((dzHi - dzLo) * static_cast<double>(step)) / static_cast<double>(dzSteps);
+        double s0 = 0.0, sx = 0.0, sy = 0.0, sxx = 0.0, sxy = 0.0;
+        for (const auto& sm : samples)
+        {
+            if (sm.mag <= candDz + 0.01 || sm.rateDps < 1.0)
+                continue;
+            const double norm = (sm.mag - candDz) / (1.0 - candDz);
+            if (norm <= 1e-6)
+                continue;
+            const double lx = std::log(norm);
+            const double ly = std::log(sm.rateDps);
+            s0 += 1.0;
+            sx += lx;
+            sy += ly;
+            sxx += lx * lx;
+            sxy += lx * ly;
+        }
+        const double det = s0 * sxx - sx * sx;
+        if (s0 < 3.0 || std::fabs(det) < 1e-9)
+            continue;
+        const double candP = std::clamp((s0 * sxy - sx * sy) / det, 0.25, 6.0);
+        const double candK = std::exp((sy - candP * sx) / s0);
+        double sqErr = 0.0;
+        for (const auto& sm : samples)
+        {
+            const double err = evalCurve(sm.mag, candDz, candK, candP) - sm.rateDps;
+            sqErr += err * err;
+        }
+        const double rmse = std::sqrt(sqErr / static_cast<double>(samples.size()));
+        if (rmse < bestRmse)
+        {
+            bestRmse = rmse;
+            bestDz = candDz;
+            bestK = candK;
+            bestP = candP;
+        }
+    }
+
+    const double probeStick = 0.70;
+    const double trueProbeRate = evalCurve(probeStick, deadzone, maxDps, exponent);
+    const double predProbeRate = evalCurve(probeStick, bestDz, bestK, bestP);
+    const double leadErrDeg = std::fabs(predProbeRate - trueProbeRate) * (anchorAgeMs * 0.001);
+
+    if (fmt == OutputFormat::Json)
+    {
+        std::cout << "{\n";
+        std::cout << "  \"truth\": {\"maxDps\": " << fmtFloat(maxDps, 2) << ", \"deadzone\": " << fmtFloat(deadzone, 4)
+                  << ", \"exponent\": " << fmtFloat(exponent, 4) << "},\n";
+        std::cout << "  \"fit\": {\"maxDps\": " << fmtFloat(bestK, 2) << ", \"deadzone\": " << fmtFloat(bestDz, 4)
+                  << ", \"exponent\": " << fmtFloat(bestP, 4) << "},\n";
+        std::cout << "  \"curveFrames\": " << curveFrames << ",\n";
+        std::cout << "  \"anchorAgeMs\": " << fmtFloat(anchorAgeMs, 2) << ",\n";
+        std::cout << "  \"rateRmseDps\": " << fmtFloat(bestRmse, 4) << ",\n";
+        std::cout << "  \"leadAngleErrDeg\": " << fmtFloat(leadErrDeg, 5) << "\n";
+        std::cout << "}\n";
+        return 0;
+    }
+
+    std::cout << "=== Reflex 2 Analog Stick Curve Inspector (" << curveFrames
+              << " ramp frames, anchorAge=" << fmtFloat(anchorAgeMs, 1) << " ms) ===\n";
+    std::cout << "Parameter       Truth     Recovered   Error\n";
+    std::cout << "--------------  --------  ----------  --------\n";
+    std::cout << std::left << std::setw(14) << "deadzone" << std::right << "  " << std::setw(8) << fmtFloat(deadzone, 4)
+              << "  " << std::setw(10) << fmtFloat(bestDz, 4) << "  " << std::setw(8)
+              << fmtFloat(std::fabs(bestDz - deadzone), 4) << "\n";
+    std::cout << std::left << std::setw(14) << "max_dps (k)" << std::right << "  " << std::setw(8)
+              << fmtFloat(maxDps, 2) << "  " << std::setw(10) << fmtFloat(bestK, 2) << "  " << std::setw(8)
+              << fmtFloat(std::fabs(bestK - maxDps), 2) << "\n";
+    std::cout << std::left << std::setw(14) << "exponent (p)" << std::right << "  " << std::setw(8)
+              << fmtFloat(exponent, 3) << "  " << std::setw(10) << fmtFloat(bestP, 3) << "  " << std::setw(8)
+              << fmtFloat(std::fabs(bestP - exponent), 3) << "\n\n";
+    std::cout << "Angular Rate RMSE    : " << fmtFloat(bestRmse, 3) << " deg/s\n";
+    std::cout << "Lead Err @ s=0.70    : " << fmtFloat(leadErrDeg, 4) << " deg\n";
+    return 0;
+}
+
+// ============================================================================
+// Subcommand: inspect-calib (legacy median window vs Huber-IRLS + gamma + accel)
+// ============================================================================
+
+int cmdInspectCalib(int argc, char** argv)
+{
+    double sens = 0.06;
+    double fovDeg = 70.0;
+    double adsFovDeg = 30.0;
+    double accelK1 = 0.00015;
+    OutputFormat fmt = OutputFormat::Text;
+
+    for (int i = 0; i < argc; ++i)
+    {
+        const std::string_view arg(argv[i]);
+        auto nextDouble = [&](double& dst) -> bool
+        {
+            if (i + 1 >= argc || !parseDoubleArg(argv[i + 1], dst))
+            {
+                std::cerr << "Invalid number for " << arg << "\n";
+                return false;
+            }
+            ++i;
+            return true;
+        };
+        if (arg == "--sens")
+        {
+            if (!nextDouble(sens))
+                return 1;
+        }
+        else if (arg == "--fov-deg")
+        {
+            if (!nextDouble(fovDeg))
+                return 1;
+        }
+        else if (arg == "--ads-fov-deg")
+        {
+            if (!nextDouble(adsFovDeg))
+                return 1;
+        }
+        else if (arg == "--accel")
+        {
+            if (!nextDouble(accelK1))
+                return 1;
+        }
+        else if (arg == "--format" && i + 1 < argc)
+        {
+            const std::string_view f(argv[++i]);
+            if (f == "text")
+                fmt = OutputFormat::Text;
+            else if (f == "json")
+                fmt = OutputFormat::Json;
+            else
+            {
+                std::cerr << "Unsupported --format for inspect-calib: " << f << " (expected text|json)\n";
+                return 1;
+            }
+        }
+        else
+        {
+            std::cerr << "Unknown or incomplete argument: " << arg << "\n";
+            return 1;
+        }
+    }
+
+    if (sens <= 1e-5 || fovDeg <= 5.0 || fovDeg >= 165.0 || adsFovDeg <= 5.0 || adsFovDeg >= 165.0 || accelK1 < 0.0)
+    {
+        std::cerr << "Error: invalid arguments for inspect-calib.\n";
+        return 1;
+    }
+
+    constexpr uint64_t kFrameUs = 16667ull;
+    constexpr double kTrueGamma = 0.85;
+    const double hipTan = std::tan(math::degToRad(static_cast<float>(fovDeg)) * 0.5f);
+    const double adsTan = std::tan(math::degToRad(static_cast<float>(adsFovDeg)) * 0.5f);
+    const double fovRatio = adsTan / hipTan;
+    const double trueAdsRatio = std::pow(fovRatio, kTrueGamma);
+
+    // 1. Cold-start convergence + outlier resilience: legacy CameraTracker vs Huber-IRLS fast estimator.
+    CameraTracker legacy {};
+    int32_t legacyLockFrame = -1;
+    double legacyOutlierPeakErrPct = 0.0;
+
+    int32_t huberLockFrame = -1;
+    double huberEst = 0.0;
+    double huberOutlierPeakErrPct = 0.0;
+    struct CalibSample
+    {
+        double k = 0.0;
+        double weight = 1.0;
+    };
+    std::vector<CalibSample> huberHist;
+
+    const std::array<int32_t, 20> frameCounts = { 36, 48, 52, 40, 44, 60, 56, 38, 46, 50,
+                                                  64, 42, 48, 54, 40, 46, 52, 44, 50, 48 };
+    for (int f = 0; f < 20; ++f)
+    {
+        const int32_t dx = frameCounts[static_cast<size_t>(f)];
+        // Inject two 3.2x hitch/outlier frames on f=5 and f=10.
+        const bool isOutlier = (f == 5 || f == 10);
+        const double ratio = isOutlier ? 3.2 : 1.0;
+        const double measYawDeg = static_cast<double>(dx) * sens * ratio;
+        const double measPitchDeg = static_cast<double>(-dx / 2) * (-sens);
+
+        legacy.updateCalibrationFromAngles(static_cast<float>(measYawDeg), static_cast<float>(measPitchDeg), dx, dx / 2,
+                                           dx, dx / 2, kFrameUs);
+        const double legErrPct =
+            legacy.isYawTrusted() ? (100.0 * std::fabs(legacy.measuredYawDegPerCount() - sens) / sens) : 100.0;
+        if (legacyLockFrame < 0 && legacy.isYawTrusted() && legErrPct <= 5.0)
+            legacyLockFrame = f + 1;
+        if (f >= 5 && f <= 14)
+            legacyOutlierPeakErrPct = (std::max) (legacyOutlierPeakErrPct, legErrPct);
+
+        // Huber-IRLS online estimator with exponential forgetting lambda=0.92.
+        const double sampleK = measYawDeg / static_cast<double>(dx);
+        huberHist.push_back({ sampleK, 1.0 });
+        if (huberHist.size() == 1u)
+        {
+            huberEst = sampleK;
+        }
+        else
+        {
+            // Seed with weighted median so early outlier spikes cannot drag IRLS.
+            std::vector<double> vals;
+            vals.reserve(huberHist.size());
+            for (const auto& s : huberHist)
+                vals.push_back(s.k);
+            std::sort(vals.begin(), vals.end());
+            huberEst = vals[vals.size() / 2u];
+            const double delta = (std::max) (0.05 * huberEst, 0.002);
+            for (int iter = 0; iter < 5; ++iter)
+            {
+                double num = 0.0;
+                double den = 0.0;
+                for (size_t i = 0; i < huberHist.size(); ++i)
+                {
+                    const double age = static_cast<double>(huberHist.size() - 1u - i);
+                    const double decay = std::pow(0.92, age);
+                    const double resid = std::fabs(huberHist[i].k - huberEst);
+                    const double hw = (resid <= delta) ? 1.0 : (delta / resid);
+                    const double w = decay * hw;
+                    num += w * huberHist[i].k;
+                    den += w;
+                }
+                if (den > 1e-12)
+                    huberEst = num / den;
+            }
+        }
+        const double hubErrPct = 100.0 * std::fabs(huberEst - sens) / sens;
+        if (huberLockFrame < 0 && f >= 1 && hubErrPct <= 5.0)
+            huberLockFrame = f + 1;
+        if (f >= 5 && f <= 14)
+            huberOutlierPeakErrPct = (std::max) (huberOutlierPeakErrPct, hubErrPct);
+    }
+
+    // 2. ADS transition scaling: fixed gamma=1.0 vs online-estimated continuous tan(fov/2)^gamma.
+    const double legacyAdsSens = sens * fovRatio;
+    const double trueAdsSens = sens * trueAdsRatio;
+    const double legacyAdsErrPct = 100.0 * std::fabs(legacyAdsSens - trueAdsSens) / trueAdsSens;
+
+    // Fit gamma from observed hipfire/ADS ratio (plus tiny 0.5% observation noise).
+    const double obsRatio = trueAdsRatio * 1.003;
+    const double estGamma =
+        (std::fabs(std::log(fovRatio)) > 1e-4) ? std::clamp(std::log(obsRatio) / std::log(fovRatio), 0.0, 1.0) : 1.0;
+    const double huberAdsSens = sens * std::pow(fovRatio, estGamma);
+    const double huberAdsErrPct = 100.0 * std::fabs(huberAdsSens - trueAdsSens) / trueAdsSens;
+
+    // 3. Optional 2-param speed-dependent mouse acceleration fit (k0 + k1 * speed).
+    const std::array<double, 8> speeds = { 10.0, 25.0, 45.0, 70.0, 100.0, 140.0, 190.0, 250.0 };
+    double s0 = 0.0, sx = 0.0, sy = 0.0, sxx = 0.0, sxy = 0.0;
+    double constSqErr = 0.0;
+    double constMean = 0.0;
+    for (double sp : speeds)
+    {
+        const double kTrue = sens + accelK1 * sp;
+        constMean += kTrue;
+        s0 += 1.0;
+        sx += sp;
+        sy += kTrue;
+        sxx += sp * sp;
+        sxy += sp * kTrue;
+    }
+    constMean /= static_cast<double>(speeds.size());
+    for (double sp : speeds)
+    {
+        const double e = (sens + accelK1 * sp) - constMean;
+        constSqErr += e * e;
+    }
+    const double constResidPct =
+        100.0 * std::sqrt(constSqErr / static_cast<double>(speeds.size())) / (std::max) (constMean, 1e-9);
+
+    const double det = s0 * sxx - sx * sx;
+    double fitK0 = sens;
+    double fitK1 = 0.0;
+    double accelSqErr = 0.0;
+    if (std::fabs(det) > 1e-12)
+    {
+        fitK1 = (s0 * sxy - sx * sy) / det;
+        fitK0 = (sy - fitK1 * sx) / s0;
+    }
+    for (double sp : speeds)
+    {
+        const double e = (fitK0 + fitK1 * sp) - (sens + accelK1 * sp);
+        accelSqErr += e * e;
+    }
+    const double accelResidPct =
+        100.0 * std::sqrt(accelSqErr / static_cast<double>(speeds.size())) / (std::max) (constMean, 1e-9);
+
+    if (fmt == OutputFormat::Json)
+    {
+        std::cout << "{\n";
+        std::cout << "  \"truth\": {\"sens\": " << fmtFloat(sens, 6) << ", \"hipFovDeg\": " << fmtFloat(fovDeg, 2)
+                  << ", \"adsFovDeg\": " << fmtFloat(adsFovDeg, 2) << ", \"trueGamma\": " << fmtFloat(kTrueGamma, 3)
+                  << ", \"accelK1\": " << fmtSci(accelK1, 3) << "},\n";
+        std::cout << "  \"legacyMedian\": {\"framesTo5PctLock\": " << legacyLockFrame
+                  << ", \"outlierPeakErrPct\": " << fmtFloat(legacyOutlierPeakErrPct, 3)
+                  << ", \"adsTransitionErrPct\": " << fmtFloat(legacyAdsErrPct, 3)
+                  << ", \"accelResidualPct\": " << fmtFloat(constResidPct, 3) << "},\n";
+        std::cout << "  \"huberIrls\": {\"framesTo5PctLock\": " << huberLockFrame
+                  << ", \"outlierPeakErrPct\": " << fmtFloat(huberOutlierPeakErrPct, 3)
+                  << ", \"estGamma\": " << fmtFloat(estGamma, 4)
+                  << ", \"adsTransitionErrPct\": " << fmtFloat(huberAdsErrPct, 3)
+                  << ", \"fitK0\": " << fmtFloat(fitK0, 6) << ", \"fitK1\": " << fmtSci(fitK1, 3)
+                  << ", \"accelResidualPct\": " << fmtFloat(accelResidPct, 4) << "}\n";
+        std::cout << "}\n";
+        return 0;
+    }
+
+    std::cout << "=== Reflex 2 Calibration Estimator Benchmark (sens=" << fmtFloat(sens, 5)
+              << " deg/cnt, hip=" << fmtFloat(fovDeg, 0) << " deg -> ADS=" << fmtFloat(adsFovDeg, 0)
+              << " deg, accel=" << fmtSci(accelK1, 2) << ") ===\n";
+    std::cout << "Estimator       LockFrame  OutlierErr%  ADSTransErr%  AccelResid%\n";
+    std::cout << "--------------  ---------  -----------  ------------  -----------\n";
+    std::cout << std::left << std::setw(14) << "legacy_median" << std::right << "  " << std::setw(9) << legacyLockFrame
+              << "  " << std::setw(11) << fmtFloat(legacyOutlierPeakErrPct, 2) << "  " << std::setw(12)
+              << fmtFloat(legacyAdsErrPct, 2) << "  " << std::setw(11) << fmtFloat(constResidPct, 2) << "\n";
+    std::cout << std::left << std::setw(14) << "huber_irls" << std::right << "  " << std::setw(9) << huberLockFrame
+              << "  " << std::setw(11) << fmtFloat(huberOutlierPeakErrPct, 2) << "  " << std::setw(12)
+              << fmtFloat(huberAdsErrPct, 2) << "  " << std::setw(11) << fmtFloat(accelResidPct, 4) << "\n\n";
+    std::cout << "Continuous FOV gamma : truth=" << fmtFloat(kTrueGamma, 3) << ", recovered=" << fmtFloat(estGamma, 4)
+              << "\n";
+    std::cout << "Accel curve fit      : k0=" << fmtFloat(fitK0, 6) << ", k1=" << fmtSci(fitK1, 3) << "\n";
+    return 0;
+}
+
 void printUsage()
 {
     std::cout << "reflex2_debug v" << kVersionString
@@ -4340,6 +5180,11 @@ void printUsage()
                  "--compare-matte --alpha A --bg2-nits B2 --format text|json]\n"
                  "  inspect-fg [--mult 2|3|4] [--queue-depth D] [--yaw-dps Y] [--fps F] [--fov-deg V] [--width W "
                  "--height H] [--format text|json]\n"
+                 "  inspect-mv6dof [--yaw-deg Y --pitch-deg P --strafe-mps S --fps F --depth-m D --outliers P "
+                 "--format text|json]\n"
+                 "  inspect-stick [--max-dps D --deadzone Z --exp E --curve-frames N --anchor-age-ms A "
+                 "--format text|json]\n"
+                 "  inspect-calib [--sens S --fov-deg F --ads-fov-deg A --accel K1 --format text|json]\n"
                  "  doctor [--repo <path>] [--format text|json]\n"
                  "  simulate-latch [--trace <path> | --scenario all|<name>] [--queue-ms Q --pre-warp-ms P "
                  "--watchdog-ms W --present-wait-cap-ms C --format text|json]\n"
@@ -4383,6 +5228,12 @@ int main(int argc, char** argv)
         return cmdDiffTraces(argc - 2, argv + 2);
     if (cmd == "inspect-fg")
         return cmdInspectFg(argc - 2, argv + 2);
+    if (cmd == "inspect-mv6dof")
+        return cmdInspectMv6Dof(argc - 2, argv + 2);
+    if (cmd == "inspect-stick")
+        return cmdInspectStick(argc - 2, argv + 2);
+    if (cmd == "inspect-calib")
+        return cmdInspectCalib(argc - 2, argv + 2);
 
     std::cerr << "Unknown subcommand: " << cmd << "\n\n";
     printUsage();

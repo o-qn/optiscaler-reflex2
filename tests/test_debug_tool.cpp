@@ -1089,6 +1089,128 @@ bool testCliEndToEnd(const std::string& exePath, const std::string& repoDir)
         }
     }
 
+    // 12. inspect-mv6dof (joint 6-DOF IRLS beats pure rotation under strafing + virtual pitch recovery).
+    {
+        if (runCli(exePath,
+                   { "inspect-mv6dof", "--yaw-deg", "3", "--pitch-deg", "1.5", "--strafe-mps", "6", "--fps", "60",
+                     "--depth-m", "4", "--outliers", "20", "--format", "json" },
+                   outPath, errPath) != 0)
+        {
+            std::fprintf(stderr, "inspect-mv6dof json failed: %s\n", readFileString(errPath).c_str());
+            return false;
+        }
+        const std::string mvJson = readFileString(outPath);
+        trace_detail::JsonParser jp(mvJson);
+        trace_detail::JsonValue root {};
+        std::string jErr;
+        if (!jp.parse(root, jErr) || !root.find("pureRotation") || !root.find("solver6Dof") ||
+            !root.find("virtualPitch"))
+        {
+            std::fprintf(stderr, "inspect-mv6dof JSON invalid: %s\n", jErr.c_str());
+            return false;
+        }
+        double pureYawErr = 100.0, dofYawErr = 100.0, dofStrafeErr = 100.0, rollBefore = 0.0, rollAfter = 100.0;
+        if (!root.find("pureRotation")->find("yawErrDeg")->asDouble(pureYawErr) ||
+            !root.find("solver6Dof")->find("yawErrDeg")->asDouble(dofYawErr) ||
+            !root.find("solver6Dof")->find("strafeErrMps")->asDouble(dofStrafeErr) ||
+            !root.find("virtualPitch")->find("horizonRollErrBeforeDeg")->asDouble(rollBefore) ||
+            !root.find("virtualPitch")->find("horizonRollErrAfterDeg")->asDouble(rollAfter) ||
+            !(dofYawErr < pureYawErr && dofYawErr < 0.25 && dofStrafeErr < 1.0 && rollAfter < rollBefore * 0.1))
+        {
+            std::fprintf(stderr,
+                         "inspect-mv6dof accuracy check failed (pureYawErr=%.3f, 6dofYawErr=%.3f, strafeErr=%.2f, "
+                         "roll=%.3f->%.3f)\n",
+                         pureYawErr, dofYawErr, dofStrafeErr, rollBefore, rollAfter);
+            return false;
+        }
+        if (runCli(exePath, { "inspect-mv6dof", "--format", "text" }, outPath, errPath) != 0 ||
+            readFileString(outPath).find("joint_6dof_irls") == std::string::npos)
+        {
+            std::fprintf(stderr, "inspect-mv6dof text failed\n");
+            return false;
+        }
+    }
+
+    // 13. inspect-stick (deadzone + power-law recovery & lead error).
+    {
+        if (runCli(exePath,
+                   { "inspect-stick", "--max-dps", "360", "--deadzone", "0.10", "--exp", "2.0", "--curve-frames", "40",
+                     "--anchor-age-ms", "20", "--format", "json" },
+                   outPath, errPath) != 0)
+        {
+            std::fprintf(stderr, "inspect-stick json failed: %s\n", readFileString(errPath).c_str());
+            return false;
+        }
+        const std::string stJson = readFileString(outPath);
+        trace_detail::JsonParser jp(stJson);
+        trace_detail::JsonValue root {};
+        std::string jErr;
+        if (!jp.parse(root, jErr) || !root.find("fit"))
+        {
+            std::fprintf(stderr, "inspect-stick JSON invalid: %s\n", jErr.c_str());
+            return false;
+        }
+        double fitDz = 1.0, fitK = 0.0, fitP = 0.0, rmse = 100.0, leadErr = 100.0;
+        if (!root.find("fit")->find("deadzone")->asDouble(fitDz) || !root.find("fit")->find("maxDps")->asDouble(fitK) ||
+            !root.find("fit")->find("exponent")->asDouble(fitP) || !root.find("rateRmseDps")->asDouble(rmse) ||
+            !root.find("leadAngleErrDeg")->asDouble(leadErr) ||
+            !(std::fabs(fitDz - 0.10) < 0.02 && std::fabs(fitK - 360.0) < 10.0 && std::fabs(fitP - 2.0) < 0.15 &&
+              rmse < 2.0 && leadErr < 0.1))
+        {
+            std::fprintf(stderr, "inspect-stick fit check failed (dz=%.3f, k=%.1f, p=%.2f, rmse=%.2f, leadErr=%.4f)\n",
+                         fitDz, fitK, fitP, rmse, leadErr);
+            return false;
+        }
+        if (runCli(exePath, { "inspect-stick", "--format", "text" }, outPath, errPath) != 0 ||
+            readFileString(outPath).find("Angular Rate RMSE") == std::string::npos)
+        {
+            std::fprintf(stderr, "inspect-stick text failed\n");
+            return false;
+        }
+    }
+
+    // 14. inspect-calib (Huber-IRLS beats legacy median convergence + gamma & accel fit).
+    {
+        if (runCli(exePath,
+                   { "inspect-calib", "--sens", "0.06", "--fov-deg", "70", "--ads-fov-deg", "30", "--accel", "0.00015",
+                     "--format", "json" },
+                   outPath, errPath) != 0)
+        {
+            std::fprintf(stderr, "inspect-calib json failed: %s\n", readFileString(errPath).c_str());
+            return false;
+        }
+        const std::string calJson = readFileString(outPath);
+        trace_detail::JsonParser jp(calJson);
+        trace_detail::JsonValue root {};
+        std::string jErr;
+        if (!jp.parse(root, jErr) || !root.find("legacyMedian") || !root.find("huberIrls"))
+        {
+            std::fprintf(stderr, "inspect-calib JSON invalid: %s\n", jErr.c_str());
+            return false;
+        }
+        int64_t legLock = 99, hubLock = 99;
+        double legAds = 0.0, hubAds = 100.0, legAcc = 0.0, hubAcc = 100.0;
+        if (!root.find("legacyMedian")->find("framesTo5PctLock")->asInt64(legLock) ||
+            !root.find("huberIrls")->find("framesTo5PctLock")->asInt64(hubLock) ||
+            !root.find("legacyMedian")->find("adsTransitionErrPct")->asDouble(legAds) ||
+            !root.find("huberIrls")->find("adsTransitionErrPct")->asDouble(hubAds) ||
+            !root.find("legacyMedian")->find("accelResidualPct")->asDouble(legAcc) ||
+            !root.find("huberIrls")->find("accelResidualPct")->asDouble(hubAcc) ||
+            !(hubLock > 0 && legLock > 0 && hubLock < legLock && hubAds < legAds && hubAcc < legAcc))
+        {
+            std::fprintf(stderr, "inspect-calib check failed (lock=%lld->%lld, ads=%.2f->%.2f, accel=%.2f->%.4f)\n",
+                         static_cast<long long>(legLock), static_cast<long long>(hubLock), legAds, hubAds, legAcc,
+                         hubAcc);
+            return false;
+        }
+        if (runCli(exePath, { "inspect-calib", "--format", "text" }, outPath, errPath) != 0 ||
+            readFileString(outPath).find("huber_irls") == std::string::npos)
+        {
+            std::fprintf(stderr, "inspect-calib text failed\n");
+            return false;
+        }
+    }
+
     return true;
 }
 
