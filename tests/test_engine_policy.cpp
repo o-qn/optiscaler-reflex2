@@ -725,6 +725,58 @@ void testSwapChainColorSpaceAndHudlessFormats()
     CHECK(!areHudlessFormatsCompatible(40u, kDxgiFmtR8G8B8A8Unorm)); // D32_FLOAT
 }
 
+void testStreamlineTagPresentMetaAndUnifiedFgCap()
+{
+    // StreamlineResourceTag defaults all states to kUnknownResourceState (never 0 / COMMON).
+    StreamlineResourceTag tag {};
+    CHECK(tag.frameId == 0u);
+    CHECK(tag.depth == nullptr && tag.depthState == kUnknownResourceState);
+    CHECK(tag.hudless == nullptr && tag.hudlessState == kUnknownResourceState);
+    CHECK(tag.motionVectors == nullptr && tag.mvState == kUnknownResourceState);
+    CHECK(std::fabs(tag.mvScaleX - 1.0f) < 1e-6f && std::fabs(tag.mvScaleY - 1.0f) < 1e-6f);
+    CHECK(tag.uiColorAlpha == nullptr && tag.uiColorAlphaState == kUnknownResourceState);
+    CHECK(tag.uiColorAlphaFormat == 0u && tag.uiColorAlphaWidth == 0u && tag.uiColorAlphaHeight == 0u);
+    CHECK(!tag.uiPremultiplied);
+
+    // PresentFrameMeta defaults.
+    PresentFrameMeta meta {};
+    CHECK(meta.frameId == 0u && !meta.hasExplicitFg);
+    CHECK(meta.prevFrameId == 0u && meta.curFrameId == 0u);
+    CHECK(std::fabs(meta.phaseT - 1.0f) < 1e-6f);
+    CHECK(!meta.isGenerated);
+    CHECK(meta.swapChainBackBufferIndex == UINT32_MAX);
+    CHECK(!meta.forceDisableUiHud && meta.fgSourceMode == 0u);
+
+    // computeUnifiedFgMaxAngleDeg: exact equality between generated (any phaseT) and real frames
+    // (zero sawtooth), C0 continuity at anchorDelta == baseMaxDeg, bounded in [0.5, baseMaxDeg],
+    // and NaN/Inf safety.
+    const float base = 8.0f;
+    CHECK(std::fabs(computeUnifiedFgMaxAngleDeg(base, 0.5f, 2.0f, 1.0f, true) - base) < 1e-6f);
+    CHECK(std::fabs(computeUnifiedFgMaxAngleDeg(base, 1.0f, 2.0f, 1.0f, false) - base) < 1e-6f);
+    CHECK(std::fabs(computeUnifiedFgMaxAngleDeg(base, 0.5f, base, 0.0f, true) - base) < 1e-5f);
+
+    const float phases[] = { 0.25f, 1.0f / 3.0f, 0.5f, 2.0f / 3.0f, 0.75f };
+    for (float delta : { 4.0f, 8.0f, 8.05f, 10.0f, 14.0f, 24.0f })
+    {
+        const float realCap = computeUnifiedFgMaxAngleDeg(base, 1.0f, delta, 0.0f, false);
+        CHECK(std::isfinite(realCap) && realCap >= 0.5f && realCap <= base + 1e-6f);
+        for (float t : phases)
+        {
+            const float genCap = computeUnifiedFgMaxAngleDeg(base, t, delta, 0.0f, true);
+            CHECK(std::fabs(genCap - realCap) < 1e-6f);
+        }
+    }
+    const float nearAt = computeUnifiedFgMaxAngleDeg(base, 1.0f, base, 0.0f, false);
+    const float nearAbove = computeUnifiedFgMaxAngleDeg(base, 1.0f, base + 0.01f, 0.0f, false);
+    CHECK(std::fabs(nearAbove - nearAt) < 0.02f);
+
+    const float qnan = std::numeric_limits<float>::quiet_NaN();
+    const float pinf = std::numeric_limits<float>::infinity();
+    CHECK(std::fabs(computeUnifiedFgMaxAngleDeg(qnan, qnan, qnan, qnan, true) - 0.5f) < 1e-6f);
+    CHECK(std::fabs(computeUnifiedFgMaxAngleDeg(base, pinf, pinf, 0.0f, true) - base) < 1e-6f);
+    CHECK(std::fabs(computeUnifiedFgMaxAngleDeg(100.0f, 0.5f, 0.0f, 0.0f, true) - 45.0f) < 1e-6f);
+}
+
 } // namespace
 
 int main()
@@ -743,6 +795,7 @@ int main()
     testResourceStateUnknownVsCommon();
     testDepthMaskProjectionLhAndRh();
     testSwapChainColorSpaceAndHudlessFormats();
+    testStreamlineTagPresentMetaAndUnifiedFgCap();
 
     if (gFailures != 0)
     {

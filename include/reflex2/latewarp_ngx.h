@@ -37,6 +37,7 @@ struct NgxD3D12Callbacks
     uint32_t (*releaseFeature)(void* ctx, LatewarpHandle* handle) = nullptr;
 
     void (*setUInt)(void* ctx, LatewarpParams* params, const char* key, uint32_t value) = nullptr;
+    void (*setFloat)(void* ctx, LatewarpParams* params, const char* key, float value) = nullptr;
     void (*setVoidPtr)(void* ctx, LatewarpParams* params, const char* key, void* value) = nullptr;
     void (*setResource)(void* ctx, LatewarpParams* params, const char* key, ID3D12Resource* resource) = nullptr;
 
@@ -56,10 +57,11 @@ struct LatewarpInputs
     ID3D12Resource* depth = nullptr;
     ID3D12Resource* output = nullptr;
 
-    // Optional HUD preservation pair (only used when both are non-null).
+    // Optional HUD preservation pair (only used when both are non-null, unless usePremultiplyUiAlpha is true).
     ID3D12Resource* backbuffer = nullptr;
     ID3D12Resource* uiColorAlpha = nullptr;
     ID3D12Resource* noWarpMask = nullptr;
+    ID3D12Resource* motionVectors = nullptr;
 
     uint32_t width = 0;
     uint32_t height = 0;
@@ -68,8 +70,18 @@ struct LatewarpInputs
     uint32_t depthHeight = 0;
     uint32_t maskWidth = 0;
     uint32_t maskHeight = 0;
+    uint32_t mvWidth = 0;
+    uint32_t mvHeight = 0;
+    float mvScaleX = 1.0f;
+    float mvScaleY = 1.0f;
     bool depthInverted = true;
     bool isRenderedFrame = true;
+    // When true and uiColorAlpha != nullptr, binds Latewarp.UIColorAlpha standalone
+    // (even if backbuffer == nullptr) and sets Latewarp.UsePremultiplyUIAlpha = 1u.
+    bool usePremultiplyUiAlpha = false;
+    uint32_t evalFlags = 0u;
+    // When non-zero, forwarded as Latewarp.FrameID instead of ++frameId_.
+    uint32_t explicitFrameId = 0u;
 
     const float* renderedWorldToView = nullptr;
     const float* renderedViewToClip = nullptr;
