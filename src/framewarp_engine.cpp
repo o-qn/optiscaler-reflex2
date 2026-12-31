@@ -10,6 +10,9 @@
 #include <cmath>
 #include <cstdio>
 #include <cstring>
+#if defined(_M_X64) || defined(_M_IX86) || defined(__x86_64__) || defined(__i386__)
+#include <immintrin.h>
+#endif
 
 namespace reflex2
 {
@@ -77,6 +80,7 @@ void FrameWarpEngine::shutdown()
     rawInput_.setLiveMouseCallback(nullptr, nullptr);
     rawInput_.stop();
 
+    stopLateLatchWorker();
     waitForGpuFence(fenceValue_.load(std::memory_order_acquire), 2000u);
 
     std::scoped_lock lock(stateMutex_);
@@ -192,8 +196,17 @@ void FrameWarpEngine::shutdown()
     swapChainColorSpace_.store(kUnspecifiedColorSpace, std::memory_order_release);
     turnLatencyEmaMs_ = 0.0f;
     nativeLatencyEmaMs_ = 0.0f;
-    pendingLatSample_ = PendingLatencySample {};
+    for (uint32_t i = 0; i < kPresentSlots; ++i)
+        pendingLatSamples_[i] = PendingLatencySample {};
+    {
+        std::scoped_lock lmLock(latchMetricsMutex_);
+        lateLatchMetrics_.reset();
+    }
     gpuQueueEmaMs_ = 0.0f;
+    frameTimeEmaMs_ = 16.67f;
+    lastPresentTimeUs_ = 0;
+    loggedLateLatchDegrade_.store(false, std::memory_order_release);
+    loggedClockCalFail_.store(false, std::memory_order_release);
     device_ = nullptr;
     status_ = WarpStatus {};
     presentStatus_ = WarpStatus {};
@@ -212,7 +225,7 @@ void FrameWarpEngine::onSwapChainResize()
     if (!initialized_.load(std::memory_order_acquire))
         return;
 
-    waitForGpuFence(fenceValue_.load(std::memory_order_acquire), 2000u);
+    drainLateLatchWorkerAndFences();
     latewarp_.releaseFeature();
 
     retireResource(colourCopy_, 0u);
@@ -256,7 +269,8 @@ void FrameWarpEngine::onSwapChainResize()
     edgeBlurFormat_ = 0;
     uiMaskInSrvState_ = false;
     loggedUnsupportedUavFormat_ = false;
-    pendingLatSample_.valid = false;
+    for (uint32_t i = 0; i < kPresentSlots; ++i)
+        pendingLatSamples_[i].valid = false;
     flushRetiredResources(true);
 }
 
@@ -330,6 +344,14 @@ WarpStatus FrameWarpEngine::status() const
     out.featureCreated = latewarp_.hasFeature();
     out.outputWidth = latewarp_.outputWidth();
     out.outputHeight = latewarp_.outputHeight();
+    {
+        std::scoped_lock lmLock(latchMetricsMutex_);
+        out.lateLatchGainMs = lateLatchMetrics_.avgGainMs();
+        out.lateLatchP95GainMs = lateLatchMetrics_.p95GainMs();
+        out.preWarpQueueWaitMs = lateLatchMetrics_.avgPreWarpWaitMs();
+        out.lateLatchCount = lateLatchMetrics_.latchCount();
+        out.lateLatchWatchdogMisses = lateLatchMetrics_.missedCount();
+    }
     if (deviceLost_.load(std::memory_order_acquire))
     {
         out.ngxReady = false;
@@ -1139,7 +1161,7 @@ void FrameWarpEngine::onStreamlineEvaluate(uint32_t frameId, ID3D12GraphicsComma
 
 void FrameWarpEngine::completePendingLatencySample(bool waitedOnPreviousFence)
 {
-    if (!pendingLatSample_.valid || !fence_ || deviceLost_.load(std::memory_order_acquire))
+    if (!fence_ || deviceLost_.load(std::memory_order_acquire))
         return;
 
     const UINT64 completed = fence_->GetCompletedValue();
@@ -1148,62 +1170,291 @@ void FrameWarpEngine::completePendingLatencySample(bool waitedOnPreviousFence)
         markDeviceLost("D3D12 device removed (fence sentinel)");
         return;
     }
-    if (completed < pendingLatSample_.fenceValue)
-        return;
 
     const uint64_t afterWaitUs = RawMouseInput::nowUs();
-    const uint64_t elapsedUs =
-        (afterWaitUs > pendingLatSample_.submitUs) ? (afterWaitUs - pendingLatSample_.submitUs) : 0ull;
-    uint64_t gpuDoneUs = afterWaitUs;
-    double gpuMs = 0.0;
-    const bool hasValidGpuTimestamp =
-        pendingLatSample_.hasTimestamps && timestampMap_ && pendingLatSample_.timestampSlot < kPresentSlots &&
-        d3d12::tryComputeGpuDurationMs(timestampMap_[pendingLatSample_.timestampSlot * 2u],
-                                       timestampMap_[pendingLatSample_.timestampSlot * 2u + 1u],
-                                       pendingLatSample_.timestampFreqHz, gpuMs);
-    if (pendingLatSample_.hasTimestamps && pendingLatSample_.timestampSlot < kPresentSlots)
-        slots_[pendingLatSample_.timestampSlot].timestampPending = false;
-
     const uint64_t latestFence = fenceValue_.load(std::memory_order_acquire);
-    if (hasValidGpuTimestamp)
-    {
-        const float execMs = std::clamp(static_cast<float>(gpuMs), 0.01f, 80.0f);
-        gpuQueueEmaMs_ = (gpuQueueEmaMs_ <= 0.0f) ? execMs : (gpuQueueEmaMs_ * 0.85f + execMs * 0.15f);
-        const uint64_t gpuExecUs = std::min<uint64_t>(elapsedUs, static_cast<uint64_t>(std::llround(gpuMs * 1000.0)));
-        gpuDoneUs = pendingLatSample_.submitUs + gpuExecUs;
-    }
-    else if (waitedOnPreviousFence && pendingLatSample_.fenceValue == latestFence)
-    {
-        const float execMs = std::clamp(static_cast<float>(elapsedUs) / 1000.0f, 0.2f, 80.0f);
-        gpuQueueEmaMs_ = (gpuQueueEmaMs_ <= 0.0f) ? execMs : (gpuQueueEmaMs_ * 0.85f + execMs * 0.15f);
-    }
-    else
-    {
-        const uint64_t estExecUs = (gpuQueueEmaMs_ > 0.1f)
-                                       ? std::min<uint64_t>(elapsedUs, static_cast<uint64_t>(gpuQueueEmaMs_ * 1000.0f))
-                                       : (elapsedUs / 2ull);
-        gpuDoneUs = pendingLatSample_.submitUs + estExecUs;
-    }
 
-    if (pendingLatSample_.hasMotion)
+    for (uint32_t i = 0; i < kPresentSlots; ++i)
     {
-        const float nativeMs = std::clamp(static_cast<float>(gpuDoneUs > pendingLatSample_.anchorMouseUs
-                                                                 ? gpuDoneUs - pendingLatSample_.anchorMouseUs
-                                                                 : 0ull) /
-                                              1000.0f,
-                                          0.0f, 200.0f);
-        const float warpMs = std::clamp(static_cast<float>(gpuDoneUs > pendingLatSample_.effectiveUsedUs
-                                                               ? gpuDoneUs - pendingLatSample_.effectiveUsedUs
-                                                               : 0ull) /
-                                            1000.0f,
-                                        0.0f, nativeMs);
-        nativeLatencyEmaMs_ =
-            (nativeLatencyEmaMs_ <= 0.0f) ? nativeMs : (nativeLatencyEmaMs_ * 0.88f + nativeMs * 0.12f);
-        turnLatencyEmaMs_ = (turnLatencyEmaMs_ <= 0.0f) ? warpMs : (turnLatencyEmaMs_ * 0.88f + warpMs * 0.12f);
-        presentStatus_.nativeTurnLatencyMs = nativeLatencyEmaMs_;
-        presentStatus_.turnLatencyMs = turnLatencyEmaMs_;
+        PendingLatencySample& s = pendingLatSamples_[i];
+        if (!s.valid || completed < s.fenceValue)
+            continue;
+
+        const uint64_t elapsedUs = (afterWaitUs > s.submitUs) ? (afterWaitUs - s.submitUs) : 0ull;
+        uint64_t gpuDoneUs = afterWaitUs;
+        bool usedCalibratedTimestamps = false;
+
+        if (s.hasTimestamps && timestampMap_ && s.timestampSlot < kPresentSlots)
+        {
+            const uint64_t startTick = timestampMap_[s.timestampSlot * 2u];
+            const uint64_t endTick = timestampMap_[s.timestampSlot * 2u + 1u];
+            slots_[s.timestampSlot].timestampPending = false;
+
+            if (s.hasClockCal && s.cpuFreqHz > 0ull && s.timestampFreqHz > 0ull && endTick >= startTick)
+            {
+                int64_t preUsSigned = 0;
+                int64_t doneUsSigned = 0;
+                if (tryComputeGpuClockCalibrationToUs(startTick, s.timestampFreqHz, s.gpuCalTick, s.cpuCalTick,
+                                                      s.cpuFreqHz, preUsSigned) &&
+                    tryComputeGpuClockCalibrationToUs(endTick, s.timestampFreqHz, s.gpuCalTick, s.cpuCalTick,
+                                                      s.cpuFreqHz, doneUsSigned) &&
+                    preUsSigned > 0 && doneUsSigned >= preUsSigned)
+                {
+                    const uint64_t preUs = static_cast<uint64_t>(preUsSigned);
+                    const uint64_t doneUs = static_cast<uint64_t>(doneUsSigned);
+                    if (doneUs >= s.submitUs && (doneUs - s.submitUs) <= 200000ull)
+                    {
+                        gpuDoneUs = doneUs;
+                        usedCalibratedTimestamps = true;
+
+                        const uint64_t cpuLatchUs =
+                            s.usedLateLatch ? slots_[s.timestampSlot].cpuLatchUs.load(std::memory_order_acquire)
+                                            : s.cpuLatchUs;
+                        const LateLatchTelemetry tel =
+                            computeLateLatchTelemetry(s.submitUs, preUs, cpuLatchUs, doneUs, s.anchorMouseUs);
+                        const float qWaitMs =
+                            std::clamp(static_cast<float>(tel.renderQueueWaitUs) / 1000.0f, 0.0f, 200.0f);
+                        gpuQueueEmaMs_ =
+                            (gpuQueueEmaMs_ <= 0.0f) ? qWaitMs : (gpuQueueEmaMs_ * 0.85f + qWaitMs * 0.15f);
+                    }
+                }
+            }
+
+            if (!usedCalibratedTimestamps)
+            {
+                double gpuMs = 0.0;
+                if (d3d12::tryComputeGpuDurationMs(startTick, endTick, s.timestampFreqHz, gpuMs))
+                {
+                    const float execMs = std::clamp(static_cast<float>(gpuMs), 0.01f, 80.0f);
+                    gpuQueueEmaMs_ = (gpuQueueEmaMs_ <= 0.0f) ? execMs : (gpuQueueEmaMs_ * 0.85f + execMs * 0.15f);
+                    const uint64_t gpuExecUs =
+                        std::min<uint64_t>(elapsedUs, static_cast<uint64_t>(std::llround(gpuMs * 1000.0)));
+                    gpuDoneUs = s.submitUs + gpuExecUs;
+                }
+                else
+                {
+                    const uint64_t estExecUs =
+                        (gpuQueueEmaMs_ > 0.1f)
+                            ? std::min<uint64_t>(elapsedUs, static_cast<uint64_t>(gpuQueueEmaMs_ * 1000.0f))
+                            : (elapsedUs / 2ull);
+                    gpuDoneUs = s.submitUs + estExecUs;
+                }
+            }
+        }
+        else if (waitedOnPreviousFence && s.fenceValue == latestFence)
+        {
+            const float execMs = std::clamp(static_cast<float>(elapsedUs) / 1000.0f, 0.2f, 80.0f);
+            gpuQueueEmaMs_ = (gpuQueueEmaMs_ <= 0.0f) ? execMs : (gpuQueueEmaMs_ * 0.85f + execMs * 0.15f);
+        }
+        else
+        {
+            const uint64_t estExecUs =
+                (gpuQueueEmaMs_ > 0.1f) ? std::min<uint64_t>(elapsedUs, static_cast<uint64_t>(gpuQueueEmaMs_ * 1000.0f))
+                                        : (elapsedUs / 2ull);
+            gpuDoneUs = s.submitUs + estExecUs;
+        }
+
+        if (s.hasMotion)
+        {
+            uint64_t effUsedUs = s.effectiveUsedUs;
+            if (s.usedLateLatch && s.timestampSlot < kPresentSlots)
+            {
+                const uint64_t latchedEff = slots_[s.timestampSlot].effectiveUsedUs.load(std::memory_order_acquire);
+                if (latchedEff > 0ull)
+                    effUsedUs = latchedEff;
+            }
+            const float nativeMs = std::clamp(
+                static_cast<float>(gpuDoneUs > s.anchorMouseUs ? gpuDoneUs - s.anchorMouseUs : 0ull) / 1000.0f, 0.0f,
+                200.0f);
+            const float warpMs = std::clamp(
+                static_cast<float>(gpuDoneUs > effUsedUs ? gpuDoneUs - effUsedUs : 0ull) / 1000.0f, 0.0f, nativeMs);
+            nativeLatencyEmaMs_ =
+                (nativeLatencyEmaMs_ <= 0.0f) ? nativeMs : (nativeLatencyEmaMs_ * 0.88f + nativeMs * 0.12f);
+            turnLatencyEmaMs_ = (turnLatencyEmaMs_ <= 0.0f) ? warpMs : (turnLatencyEmaMs_ * 0.88f + warpMs * 0.12f);
+            presentStatus_.nativeTurnLatencyMs = nativeLatencyEmaMs_;
+            presentStatus_.turnLatencyMs = turnLatencyEmaMs_;
+        }
+        s.valid = false;
     }
-    pendingLatSample_.valid = false;
+}
+
+bool FrameWarpEngine::ensureLateLatchWorker()
+{
+    if (latchWorkerActive_.load(std::memory_order_acquire))
+        return true;
+
+    std::scoped_lock lock(latchQueueMutex_);
+    if (latchWorkerActive_.load(std::memory_order_relaxed))
+        return true;
+    if (!preWarpDoneFence_ || !cpuLatchReadyFence_ || !preWarpDoneEvent_)
+        return false;
+
+    latchWorkerStop_.store(false, std::memory_order_release);
+    latchCancelPending_.store(false, std::memory_order_release);
+    try
+    {
+        latchWorkerThread_ = std::thread([this]() { lateLatchThreadLoop(); });
+        latchWorkerActive_.store(true, std::memory_order_release);
+        return true;
+    }
+    catch (...)
+    {
+        latchWorkerActive_.store(false, std::memory_order_release);
+        return false;
+    }
+}
+
+void FrameWarpEngine::stopLateLatchWorker()
+{
+    latchWorkerStop_.store(true, std::memory_order_release);
+    latchCancelPending_.store(true, std::memory_order_release);
+    {
+        std::scoped_lock lock(latchQueueMutex_);
+        latchQueueCv_.notify_all();
+    }
+    if (preWarpDoneEvent_)
+        SetEvent(static_cast<HANDLE>(preWarpDoneEvent_));
+    if (latchWorkerThread_.joinable())
+        latchWorkerThread_.join();
+    latchWorkerActive_.store(false, std::memory_order_release);
+    latchCancelPending_.store(false, std::memory_order_release);
+}
+
+void FrameWarpEngine::drainLateLatchWorkerAndFences()
+{
+    if (latchWorkerActive_.load(std::memory_order_acquire))
+    {
+        latchCancelPending_.store(true, std::memory_order_release);
+        {
+            std::unique_lock lock(latchQueueMutex_);
+            latchQueueCv_.notify_all();
+            if (preWarpDoneEvent_)
+                SetEvent(static_cast<HANDLE>(preWarpDoneEvent_));
+            latchQueueCv_.wait(lock, [this]() { return latchQueue_.empty() && !latchJobInFlight_; });
+        }
+        latchCancelPending_.store(false, std::memory_order_release);
+    }
+    waitForGpuFence(fenceValue_.load(std::memory_order_acquire), 2000u);
+    for (uint32_t i = 0; i < kPresentSlots; ++i)
+        resetLateLatchState(slots_[i].latchState);
+}
+
+void FrameWarpEngine::enqueueLateLatchJob(const LateLatchJob& job)
+{
+    std::scoped_lock lock(latchQueueMutex_);
+    latchQueue_.push_back(job);
+    latchQueueCv_.notify_one();
+}
+
+void FrameWarpEngine::lateLatchThreadLoop()
+{
+    SetThreadPriority(GetCurrentThread(), THREAD_PRIORITY_TIME_CRITICAL);
+
+    for (;;)
+    {
+        LateLatchJob job {};
+        {
+            std::unique_lock lock(latchQueueMutex_);
+            latchQueueCv_.wait(lock, [this]() { return !latchQueue_.empty() || latchWorkerStop_.load(); });
+            if (latchQueue_.empty() && latchWorkerStop_.load())
+                return;
+            job = latchQueue_.front();
+            latchQueue_.pop_front();
+            latchJobInFlight_ = true;
+        }
+
+        const bool cancelling =
+            latchWorkerStop_.load(std::memory_order_acquire) || latchCancelPending_.load(std::memory_order_acquire);
+        bool signaledReady = false;
+        uint64_t wakeUs = RawMouseInput::nowUs();
+
+        if (!cancelling && preWarpDoneFence_ && preWarpDoneEvent_ && !deviceLost_.load(std::memory_order_acquire))
+        {
+            const UINT64 completed = preWarpDoneFence_->GetCompletedValue();
+            if (d3d12::isDeviceRemovedFence(completed))
+            {
+                markDeviceLost("D3D12 device removed (pre-warp fence sentinel)");
+            }
+            else if (completed >= job.latchSeq)
+            {
+                signaledReady = true;
+            }
+            else
+            {
+                ResetEvent(static_cast<HANDLE>(preWarpDoneEvent_));
+                if (SUCCEEDED(
+                        preWarpDoneFence_->SetEventOnCompletion(job.latchSeq, static_cast<HANDLE>(preWarpDoneEvent_))))
+                {
+                    const uint64_t nowUs = RawMouseInput::nowUs();
+                    const DWORD timeoutMs = (job.deadlineUs > nowUs)
+                                                ? static_cast<DWORD>(std::clamp<uint64_t>(
+                                                      (job.deadlineUs - nowUs + 999ull) / 1000ull, 1ull, 16ull))
+                                                : 0u;
+                    const DWORD wr = WaitForSingleObject(static_cast<HANDLE>(preWarpDoneEvent_), timeoutMs);
+                    if (wr == WAIT_OBJECT_0 && !latchWorkerStop_.load(std::memory_order_acquire) &&
+                        !latchCancelPending_.load(std::memory_order_acquire) &&
+                        !deviceLost_.load(std::memory_order_acquire))
+                    {
+                        signaledReady = true;
+                    }
+                }
+            }
+            wakeUs = RawMouseInput::nowUs();
+        }
+
+        FrameSlot& slot = slots_[job.slotIdx % kPresentSlots];
+        const double waitMs = (wakeUs > job.submitUs) ? (static_cast<double>(wakeUs - job.submitUs) / 1000.0) : 0.0;
+
+        if (signaledReady && job.matrixMap != nullptr)
+        {
+            float freshMat[32] {};
+            uint64_t effUsedUs = 0ull;
+            if (recomputeLateLatchMatrix(job, rawInput_.ring(), wakeUs, freshMat, &effUsedUs))
+            {
+                std::memcpy(job.matrixMap, freshMat, sizeof(freshMat));
+#if defined(_M_X64) || defined(_M_IX86) || defined(__x86_64__) || defined(__i386__)
+                _mm_sfence();
+#endif
+                std::atomic_thread_fence(std::memory_order_release);
+                slot.cpuLatchUs.store(wakeUs, std::memory_order_release);
+                slot.effectiveUsedUs.store(effUsedUs, std::memory_order_release);
+                tryTransitionLateLatchState(slot.latchState, LateLatchSlotState::PreWarpSubmitted,
+                                            LateLatchSlotState::Latched);
+                std::scoped_lock lmLock(latchMetricsMutex_);
+                lateLatchMetrics_.recordLatch(waitMs, waitMs);
+            }
+            else
+            {
+                tryTransitionLateLatchState(slot.latchState, LateLatchSlotState::PreWarpSubmitted,
+                                            LateLatchSlotState::TimedOut);
+                std::scoped_lock lmLock(latchMetricsMutex_);
+                lateLatchMetrics_.recordWatchdogMiss(waitMs);
+            }
+        }
+        else if (cancelling || latchWorkerStop_.load(std::memory_order_acquire) ||
+                 latchCancelPending_.load(std::memory_order_acquire))
+        {
+            tryTransitionLateLatchState(slot.latchState, LateLatchSlotState::PreWarpSubmitted,
+                                        LateLatchSlotState::Cancelled);
+        }
+        else
+        {
+            tryTransitionLateLatchState(slot.latchState, LateLatchSlotState::PreWarpSubmitted,
+                                        LateLatchSlotState::TimedOut);
+            std::scoped_lock lmLock(latchMetricsMutex_);
+            lateLatchMetrics_.recordWatchdogMiss(waitMs);
+        }
+
+        // Unconditionally signal cpuLatchReadyFence_ so GPU queue->Wait() can never hang.
+        if (cpuLatchReadyFence_)
+            cpuLatchReadyFence_->Signal(job.latchSeq);
+
+        {
+            std::scoped_lock lock(latchQueueMutex_);
+            latchJobInFlight_ = false;
+            latchQueueCv_.notify_all();
+        }
+    }
 }
 
 void FrameWarpEngine::submitMvProbeOnly(ID3D12CommandQueue* queue, int depthSlot, bool depthFromUpscaler, int mvSlot)
@@ -1299,6 +1550,8 @@ bool FrameWarpEngine::onBeforePresent(ID3D12CommandQueue* queue, ID3D12Resource*
     presentStatus_.hasCamera = false;
     presentStatus_.hasDepth = false;
     presentStatus_.hasPresentMarkers = false;
+    presentStatus_.lateLatchActive = false;
+    presentStatus_.lateLatchModeActive = 0u;
     presentStatus_.detectedPivotMeters = cameraTracker_.estimatedPivotDistance();
     const InputAnchorPhase activeInputPhase = cameraTracker_.detectedInputAnchorPhase();
     presentStatus_.inputAnchorPhase = activeInputPhase;
@@ -1407,6 +1660,16 @@ bool FrameWarpEngine::onBeforePresent(ID3D12CommandQueue* queue, ID3D12Resource*
     };
 
     const uint64_t presentNowUs = RawMouseInput::nowUs();
+    if (lastPresentTimeUs_ != 0ull && presentNowUs > lastPresentTimeUs_)
+    {
+        const uint64_t dtUs = presentNowUs - lastPresentTimeUs_;
+        if (dtUs >= 1000ull && dtUs <= 250000ull)
+        {
+            const float sampleMs = std::clamp(static_cast<float>(dtUs) / 1000.0f, 2.0f, 100.0f);
+            frameTimeEmaMs_ = frameTimeEmaMs_ * 0.85f + sampleMs * 0.15f;
+        }
+    }
+    lastPresentTimeUs_ = presentNowUs;
     const bool hostFgActive = hostFgActive_.load(std::memory_order_acquire);
     const bool liveMouse = liveMouseActive_.load(std::memory_order_acquire);
     const uint32_t colorSpace = swapChainColorSpace_.load(std::memory_order_acquire);
@@ -2232,6 +2495,7 @@ bool FrameWarpEngine::onBeforePresent(ID3D12CommandQueue* queue, ID3D12Resource*
         return skipAndPause(WarpPauseReason::None, WarpSkipBucket::Fence);
     }
     completePendingLatencySample(waitedOnSlot);
+    resetLateLatchState(slot.latchState);
     processCompletedMvProbes();
     flushRetiredResources(false);
     if (deviceLost_.load(std::memory_order_acquire))
@@ -2321,9 +2585,80 @@ bool FrameWarpEngine::onBeforePresent(ID3D12CommandQueue* queue, ID3D12Resource*
     const bool canQueryTimestamps = timestampQueryHeap_ && timestampReadback_ && timestampMap_ &&
                                     SUCCEEDED(queue->GetTimestampFrequency(&timestampFreqHz)) &&
                                     timestampFreqHz != 0ull && timestampFreqHz != UINT64_MAX;
-    const uint32_t tsBase = slot.timestampBaseIndex;
     if (canQueryTimestamps)
+        gpuTimestampFreq_ = timestampFreqHz;
+    UINT64 gpuCalTick = 0ull;
+    UINT64 cpuCalTick = 0ull;
+    UINT64 cpuFreqHz = 0ull;
+    bool hasClockCal = false;
+    if (canQueryTimestamps)
+    {
+        static const uint64_t sQpcFreqHz = []() -> uint64_t
+        {
+            LARGE_INTEGER f {};
+            return (QueryPerformanceFrequency(&f) && f.QuadPart > 0) ? static_cast<uint64_t>(f.QuadPart) : 0ull;
+        }();
+        cpuFreqHz = sQpcFreqHz;
+        if (cpuFreqHz > 0ull && SUCCEEDED(queue->GetClockCalibration(&gpuCalTick, &cpuCalTick)))
+        {
+            hasClockCal = true;
+        }
+        else if (!loggedClockCalFail_.exchange(true, std::memory_order_relaxed))
+        {
+            logMessage(LogLevel::Warn,
+                       "GetClockCalibration unavailable; falling back to relative GPU timestamp duration");
+        }
+    }
+    const uint32_t tsBase = slot.timestampBaseIndex;
+
+    const bool calibReadyForLatch =
+        !presentConfig_.autoSensitivity || (cameraTracker_.isYawTrustedForFov(sourceCam.fovYRad) &&
+                                            cameraTracker_.isPitchTrustedForFov(sourceCam.fovYRad));
+    const bool twoStageAvailable = cmdListWarp_ && slot.allocWarp && preWarpDoneFence_ && cpuLatchReadyFence_ &&
+                                   preWarpDoneEvent_ &&
+                                   !latewarp_.willRecreateFor(expectMirrorPad ? tentativePadLayout.paddedW : width,
+                                                              expectMirrorPad ? tentativePadLayout.paddedH : height,
+                                                              static_cast<uint32_t>(bbComparableFmt)) &&
+                                   latewarp_.consecutiveEvalFailures() < 2u;
+
+    LateLatchMode activeLatchMode = LateLatchMode::Off;
+    if (presentConfig_.lateLatchMode != LateLatchMode::Off && calibReadyForLatch)
+    {
+        if (!twoStageAvailable)
+        {
+            if (cmdListWarp_ == nullptr || preWarpDoneFence_ == nullptr || cpuLatchReadyFence_ == nullptr ||
+                preWarpDoneEvent_ == nullptr)
+            {
+                if (!loggedLateLatchDegrade_.exchange(true, std::memory_order_relaxed))
+                    logMessage(LogLevel::Warn,
+                               "two-stage late-latch objects unavailable; degrading to LateLatchMode::Off");
+            }
+        }
+        else if (presentConfig_.lateLatchMode == LateLatchMode::QueueWait)
+        {
+            if (ensureLateLatchWorker())
+                activeLatchMode = LateLatchMode::QueueWait;
+            else if (!loggedLateLatchDegrade_.exchange(true, std::memory_order_relaxed))
+                logMessage(LogLevel::Warn, "failed to start LateLatchThread; degrading to LateLatchMode::Off");
+        }
+        else if (presentConfig_.lateLatchMode == LateLatchMode::BoundedPresentWait)
+        {
+            // Ensure no prior QueueWait job owns preWarpDoneEvent_.
+            if (latchWorkerActive_.load(std::memory_order_acquire))
+            {
+                std::unique_lock lk(latchQueueMutex_);
+                latchQueueCv_.wait(lk, [this]() { return latchQueue_.empty() && !latchJobInFlight_; });
+            }
+            activeLatchMode = LateLatchMode::BoundedPresentWait;
+        }
+    }
+
+    bool wroteStartTimestamp = false;
+    if (canQueryTimestamps && activeLatchMode == LateLatchMode::Off)
+    {
         cmdList_->EndQuery(timestampQueryHeap_, D3D12_QUERY_TYPE_TIMESTAMP, tsBase);
+        wroteStartTimestamp = true;
+    }
 
     if (auxHeap_)
     {
@@ -2464,6 +2799,176 @@ bool FrameWarpEngine::onBeforePresent(ID3D12CommandQueue* queue, ID3D12Resource*
                                 depthSubH, noWarpMaskForEval, maskW, maskH);
     }
 
+    // Build immutable LateLatchJob snapshot if two-stage mode is active (zero locks on worker thread).
+    LateLatchJob latchJob {};
+    if (activeLatchMode != LateLatchMode::Off)
+    {
+        latchJob.slotIdx = presentSlotIdx;
+        latchJob.latchSeq = nextLatchSeq_ + 1ull;
+        latchJob.matrixMap = slot.matrixMap;
+        latchJob.sourceCam = sourceCam;
+        latchJob.anchorCam = anchorCam;
+        latchJob.centeredRenderedW2V = centeredRenderedW2V;
+        latchJob.renderedProjForWarp = renderedProjForWarp;
+        latchJob.overscanZoomIn = presentConfig_.overscanZoomIn;
+        latchJob.debugZoomOut = presentConfig_.debugZoomOut;
+        latchJob.padInvScaleX = useMirrorPad ? padLayout.invScaleX : 1.0f;
+        latchJob.padInvScaleY = useMirrorPad ? padLayout.invScaleY : 1.0f;
+        latchJob.mirrorPadActive = useMirrorPad;
+        latchJob.orbitMeters = nextOrbitPivot.orbitMeters;
+        latchJob.orbitLateralMeters = nextOrbitPivot.lateralMeters;
+        latchJob.latencyReduction = postEffectiveCfg.latencyReduction;
+        latchJob.maxAngleDeg = postEffectiveCfg.maxAngleDeg;
+        latchJob.fovScaledMaxAngle = postEffectiveCfg.fovScaledMaxAngle;
+        latchJob.prevReversalScaleEma = reversalScale;
+        if (!presentConfig_.autoSensitivity)
+        {
+            latchJob.signedYawDegPerCount = presentConfig_.sensitivityYawDegPerCount;
+            latchJob.signedPitchDegPerCount = presentConfig_.invertY ? presentConfig_.sensitivityPitchDegPerCount
+                                                                     : -presentConfig_.sensitivityPitchDegPerCount;
+        }
+        else
+        {
+            latchJob.signedYawDegPerCount = cameraTracker_.signedYawDegPerCountForFov(sourceCam.fovYRad);
+            latchJob.signedPitchDegPerCount = cameraTracker_.signedPitchDegPerCountForFov(sourceCam.fovYRad);
+        }
+        latchJob.hasAnchorMouse = haveAnchorMouse;
+        latchJob.anchorMouseUs = anchorMouseUs;
+        latchJob.anchorMouseX = anchorMouseX;
+        latchJob.anchorMouseY = anchorMouseY;
+        latchJob.anchorTravelX = anchorTravelX;
+        latchJob.anchorTravelY = anchorTravelY;
+        latchJob.anchorLeadX = anchorLeadX;
+        latchJob.anchorLeadY = anchorLeadY;
+        latchJob.floorSeq = floorSeq;
+        latchJob.floorUs = floorUs;
+        latchJob.totalBackUs = fgPhase.targetEarlierUs + inputDelayUs;
+        latchJob.maxMouseWindowMs = presentConfig_.maxMouseWindowMs;
+        latchJob.valid = true;
+    }
+
+    // RAII swap so Stage 2 reuses dispatchEdgeBlurPass() on cmdListWarp_ without editing framewarp_aux_passes.cpp.
+    struct CmdListSwapGuard
+    {
+        ID3D12GraphicsCommandList*& a;
+        ID3D12GraphicsCommandList*& b;
+        bool active = false;
+        CmdListSwapGuard(ID3D12GraphicsCommandList*& primary, ID3D12GraphicsCommandList*& secondary)
+            : a(primary), b(secondary)
+        {
+        }
+        void swapIn()
+        {
+            if (!active)
+            {
+                std::swap(a, b);
+                active = true;
+            }
+        }
+        ~CmdListSwapGuard()
+        {
+            if (active)
+                std::swap(a, b);
+        }
+    };
+
+    const auto recordStage2OutputAndClose = [&](bool evalOkLocal, bool& outResolvedTs) -> bool
+    {
+        presentStatus_.lastNgxResult = latewarp_.lastResult();
+        presentStatus_.ngxReady = latewarp_.isReady();
+        presentStatus_.statusText = latewarp_.status();
+
+        d3d12::BarrierBatch<8> postCopyBarriers;
+        if (evalOkLocal)
+        {
+            if (useMirrorPad)
+            {
+                d3d12::BarrierBatch<4> preCopyBarriers;
+                preCopyBarriers.transition(cmdList_, paddedOutputTex_, D3D12_RESOURCE_STATE_UNORDERED_ACCESS,
+                                           D3D12_RESOURCE_STATE_COPY_SOURCE);
+                preCopyBarriers.transition(cmdList_, backbuffer, D3D12_RESOURCE_STATE_COPY_SOURCE,
+                                           D3D12_RESOURCE_STATE_COPY_DEST);
+                preCopyBarriers.flush(cmdList_);
+
+                D3D12_TEXTURE_COPY_LOCATION dstLoc {};
+                dstLoc.pResource = backbuffer;
+                dstLoc.Type = D3D12_TEXTURE_COPY_TYPE_SUBRESOURCE_INDEX;
+                dstLoc.SubresourceIndex = 0;
+
+                D3D12_TEXTURE_COPY_LOCATION srcLoc {};
+                srcLoc.pResource = paddedOutputTex_;
+                srcLoc.Type = D3D12_TEXTURE_COPY_TYPE_SUBRESOURCE_INDEX;
+                srcLoc.SubresourceIndex = 0;
+
+                D3D12_BOX cropBox {};
+                cropBox.left = paddedPad_;
+                cropBox.top = paddedPad_;
+                cropBox.front = 0;
+                cropBox.right = paddedPad_ + width;
+                cropBox.bottom = paddedPad_ + height;
+                cropBox.back = 1;
+
+                cmdList_->CopyTextureRegion(&dstLoc, 0, 0, 0, &srcLoc, &cropBox);
+                postCopyBarriers.transition(cmdList_, backbuffer, D3D12_RESOURCE_STATE_COPY_DEST,
+                                            D3D12_RESOURCE_STATE_PRESENT);
+                postCopyBarriers.transition(cmdList_, paddedOutputTex_, D3D12_RESOURCE_STATE_COPY_SOURCE,
+                                            D3D12_RESOURCE_STATE_UNORDERED_ACCESS);
+                presentStatus_.edgeBlurActive = false;
+                presentStatus_.mirrorEdgePadActive = true;
+            }
+            else if (dispatchEdgeBlurPass(presentSlotIdx, backbuffer, width, height,
+                                          static_cast<uint32_t>(bbDesc.Format), static_cast<uint32_t>(bbComparableFmt),
+                                          depthInverted, useHudPairThisFrame, nextUiMaskInSrvState, noWarpMaskForEval,
+                                          maskW, maskH))
+            {
+                presentStatus_.edgeBlurActive = true;
+            }
+            else
+            {
+                d3d12::BarrierBatch<4> preCopyBarriers;
+                preCopyBarriers.transition(cmdList_, outputTex_, D3D12_RESOURCE_STATE_UNORDERED_ACCESS,
+                                           D3D12_RESOURCE_STATE_COPY_SOURCE);
+                preCopyBarriers.transition(cmdList_, backbuffer, D3D12_RESOURCE_STATE_COPY_SOURCE,
+                                           D3D12_RESOURCE_STATE_COPY_DEST);
+                preCopyBarriers.flush(cmdList_);
+                cmdList_->CopyResource(backbuffer, outputTex_);
+                postCopyBarriers.transition(cmdList_, backbuffer, D3D12_RESOURCE_STATE_COPY_DEST,
+                                            D3D12_RESOURCE_STATE_PRESENT);
+                postCopyBarriers.transition(cmdList_, outputTex_, D3D12_RESOURCE_STATE_COPY_SOURCE,
+                                            D3D12_RESOURCE_STATE_UNORDERED_ACCESS);
+                presentStatus_.edgeBlurActive = false;
+            }
+        }
+        else
+        {
+            postCopyBarriers.transition(cmdList_, backbuffer, D3D12_RESOURCE_STATE_COPY_SOURCE,
+                                        D3D12_RESOURCE_STATE_PRESENT);
+        }
+
+        outResolvedTs = canQueryTimestamps && wroteStartTimestamp && evalOkLocal;
+        if (outResolvedTs)
+        {
+            cmdList_->EndQuery(timestampQueryHeap_, D3D12_QUERY_TYPE_TIMESTAMP, tsBase + 1u);
+            cmdList_->ResolveQueryData(timestampQueryHeap_, D3D12_QUERY_TYPE_TIMESTAMP, tsBase, 2u, timestampReadback_,
+                                       static_cast<UINT64>(tsBase) * sizeof(uint64_t));
+        }
+
+        const bool doPingPongSwapLocal = updatePrevBackbuffer && prevBackbuffer_ != nullptr;
+        if (doPingPongSwapLocal)
+        {
+            postCopyBarriers.transition(cmdList_, prevBackbuffer_, D3D12_RESOURCE_STATE_NON_PIXEL_SHADER_RESOURCE,
+                                        D3D12_RESOURCE_STATE_COPY_DEST);
+            postCopyBarriers.flush(cmdList_);
+        }
+        else
+        {
+            postCopyBarriers.transition(cmdList_, colourCopy_, D3D12_RESOURCE_STATE_NON_PIXEL_SHADER_RESOURCE,
+                                        D3D12_RESOURCE_STATE_COPY_DEST);
+            postCopyBarriers.flush(cmdList_);
+        }
+        return SUCCEEDED(cmdList_->Close());
+    };
+
     LatewarpInputs inputs {};
     inputs.colour = useMirrorPad ? paddedColourTex_ : colourForWarp;
     inputs.backbuffer = useHudPairThisFrame ? (useMirrorPad ? paddedBackbufferTex_ : colourCopy_) : nullptr;
@@ -2486,139 +2991,305 @@ bool FrameWarpEngine::onBeforePresent(ID3D12CommandQueue* queue, ID3D12Resource*
     inputs.targetViewToClip = targetProjForWarp.m;
     inputs.matrixBuffer = slot.matrixBuf;
 
-    // Drain all prior GPU frames ONLY when Latewarp will destroy/recreate its feature handle.
-    if (latewarp_.willRecreateFor(inputs.width, inputs.height, inputs.dxgiFormat) ||
-        latewarp_.consecutiveEvalFailures() >= 2u)
+    // If mirror-pad allocation fell back to unpadded dimensions and Latewarp must recreate,
+    // fall back to single-stage Off for this recreate frame after draining prior GPU work.
+    if (activeLatchMode != LateLatchMode::Off &&
+        latewarp_.willRecreateFor(inputs.width, inputs.height, inputs.dxgiFormat))
     {
-        waitForGpuFence(fenceValue_.load(std::memory_order_acquire), 100u);
+        drainLateLatchWorkerAndFences();
+        activeLatchMode = LateLatchMode::Off;
     }
 
-    const bool evalOk = latewarp_.evaluate(cmdList_, inputs);
-    presentStatus_.hudlessActive = useHudPairThisFrame;
+    bool evalOk = false;
+    bool resolvedTimestamps = false;
+    const bool doPingPongSwap = updatePrevBackbuffer && prevBackbuffer_ != nullptr;
+    uint64_t nextFence = fenceValue_.load(std::memory_order_relaxed) + 1ull;
+    uint64_t submitDoneUs = 0ull;
+    uint64_t recordedCpuLatchUs = 0ull;
+    bool usedLateLatch = false;
 
-    if (transitionLiveDepth)
-        d3d12::pushTransition(cmdList_, depthTex, D3D12_RESOURCE_STATE_NON_PIXEL_SHADER_RESOURCE, depthOrigState);
-
-    presentStatus_.lastNgxResult = latewarp_.lastResult();
-    presentStatus_.ngxReady = latewarp_.isReady();
-    presentStatus_.statusText = latewarp_.status();
-
-    d3d12::BarrierBatch<8> postCopyBarriers;
-    if (evalOk)
+    if (activeLatchMode == LateLatchMode::QueueWait)
     {
-        if (useMirrorPad)
+        if (canQueryTimestamps)
         {
-            d3d12::BarrierBatch<4> preCopyBarriers;
-            preCopyBarriers.transition(cmdList_, paddedOutputTex_, D3D12_RESOURCE_STATE_UNORDERED_ACCESS,
-                                       D3D12_RESOURCE_STATE_COPY_SOURCE);
-            preCopyBarriers.transition(cmdList_, backbuffer, D3D12_RESOURCE_STATE_COPY_SOURCE,
-                                       D3D12_RESOURCE_STATE_COPY_DEST);
-            preCopyBarriers.flush(cmdList_);
-
-            D3D12_TEXTURE_COPY_LOCATION dstLoc {};
-            dstLoc.pResource = backbuffer;
-            dstLoc.Type = D3D12_TEXTURE_COPY_TYPE_SUBRESOURCE_INDEX;
-            dstLoc.SubresourceIndex = 0;
-
-            D3D12_TEXTURE_COPY_LOCATION srcLoc {};
-            srcLoc.pResource = paddedOutputTex_;
-            srcLoc.Type = D3D12_TEXTURE_COPY_TYPE_SUBRESOURCE_INDEX;
-            srcLoc.SubresourceIndex = 0;
-
-            D3D12_BOX cropBox {};
-            cropBox.left = paddedPad_;
-            cropBox.top = paddedPad_;
-            cropBox.front = 0;
-            cropBox.right = paddedPad_ + width;
-            cropBox.bottom = paddedPad_ + height;
-            cropBox.back = 1;
-
-            cmdList_->CopyTextureRegion(&dstLoc, 0, 0, 0, &srcLoc, &cropBox);
-            postCopyBarriers.transition(cmdList_, backbuffer, D3D12_RESOURCE_STATE_COPY_DEST,
-                                        D3D12_RESOURCE_STATE_PRESENT);
-            postCopyBarriers.transition(cmdList_, paddedOutputTex_, D3D12_RESOURCE_STATE_COPY_SOURCE,
-                                        D3D12_RESOURCE_STATE_UNORDERED_ACCESS);
-            presentStatus_.edgeBlurActive = false;
-            presentStatus_.mirrorEdgePadActive = true;
+            cmdList_->EndQuery(timestampQueryHeap_, D3D12_QUERY_TYPE_TIMESTAMP, tsBase);
+            wroteStartTimestamp = true;
         }
-        else if (dispatchEdgeBlurPass(presentSlotIdx, backbuffer, width, height, static_cast<uint32_t>(bbDesc.Format),
-                                      static_cast<uint32_t>(bbComparableFmt), depthInverted, useHudPairThisFrame,
-                                      nextUiMaskInSrvState, noWarpMaskForEval, maskW, maskH))
+        if (FAILED(cmdList_->Close()))
         {
-            presentStatus_.edgeBlurActive = true;
+            logMessage(LogLevel::Error, "failed to close Frame Warp pre-warp command list");
+            return skipAndPause(WarpPauseReason::None, WarpSkipBucket::Other);
+        }
+
+        // Open and record Stage 2 BEFORE submitting Stage 1 so any failure aborts cleanly without GPU side effects.
+        if (FAILED(slot.allocWarp->Reset()) || FAILED(cmdListWarp_->Reset(slot.allocWarp, nullptr)))
+        {
+            logMessage(LogLevel::Error, "failed to reset Frame Warp late-latch command list");
+            return skipAndPause(WarpPauseReason::None, WarpSkipBucket::Other);
+        }
+
+        bool stage2Closed = false;
+        {
+            CmdListSwapGuard swapGuard(cmdList_, cmdListWarp_);
+            swapGuard.swapIn();
+            if (auxHeap_)
+            {
+                ID3D12DescriptorHeap* heaps[] = { auxHeap_ };
+                cmdList_->SetDescriptorHeaps(1, heaps);
+            }
+            evalOk = latewarp_.evaluate(cmdList_, inputs);
+            presentStatus_.hudlessActive = useHudPairThisFrame;
+            if (transitionLiveDepth)
+                d3d12::pushTransition(cmdList_, depthTex, D3D12_RESOURCE_STATE_NON_PIXEL_SHADER_RESOURCE,
+                                      depthOrigState);
+            stage2Closed = recordStage2OutputAndClose(evalOk, resolvedTimestamps);
+        }
+        if (!stage2Closed)
+        {
+            logMessage(LogLevel::Error, "failed to close Frame Warp late-latch command list");
+            return skipAndPause(WarpPauseReason::None, WarpSkipBucket::Other);
+        }
+
+        uiMaskInSrvState_ = nextUiMaskInSrvState;
+        if (doPingPongSwap)
+        {
+            std::swap(colourCopy_, prevBackbuffer_);
+            temporalHudPing_ = nextTemporalPing;
+            prevBackbufferFrameId_ = targetFrameId;
+            hasPrevBackbufferFrameId_ = true;
+        }
+
+        const uint64_t latchSeq = ++nextLatchSeq_;
+        latchJob.latchSeq = latchSeq;
+        const uint64_t submitUs = RawMouseInput::nowUs();
+        const float watchdogMs = std::clamp(presentConfig_.lateLatchWatchdogMs, 0.5f, 16.0f);
+        latchJob.submitUs = submitUs;
+        latchJob.deadlineUs = submitUs + static_cast<uint64_t>(std::llround(static_cast<double>(watchdogMs) * 1000.0));
+        slot.latchSeq = latchSeq;
+        slot.cpuLatchUs.store(submitUs, std::memory_order_release);
+        slot.effectiveUsedUs.store(0ull, std::memory_order_release);
+        slot.latchState.store(LateLatchSlotState::Idle, std::memory_order_release);
+        tryTransitionLateLatchState(slot.latchState, LateLatchSlotState::Idle, LateLatchSlotState::PreWarpSubmitted);
+
+        ID3D12CommandList* preLists[] = { cmdList_ };
+        queue->ExecuteCommandLists(1, preLists);
+        if (FAILED(queue->Signal(preWarpDoneFence_, latchSeq)))
+        {
+            resetLateLatchState(slot.latchState);
+            markDeviceLost("D3D12 pre-warp queue->Signal failed");
+            return skipAndPause(WarpPauseReason::NgxUnavailable, WarpSkipBucket::Other);
+        }
+
+        enqueueLateLatchJob(latchJob);
+
+        if (FAILED(queue->Wait(cpuLatchReadyFence_, latchSeq)))
+        {
+            drainLateLatchWorkerAndFences();
+            markDeviceLost("D3D12 queue->Wait(cpuLatchReadyFence_) failed");
+            return skipAndPause(WarpPauseReason::NgxUnavailable, WarpSkipBucket::Other);
+        }
+
+        ID3D12CommandList* warpLists[] = { cmdListWarp_ };
+        queue->ExecuteCommandLists(1, warpLists);
+        if (FAILED(queue->Signal(fence_, nextFence)))
+        {
+            markDeviceLost("D3D12 queue->Signal failed");
+            return skipAndPause(WarpPauseReason::NgxUnavailable, WarpSkipBucket::Other);
+        }
+
+        submitDoneUs = submitUs;
+        recordedCpuLatchUs = submitUs;
+        usedLateLatch = true;
+        presentStatus_.lateLatchActive = true;
+        presentStatus_.lateLatchModeActive = static_cast<uint32_t>(LateLatchMode::QueueWait);
+    }
+    else if (activeLatchMode == LateLatchMode::BoundedPresentWait)
+    {
+        if (canQueryTimestamps)
+        {
+            cmdList_->EndQuery(timestampQueryHeap_, D3D12_QUERY_TYPE_TIMESTAMP, tsBase);
+            wroteStartTimestamp = true;
+        }
+        if (FAILED(cmdList_->Close()))
+        {
+            logMessage(LogLevel::Error, "failed to close Frame Warp pre-warp command list");
+            return skipAndPause(WarpPauseReason::None, WarpSkipBucket::Other);
+        }
+        if (FAILED(slot.allocWarp->Reset()) || FAILED(cmdListWarp_->Reset(slot.allocWarp, nullptr)))
+        {
+            logMessage(LogLevel::Error, "failed to reset Frame Warp bounded-wait command list");
+            return skipAndPause(WarpPauseReason::None, WarpSkipBucket::Other);
+        }
+
+        const uint64_t latchSeq = ++nextLatchSeq_;
+        const uint64_t submitUs = RawMouseInput::nowUs();
+        slot.latchSeq = latchSeq;
+        slot.latchState.store(LateLatchSlotState::Idle, std::memory_order_release);
+        tryTransitionLateLatchState(slot.latchState, LateLatchSlotState::Idle, LateLatchSlotState::PreWarpSubmitted);
+
+        ID3D12CommandList* preLists[] = { cmdList_ };
+        queue->ExecuteCommandLists(1, preLists);
+        if (FAILED(queue->Signal(preWarpDoneFence_, latchSeq)))
+        {
+            resetLateLatchState(slot.latchState);
+            markDeviceLost("D3D12 pre-warp queue->Signal failed");
+            return skipAndPause(WarpPauseReason::NgxUnavailable, WarpSkipBucket::Other);
+        }
+
+        const float maxWaitMs = std::clamp(presentConfig_.lateLatchMaxPresentWaitMs, 0.5f, 30.0f);
+        const uint64_t waitBudgetUs = computeBoundedPresentWaitUs(frameTimeEmaMs_, maxWaitMs);
+        bool signaledPreWarp = false;
+        const UINT64 preDone = preWarpDoneFence_->GetCompletedValue();
+        if (d3d12::isDeviceRemovedFence(preDone))
+        {
+            markDeviceLost("D3D12 device removed (pre-warp fence sentinel)");
+            return skipAndPause(WarpPauseReason::NgxUnavailable, WarpSkipBucket::Other);
+        }
+        if (preDone >= latchSeq)
+        {
+            signaledPreWarp = true;
+        }
+        else if (waitBudgetUs > 0ull)
+        {
+            ResetEvent(static_cast<HANDLE>(preWarpDoneEvent_));
+            if (SUCCEEDED(preWarpDoneFence_->SetEventOnCompletion(latchSeq, static_cast<HANDLE>(preWarpDoneEvent_))))
+            {
+                const DWORD timeoutMs = static_cast<DWORD>((waitBudgetUs + 999ull) / 1000ull);
+                signaledPreWarp =
+                    (WaitForSingleObject(static_cast<HANDLE>(preWarpDoneEvent_), timeoutMs) == WAIT_OBJECT_0);
+            }
+        }
+
+        const uint64_t wakeUs = RawMouseInput::nowUs();
+        const double waitMs = (wakeUs > submitUs) ? (static_cast<double>(wakeUs - submitUs) / 1000.0) : 0.0;
+        if (signaledPreWarp)
+        {
+            float freshMat[32] {};
+            uint64_t effUsedUs = 0ull;
+            float fYaw = yawDeltaDeg;
+            float fPitch = pitchDeltaDeg;
+            float fRev = reversalScale;
+            if (recomputeLateLatchMatrix(latchJob, rawInput_.ring(), wakeUs, freshMat, &effUsedUs, &fYaw, &fPitch,
+                                         &fRev))
+            {
+                std::memcpy(slot.matrixMap, freshMat, sizeof(freshMat));
+                yawDeltaDeg = fYaw;
+                pitchDeltaDeg = fPitch;
+                reversalScaleEma_ = fRev;
+                finalEndUs = (wakeUs > latchJob.totalBackUs) ? (wakeUs - latchJob.totalBackUs) : wakeUs;
+                if (haveAnchorMouse && finalEndUs < floorUs)
+                    finalEndUs = floorUs;
+                slot.cpuLatchUs.store(wakeUs, std::memory_order_release);
+                slot.effectiveUsedUs.store(effUsedUs, std::memory_order_release);
+                recordedCpuLatchUs = wakeUs;
+                tryTransitionLateLatchState(slot.latchState, LateLatchSlotState::PreWarpSubmitted,
+                                            LateLatchSlotState::Latched);
+                std::scoped_lock lmLock(latchMetricsMutex_);
+                lateLatchMetrics_.recordLatch(waitMs, waitMs);
+            }
+            else
+            {
+                recordedCpuLatchUs = submitUs;
+                tryTransitionLateLatchState(slot.latchState, LateLatchSlotState::PreWarpSubmitted,
+                                            LateLatchSlotState::TimedOut);
+                std::scoped_lock lmLock(latchMetricsMutex_);
+                lateLatchMetrics_.recordWatchdogMiss(waitMs);
+            }
         }
         else
         {
-            d3d12::BarrierBatch<4> preCopyBarriers;
-            preCopyBarriers.transition(cmdList_, outputTex_, D3D12_RESOURCE_STATE_UNORDERED_ACCESS,
-                                       D3D12_RESOURCE_STATE_COPY_SOURCE);
-            preCopyBarriers.transition(cmdList_, backbuffer, D3D12_RESOURCE_STATE_COPY_SOURCE,
-                                       D3D12_RESOURCE_STATE_COPY_DEST);
-            preCopyBarriers.flush(cmdList_);
-            cmdList_->CopyResource(backbuffer, outputTex_);
-            postCopyBarriers.transition(cmdList_, backbuffer, D3D12_RESOURCE_STATE_COPY_DEST,
-                                        D3D12_RESOURCE_STATE_PRESENT);
-            postCopyBarriers.transition(cmdList_, outputTex_, D3D12_RESOURCE_STATE_COPY_SOURCE,
-                                        D3D12_RESOURCE_STATE_UNORDERED_ACCESS);
-            presentStatus_.edgeBlurActive = false;
+            recordedCpuLatchUs = submitUs;
+            tryTransitionLateLatchState(slot.latchState, LateLatchSlotState::PreWarpSubmitted,
+                                        LateLatchSlotState::TimedOut);
+            std::scoped_lock lmLock(latchMetricsMutex_);
+            lateLatchMetrics_.recordWatchdogMiss(waitMs);
         }
+
+        bool stage2Closed = false;
+        {
+            CmdListSwapGuard swapGuard(cmdList_, cmdListWarp_);
+            swapGuard.swapIn();
+            if (auxHeap_)
+            {
+                ID3D12DescriptorHeap* heaps[] = { auxHeap_ };
+                cmdList_->SetDescriptorHeaps(1, heaps);
+            }
+            evalOk = latewarp_.evaluate(cmdList_, inputs);
+            presentStatus_.hudlessActive = useHudPairThisFrame;
+            if (transitionLiveDepth)
+                d3d12::pushTransition(cmdList_, depthTex, D3D12_RESOURCE_STATE_NON_PIXEL_SHADER_RESOURCE,
+                                      depthOrigState);
+            stage2Closed = recordStage2OutputAndClose(evalOk, resolvedTimestamps);
+        }
+        if (!stage2Closed)
+        {
+            logMessage(LogLevel::Error, "failed to close Frame Warp bounded-wait command list");
+            return skipAndPause(WarpPauseReason::None, WarpSkipBucket::Other);
+        }
+
+        uiMaskInSrvState_ = nextUiMaskInSrvState;
+        if (doPingPongSwap)
+        {
+            std::swap(colourCopy_, prevBackbuffer_);
+            temporalHudPing_ = nextTemporalPing;
+            prevBackbufferFrameId_ = targetFrameId;
+            hasPrevBackbufferFrameId_ = true;
+        }
+
+        ID3D12CommandList* warpLists[] = { cmdListWarp_ };
+        queue->ExecuteCommandLists(1, warpLists);
+        if (FAILED(queue->Signal(fence_, nextFence)))
+        {
+            markDeviceLost("D3D12 queue->Signal failed");
+            return skipAndPause(WarpPauseReason::NgxUnavailable, WarpSkipBucket::Other);
+        }
+
+        submitDoneUs = submitUs;
+        usedLateLatch = true;
+        presentStatus_.lateLatchActive = signaledPreWarp;
+        presentStatus_.lateLatchModeActive = static_cast<uint32_t>(LateLatchMode::BoundedPresentWait);
     }
     else
     {
-        postCopyBarriers.transition(cmdList_, backbuffer, D3D12_RESOURCE_STATE_COPY_SOURCE,
-                                    D3D12_RESOURCE_STATE_PRESENT);
+        // Single-stage LateLatchMode::Off path (default).
+        // Drain all prior GPU frames ONLY when Latewarp will destroy/recreate its feature handle.
+        if (latewarp_.willRecreateFor(inputs.width, inputs.height, inputs.dxgiFormat) ||
+            latewarp_.consecutiveEvalFailures() >= 2u)
+        {
+            drainLateLatchWorkerAndFences();
+        }
+
+        evalOk = latewarp_.evaluate(cmdList_, inputs);
+        presentStatus_.hudlessActive = useHudPairThisFrame;
+        if (transitionLiveDepth)
+            d3d12::pushTransition(cmdList_, depthTex, D3D12_RESOURCE_STATE_NON_PIXEL_SHADER_RESOURCE, depthOrigState);
+
+        if (!recordStage2OutputAndClose(evalOk, resolvedTimestamps))
+        {
+            logMessage(LogLevel::Error, "failed to close Frame Warp command list");
+            return skipAndPause(WarpPauseReason::None, WarpSkipBucket::Other);
+        }
+
+        uiMaskInSrvState_ = nextUiMaskInSrvState;
+        if (doPingPongSwap)
+        {
+            std::swap(colourCopy_, prevBackbuffer_);
+            temporalHudPing_ = nextTemporalPing;
+            prevBackbufferFrameId_ = targetFrameId;
+            hasPrevBackbufferFrameId_ = true;
+        }
+
+        ID3D12CommandList* lists[] = { cmdList_ };
+        queue->ExecuteCommandLists(1, lists);
+        if (FAILED(queue->Signal(fence_, nextFence)))
+        {
+            markDeviceLost("D3D12 queue->Signal failed");
+            return skipAndPause(WarpPauseReason::NgxUnavailable, WarpSkipBucket::Other);
+        }
+        submitDoneUs = RawMouseInput::nowUs();
+        recordedCpuLatchUs = submitDoneUs;
     }
 
-    const bool resolvedTimestamps = canQueryTimestamps && evalOk;
-    if (resolvedTimestamps)
-    {
-        cmdList_->EndQuery(timestampQueryHeap_, D3D12_QUERY_TYPE_TIMESTAMP, tsBase + 1u);
-        cmdList_->ResolveQueryData(timestampQueryHeap_, D3D12_QUERY_TYPE_TIMESTAMP, tsBase, 2u, timestampReadback_,
-                                   static_cast<UINT64>(tsBase) * sizeof(uint64_t));
-    }
-
-    // Zero-copy ping-pong swap between colourCopy_ and prevBackbuffer_ when temporal HUD ran:
-    // colourCopy_ (already SRV, holding current unwarped frame) becomes next frame's prevBackbuffer_,
-    // while old prevBackbuffer_ transitions SRV -> COPY_DEST to become next frame's colourCopy_.
-    const bool doPingPongSwap = updatePrevBackbuffer && prevBackbuffer_ != nullptr;
-    if (doPingPongSwap)
-    {
-        postCopyBarriers.transition(cmdList_, prevBackbuffer_, D3D12_RESOURCE_STATE_NON_PIXEL_SHADER_RESOURCE,
-                                    D3D12_RESOURCE_STATE_COPY_DEST);
-        postCopyBarriers.flush(cmdList_);
-    }
-    else
-    {
-        postCopyBarriers.transition(cmdList_, colourCopy_, D3D12_RESOURCE_STATE_NON_PIXEL_SHADER_RESOURCE,
-                                    D3D12_RESOURCE_STATE_COPY_DEST);
-        postCopyBarriers.flush(cmdList_);
-    }
-
-    if (FAILED(cmdList_->Close()))
-    {
-        logMessage(LogLevel::Error, "failed to close Frame Warp command list");
-        return skipAndPause(WarpPauseReason::None, WarpSkipBucket::Other);
-    }
-
-    // Commit tracked GPU resource states only after the command list closes cleanly.
-    uiMaskInSrvState_ = nextUiMaskInSrvState;
-    if (doPingPongSwap)
-    {
-        std::swap(colourCopy_, prevBackbuffer_);
-        temporalHudPing_ = nextTemporalPing;
-        prevBackbufferFrameId_ = targetFrameId;
-        hasPrevBackbufferFrameId_ = true;
-    }
-
-    ID3D12CommandList* lists[] = { cmdList_ };
-    queue->ExecuteCommandLists(1, lists);
-    const uint64_t nextFence = fenceValue_.load(std::memory_order_relaxed) + 1ull;
-    const HRESULT sigHr = queue->Signal(fence_, nextFence);
-    if (FAILED(sigHr))
-    {
-        markDeviceLost("D3D12 queue->Signal failed");
-        return skipAndPause(WarpPauseReason::NgxUnavailable, WarpSkipBucket::Other);
-    }
     fenceValue_.store(nextFence, std::memory_order_release);
     slot.fenceValue = nextFence;
     if (submitMvProbe)
@@ -2636,7 +3307,6 @@ bool FrameWarpEngine::onBeforePresent(ID3D12CommandQueue* queue, ID3D12Resource*
         return false;
     }
 
-    const uint64_t submitDoneUs = RawMouseInput::nowUs();
     const double lr = std::clamp(static_cast<double>(presentConfig_.latencyReduction * fgWarpScale), 0.0, 1.0);
     const uint64_t effectiveUsedUs =
         (finalEndUs > anchorMouseUs)
@@ -2647,15 +3317,22 @@ bool FrameWarpEngine::onBeforePresent(ID3D12CommandQueue* queue, ID3D12Resource*
         slot.timestampFreqHz = timestampFreqHz;
         slot.timestampPending = true;
     }
-    pendingLatSample_.fenceValue = slot.fenceValue;
-    pendingLatSample_.submitUs = submitDoneUs;
-    pendingLatSample_.anchorMouseUs = anchorMouseUs;
-    pendingLatSample_.effectiveUsedUs = effectiveUsedUs;
-    pendingLatSample_.timestampSlot = presentSlotIdx;
-    pendingLatSample_.timestampFreqHz = resolvedTimestamps ? timestampFreqHz : 0ull;
-    pendingLatSample_.hasTimestamps = resolvedTimestamps;
-    pendingLatSample_.hasMotion = haveAnchorMouse && (anchorDx != 0 || anchorDy != 0);
-    pendingLatSample_.valid = true;
+    PendingLatencySample& ls = pendingLatSamples_[presentSlotIdx];
+    ls.fenceValue = slot.fenceValue;
+    ls.submitUs = submitDoneUs;
+    ls.anchorMouseUs = anchorMouseUs;
+    ls.effectiveUsedUs = effectiveUsedUs;
+    ls.cpuLatchUs = recordedCpuLatchUs;
+    ls.gpuCalTick = gpuCalTick;
+    ls.cpuCalTick = cpuCalTick;
+    ls.cpuFreqHz = cpuFreqHz;
+    ls.timestampSlot = presentSlotIdx;
+    ls.timestampFreqHz = resolvedTimestamps ? timestampFreqHz : 0ull;
+    ls.hasClockCal = hasClockCal;
+    ls.hasTimestamps = resolvedTimestamps;
+    ls.hasMotion = haveAnchorMouse && (anchorDx != 0 || anchorDy != 0);
+    ls.usedLateLatch = usedLateLatch;
+    ls.valid = true;
 
     presentStatus_.pausedReason = WarpPauseReason::None;
     presentStatus_.warpedThisFrame = true;

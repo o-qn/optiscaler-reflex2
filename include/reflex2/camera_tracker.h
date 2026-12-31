@@ -121,7 +121,10 @@ class CameraTracker
     bool detectedInvertY() const;
     float estimatedPivotDistance() const;
     float estimatedPivotLateralOffset() const;
+    float estimatedPivotVerticalOffset() const;
     uint32_t pivotSampleCount() const;
+    Vec3 estimatedLinearVelocity() const;
+    bool computeTranslationLeadOffset(float anchorAgeSec, const WarpConfig& cfg, float outOffset[3]) const;
     size_t cachedFovBucketCount() const;
 
   private:
@@ -206,7 +209,10 @@ class CameraTracker
                                              bool nearPitchClamp);
     void updateWorldUpHintLocked(const CameraConstants& cam);
     void resetPivotLocked();
+    void decayPivotWindowLocked(float keepFraction);
     void updatePivot(const CameraConstants& prevCam, const CameraConstants& curCam);
+    void updateLinearVelocityLocked(const CameraConstants& prevCam, const CameraConstants& curCam);
+    void resetLinearVelocityLocked();
 
     mutable std::mutex mutex_;
     std::array<CameraConstants, kRingSize> ring_ {};
@@ -249,7 +255,18 @@ class CameraTracker
     size_t pivotLateralNext_ = 0;
     size_t pivotLateralCount_ = 0;
     float pivotLateralMeters_ = 0.0f;
+    std::array<float, kPivotWindowSize> pivotVerticalWindow_ {};
+    size_t pivotVerticalNext_ = 0;
+    size_t pivotVerticalCount_ = 0;
+    float pivotVerticalMeters_ = 0.0f;
     uint32_t pivotStationaryFrames_ = 0;
+
+    Vec3 linearVel_ {};
+    float linearVelDamp_ = 1.0f;
+    bool hasLinearVel_ = false;
+    bool linearVelTeleported_ = false;
+    uint32_t lastVelFrameId_ = 0;
+    bool hasLastVelFrameId_ = false;
 
     Vec3 worldUpHint_ {};
     bool hasWorldUpHint_ = false;

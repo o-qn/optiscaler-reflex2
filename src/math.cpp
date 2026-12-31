@@ -167,7 +167,8 @@ Mat4 buildWorldToView(const Vec3& pos, const Vec3& right, const Vec3& up, const 
 }
 
 Vec3 computeOrbitEyeOffset(const Vec3& sourceFwd, const Vec3& targetFwd, float orbitMeters, const Vec3& sourceRight,
-                           const Vec3& targetRight, float lateralMeters)
+                           const Vec3& targetRight, float lateralMeters, const Vec3& sourceUp, const Vec3& targetUp,
+                           float verticalMeters)
 {
     Vec3 offset { 0.0f, 0.0f, 0.0f };
     if (std::isfinite(orbitMeters) && orbitMeters > 0.0f)
@@ -179,7 +180,347 @@ Vec3 computeOrbitEyeOffset(const Vec3& sourceFwd, const Vec3& targetFwd, float o
         if (vec3Length(sr) > 0.5f && vec3Length(tr) > 0.5f)
             offset = vec3Add(offset, vec3Scale(vec3Sub(sr, tr), lateralMeters));
     }
+    if (std::isfinite(verticalMeters) && std::fabs(verticalMeters) > 1e-6f)
+    {
+        const Vec3 su = vec3Normalize(sourceUp);
+        const Vec3 tu = vec3Normalize(targetUp);
+        if (vec3Length(su) > 0.5f && vec3Length(tu) > 0.5f)
+            offset = vec3Add(offset, vec3Scale(vec3Sub(su, tu), verticalMeters));
+    }
     return offset;
+}
+
+void applyTranslationLeadToWorldToView(Mat4& w2v, const float offset[3])
+{
+    if (!offset)
+        return;
+    const double ox = static_cast<double>(offset[0]);
+    const double oy = static_cast<double>(offset[1]);
+    const double oz = static_cast<double>(offset[2]);
+    if (!std::isfinite(ox) || !std::isfinite(oy) || !std::isfinite(oz))
+        return;
+    for (int col = 0; col < 3; ++col)
+    {
+        const double dot = ox * static_cast<double>(w2v.m[0 * 4 + col]) + oy * static_cast<double>(w2v.m[1 * 4 + col]) +
+                           oz * static_cast<double>(w2v.m[2 * 4 + col]);
+        w2v.m[3 * 4 + col] = static_cast<float>(static_cast<double>(w2v.m[3 * 4 + col]) - dot);
+    }
+}
+
+namespace
+{
+
+void so3LogDouble(const double R[9], double outOmega[3])
+{
+    // Project slightly drifted matrices toward trace in [-1, 3].
+    const double trace = R[0] + R[4] + R[8];
+    const double cosTheta = std::clamp(0.5 * (trace - 1.0), -1.0, 1.0);
+    // Skew-symmetric vector: v = [R21 - R12, R02 - R20, R10 - R01] = 2 * sin(theta) * axis.
+    const double vx = R[7] - R[5];
+    const double vy = R[2] - R[6];
+    const double vz = R[3] - R[1];
+    const double sinLen = 0.5 * std::sqrt(vx * vx + vy * vy + vz * vz);
+    const double theta = std::atan2(sinLen, cosTheta);
+
+    if (theta < 1e-4)
+    {
+        // Taylor expansion: theta / (2 * sin(theta)) = 0.5 + theta^2 / 12 + 7 * theta^4 / 720.
+        const double t2 = theta * theta;
+        const double scale = 0.5 + t2 / 12.0 + (7.0 * t2 * t2) / 720.0;
+        outOmega[0] = scale * vx;
+        outOmega[1] = scale * vy;
+        outOmega[2] = scale * vz;
+        return;
+    }
+
+    if (theta > 3.14159265358979323846 - 1e-3)
+    {
+        // Near theta = pi, sin(theta) -> 0 so extract axis from symmetric part (R + I) / 2 = u * u^T.
+        const double s0 = std::max(0.0, 0.5 * (R[0] + 1.0));
+        const double s1 = std::max(0.0, 0.5 * (R[4] + 1.0));
+        const double s2 = std::max(0.0, 0.5 * (R[8] + 1.0));
+        double ax = 0.0;
+        double ay = 0.0;
+        double az = 0.0;
+        if (s0 >= s1 && s0 >= s2)
+        {
+            ax = std::sqrt(s0);
+            const double inv = (ax > 1e-12) ? (0.5 / ax) : 0.0;
+            ay = 0.5 * (R[1] + R[3]) * inv;
+            az = 0.5 * (R[2] + R[6]) * inv;
+        }
+        else if (s1 >= s0 && s1 >= s2)
+        {
+            ay = std::sqrt(s1);
+            const double inv = (ay > 1e-12) ? (0.5 / ay) : 0.0;
+            ax = 0.5 * (R[1] + R[3]) * inv;
+            az = 0.5 * (R[5] + R[7]) * inv;
+        }
+        else
+        {
+            az = std::sqrt(s2);
+            const double inv = (az > 1e-12) ? (0.5 / az) : 0.0;
+            ax = 0.5 * (R[2] + R[6]) * inv;
+            ay = 0.5 * (R[5] + R[7]) * inv;
+        }
+        const double len = std::sqrt(ax * ax + ay * ay + az * az);
+        if (len > 1e-12)
+        {
+            ax /= len;
+            ay /= len;
+            az /= len;
+        }
+        else
+        {
+            ax = 1.0;
+            ay = 0.0;
+            az = 0.0;
+        }
+        // Align axis sign with skew vector when sin(theta) is non-zero so pi - eps stays continuous.
+        if (sinLen > 1e-12 && (ax * vx + ay * vy + az * vz) < 0.0)
+        {
+            ax = -ax;
+            ay = -ay;
+            az = -az;
+        }
+        outOmega[0] = ax * theta;
+        outOmega[1] = ay * theta;
+        outOmega[2] = az * theta;
+        return;
+    }
+
+    const double scale = theta / (2.0 * sinLen);
+    outOmega[0] = scale * vx;
+    outOmega[1] = scale * vy;
+    outOmega[2] = scale * vz;
+}
+
+void so3ExpDouble(const double omega[3], double outR[9])
+{
+    const double ox = omega[0];
+    const double oy = omega[1];
+    const double oz = omega[2];
+    const double theta2 = ox * ox + oy * oy + oz * oz;
+
+    double a = 0.0; // sin(theta) / theta
+    double b = 0.0; // (1 - cos(theta)) / theta^2
+    if (theta2 < 1e-8)
+    {
+        a = 1.0 - theta2 / 6.0 + (theta2 * theta2) / 120.0;
+        b = 0.5 - theta2 / 24.0 + (theta2 * theta2) / 720.0;
+    }
+    else
+    {
+        const double theta = std::sqrt(theta2);
+        a = std::sin(theta) / theta;
+        b = (1.0 - std::cos(theta)) / theta2;
+    }
+
+    // Skew-symmetric matrix K for row-major left-multiplicative exp([omega]_x) = I + a*K + b*K^2.
+    const double xx = ox * ox;
+    const double yy = oy * oy;
+    const double zz = oz * oz;
+    const double xy = ox * oy;
+    const double xz = ox * oz;
+    const double yz = oy * oz;
+
+    outR[0] = 1.0 - b * (yy + zz);
+    outR[1] = b * xy - a * oz;
+    outR[2] = b * xz + a * oy;
+
+    outR[3] = b * xy + a * oz;
+    outR[4] = 1.0 - b * (xx + zz);
+    outR[5] = b * yz - a * ox;
+
+    outR[6] = b * xz - a * oy;
+    outR[7] = b * yz + a * ox;
+    outR[8] = 1.0 - b * (xx + yy);
+}
+
+void mat3dMul(const double a[9], const double b[9], double out[9])
+{
+    for (int r = 0; r < 3; ++r)
+    {
+        for (int c = 0; c < 3; ++c)
+            out[r * 3 + c] = a[r * 3 + 0] * b[0 * 3 + c] + a[r * 3 + 1] * b[1 * 3 + c] + a[r * 3 + 2] * b[2 * 3 + c];
+    }
+}
+
+void mat3dOrthonormalizeRows(double R[9])
+{
+    double r0x = R[0], r0y = R[1], r0z = R[2];
+    const double l0 = std::sqrt(r0x * r0x + r0y * r0y + r0z * r0z);
+    if (l0 > 1e-12)
+    {
+        r0x /= l0;
+        r0y /= l0;
+        r0z /= l0;
+    }
+
+    double r1x = R[3], r1y = R[4], r1z = R[5];
+    const double d01 = r0x * r1x + r0y * r1y + r0z * r1z;
+    r1x -= d01 * r0x;
+    r1y -= d01 * r0y;
+    r1z -= d01 * r0z;
+    const double l1 = std::sqrt(r1x * r1x + r1y * r1y + r1z * r1z);
+    if (l1 > 1e-12)
+    {
+        r1x /= l1;
+        r1y /= l1;
+        r1z /= l1;
+    }
+
+    const double r2x = r0y * r1z - r0z * r1y;
+    const double r2y = r0z * r1x - r0x * r1z;
+    const double r2z = r0x * r1y - r0y * r1x;
+
+    // Preserve determinant sign (for LH/RH reflected matrices).
+    const double origDet =
+        R[0] * (R[4] * R[8] - R[5] * R[7]) - R[1] * (R[3] * R[8] - R[5] * R[6]) + R[2] * (R[3] * R[7] - R[4] * R[6]);
+    const double sign = (origDet < 0.0) ? -1.0 : 1.0;
+
+    R[0] = r0x;
+    R[1] = r0y;
+    R[2] = r0z;
+    R[3] = r1x;
+    R[4] = r1y;
+    R[5] = r1z;
+    R[6] = r2x * sign;
+    R[7] = r2y * sign;
+    R[8] = r2z * sign;
+}
+
+void extractMat3dFromW2V(const Mat4& w2v, double outR[9])
+{
+    for (int r = 0; r < 3; ++r)
+        for (int c = 0; c < 3; ++c)
+            outR[r * 3 + c] = static_cast<double>(w2v.m[r * 4 + c]);
+}
+
+double mat3dDet(const double R[9])
+{
+    return R[0] * (R[4] * R[8] - R[5] * R[7]) - R[1] * (R[3] * R[8] - R[5] * R[6]) + R[2] * (R[3] * R[7] - R[4] * R[6]);
+}
+
+} // namespace
+
+void so3Log(const float R[9], float outOmega[3])
+{
+    if (!R || !outOmega)
+        return;
+    double rd[9] {};
+    for (int i = 0; i < 9; ++i)
+    {
+        if (!std::isfinite(R[i]))
+        {
+            outOmega[0] = outOmega[1] = outOmega[2] = 0.0f;
+            return;
+        }
+        rd[i] = static_cast<double>(R[i]);
+    }
+    double omega[3] {};
+    so3LogDouble(rd, omega);
+    outOmega[0] = static_cast<float>(omega[0]);
+    outOmega[1] = static_cast<float>(omega[1]);
+    outOmega[2] = static_cast<float>(omega[2]);
+}
+
+void so3Exp(const float omega[3], float outR[9])
+{
+    if (!omega || !outR)
+        return;
+    if (!std::isfinite(omega[0]) || !std::isfinite(omega[1]) || !std::isfinite(omega[2]))
+    {
+        outR[0] = outR[4] = outR[8] = 1.0f;
+        outR[1] = outR[2] = outR[3] = outR[5] = outR[6] = outR[7] = 0.0f;
+        return;
+    }
+    const double od[3] = { static_cast<double>(omega[0]), static_cast<double>(omega[1]),
+                           static_cast<double>(omega[2]) };
+    double rd[9] {};
+    so3ExpDouble(od, rd);
+    for (int i = 0; i < 9; ++i)
+        outR[i] = static_cast<float>(rd[i]);
+}
+
+bool composeScaledRotationSO3(const Mat4& fromW2V, const Mat4& toW2V, float scale, float maxAngleDeg, Mat4& outW2V)
+{
+    if (!std::isfinite(scale))
+        return false;
+
+    double Rfrom[9] {};
+    double Rto[9] {};
+    extractMat3dFromW2V(fromW2V, Rfrom);
+    extractMat3dFromW2V(toW2V, Rto);
+    for (int i = 0; i < 9; ++i)
+    {
+        if (!std::isfinite(Rfrom[i]) || !std::isfinite(Rto[i]))
+            return false;
+    }
+
+    // Normalize both 3x3 blocks to proper rotations in SO(3) (handling RH/reflected z-column).
+    const double detFrom = mat3dDet(Rfrom);
+    const double detTo = mat3dDet(Rto);
+    if (std::fabs(detFrom) < 0.25 || std::fabs(detTo) < 0.25)
+        return false;
+    if ((detFrom < 0.0) != (detTo < 0.0))
+        return false;
+
+    const bool reflected = (detFrom < 0.0);
+    if (reflected)
+    {
+        for (int r = 0; r < 3; ++r)
+        {
+            Rfrom[r * 3 + 2] = -Rfrom[r * 3 + 2];
+            Rto[r * 3 + 2] = -Rto[r * 3 + 2];
+        }
+    }
+    mat3dOrthonormalizeRows(Rfrom);
+    mat3dOrthonormalizeRows(Rto);
+
+    // Rrel = Rfrom^T * Rto  =>  Rnew = Rfrom * exp(clamp(scale * log(Rrel), maxAngleRad))
+    const double RfromT[9] = {
+        Rfrom[0], Rfrom[3], Rfrom[6], Rfrom[1], Rfrom[4], Rfrom[7], Rfrom[2], Rfrom[5], Rfrom[8]
+    };
+    double Rrel[9] {};
+    mat3dMul(RfromT, Rto, Rrel);
+
+    double omega[3] {};
+    so3LogDouble(Rrel, omega);
+    omega[0] *= static_cast<double>(scale);
+    omega[1] *= static_cast<double>(scale);
+    omega[2] *= static_cast<double>(scale);
+
+    const double angle = std::sqrt(omega[0] * omega[0] + omega[1] * omega[1] + omega[2] * omega[2]);
+    if (std::isfinite(maxAngleDeg) && maxAngleDeg > 0.0f)
+    {
+        const double maxRad = static_cast<double>(degToRad(maxAngleDeg));
+        if (angle > maxRad && angle > 1e-12)
+        {
+            const double clampScale = maxRad / angle;
+            omega[0] *= clampScale;
+            omega[1] *= clampScale;
+            omega[2] *= clampScale;
+        }
+    }
+
+    double Rstep[9] {};
+    so3ExpDouble(omega, Rstep);
+    double Rnew[9] {};
+    mat3dMul(Rfrom, Rstep, Rnew);
+    mat3dOrthonormalizeRows(Rnew);
+
+    if (reflected)
+    {
+        for (int r = 0; r < 3; ++r)
+            Rnew[r * 3 + 2] = -Rnew[r * 3 + 2];
+    }
+
+    outW2V = fromW2V;
+    for (int r = 0; r < 3; ++r)
+        for (int c = 0; c < 3; ++c)
+            outW2V.m[r * 4 + c] = static_cast<float>(Rnew[r * 3 + c]);
+    return true;
 }
 
 float edgeBudgetAngleDeg(float halfFovTangent, float edgeFraction)
@@ -364,7 +705,7 @@ void extractCameraDeltaAngles(const Vec3& prevRight, const Vec3& prevUp, const V
 
     const float fwdProj = (std::max) (0.01f, vec3Dot(cf, pf));
     outYawRad = std::atan2(vec3Dot(cf, pr), fwdProj);
-    outPitchRad = std::atan2(vec3Dot(cf, pu), fwdProj);
+    outPitchRad = std::asin(std::clamp(vec3Dot(cf, pu), -1.0f, 1.0f));
 }
 
 Mat4 applyProjectionZoom(const Mat4& proj, float overscanZoomIn, float debugZoomOut)
