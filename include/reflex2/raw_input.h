@@ -220,6 +220,43 @@ class MouseDeltaRing
         return written;
     }
 
+    // Evenly interpolates sub-ms arrival timestamps backward across an OS wake burst of `count`
+    // packets ending at `endTimestampUs`, using auto-detected `intervalUs` (clamped to standard
+    // polling intervals: 125 Hz -> 8 kHz). Writes oldest-first timestamps to `outTimestampsUs`.
+    static void interpolateBurstTimestamps(uint64_t endTimestampUs, size_t count, uint64_t intervalUs,
+                                           uint64_t* outTimestampsUs)
+    {
+        if (!outTimestampsUs || count == 0u)
+            return;
+        const uint64_t safeInterval =
+            (intervalUs == 0ull) ? 1000ull
+                                 : ((intervalUs < 125ull) ? 125ull : ((intervalUs > 8000ull) ? 8000ull : intervalUs));
+        for (size_t i = 0; i < count; ++i)
+        {
+            const uint64_t backUs = static_cast<uint64_t>(count - 1u - i) * safeInterval;
+            outTimestampsUs[i] = (endTimestampUs > backUs) ? (endTimestampUs - backUs) : 0ull;
+        }
+    }
+
+    // Snaps an observed median packet spacing (microseconds) to the nearest standard USB mouse
+    // polling interval (125 / 250 / 500 / 1000 / 2000 / 4000 / 8000 Hz).
+    static uint64_t snapPollingIntervalUs(uint64_t observedUs)
+    {
+        constexpr uint64_t kIntervals[7] = { 125ull, 250ull, 500ull, 1000ull, 2000ull, 4000ull, 8000ull };
+        uint64_t best = 1000ull;
+        uint64_t bestDiff = UINT64_MAX;
+        for (uint64_t cand : kIntervals)
+        {
+            const uint64_t diff = (observedUs >= cand) ? (observedUs - cand) : (cand - observedUs);
+            if (diff < bestDiff)
+            {
+                bestDiff = diff;
+                best = cand;
+            }
+        }
+        return best;
+    }
+
     void consumedSnapshot(uint64_t& outSeq, int64_t& outX, int64_t& outY) const
     {
         uint64_t tx = 0;

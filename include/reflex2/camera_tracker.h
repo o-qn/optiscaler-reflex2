@@ -1,5 +1,6 @@
 #pragma once
 
+#include "reflex2/profile_cache.h"
 #include "reflex2/types.h"
 
 #include <array>
@@ -128,6 +129,16 @@ class CameraTracker
     bool computeTranslationLeadOffset(float anchorAgeSec, const WarpConfig& cfg, float outOffset[3]) const;
     size_t cachedFovBucketCount() const;
 
+    // Fast calibration / zero-warmup helpers:
+    float fovScaleExponent() const;
+    bool isMouseAccelDetected() const;
+    void exportProfile(CalibrationProfile& outProfile, uint64_t exeHash = 0ull, uint64_t unixSec = 0ull) const;
+    bool importProfile(const CalibrationProfile& profile);
+
+    // Pure Huber-IRLS 1-parameter weighted regression step with exponential forgetting.
+    static float computeHuberIrlsSlope(const float* samples, const uint32_t* weights, size_t count, float prevEstimate,
+                                       float huberDelta);
+
   private:
     struct AxisCalib
     {
@@ -147,6 +158,22 @@ class CameraTracker
         int32_t stretchTravel = 0;
         float stretchAngleDeg = 0.0f;
         uint32_t stretchFrames = 0;
+        // Huber-IRLS fast estimator + optional speed-dependent mouse-accel regression.
+        float irlsPerCount = 0.0f;
+        float irlsWeight = 0.0f;
+        bool hasIrls = false;
+        float speedSumW = 0.0f;
+        float speedSumX = 0.0f;
+        float speedSumY = 0.0f;
+        float speedSumXX = 0.0f;
+        float speedSumXY = 0.0f;
+        float speedSumYY = 0.0f;
+        float accelK0 = 0.0f;
+        float accelK1 = 0.0f;
+        bool accelActive = false;
+        bool bootstrapSignLocked = false;
+        float bootstrapSign = -1.0f;
+        bool seededFromProfile = false;
     };
 
     struct FovBucket
@@ -200,10 +227,11 @@ class CameraTracker
     static float axisConfidence(const AxisCalib& axis);
     static float axisEffectivePerCount(const AxisCalib& axis);
     static bool axisUsable(const AxisCalib& axis);
-    static void updateAxis(AxisCalib& axis, int32_t counts, float angleDeg);
+    static void updateAxis(AxisCalib& axis, int32_t counts, float angleDeg, uint64_t dtUs = 16667ull);
     static bool isValidFovYRad(float fovYRad);
     int findFovBucketLocked(float fovYRad) const;
     ResolvedAxisValue resolveAxisCalibLocked(float fovYRad, bool isPitch) const;
+    void updateFovScaleExponentLocked();
     size_t selectFovBucketLocked(float fovYRad);
     void updateCalibrationFromAnglesInternal(float yawDeg, float pitchDeg, int32_t mouseDx, int32_t mouseDy,
                                              int32_t arrivedDx, int32_t arrivedDy, uint64_t dtUs, float fovYRad,
@@ -247,6 +275,7 @@ class CameraTracker
     float stableFovRefRad_ = 0.0f;
     float prevAngleFovRad_ = 0.0f;
     uint32_t fovStableFrames_ = 0;
+    float fovScaleExponent_ = 1.0f; // learned tan(fov/2)^gamma, [0..1]
 
     std::array<float, kPivotWindowSize> pivotWindow_ {};
     size_t pivotNext_ = 0;

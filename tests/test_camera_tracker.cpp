@@ -3680,6 +3680,139 @@ bool testOrbitPivotSurvivesSprintFovWobbleAndWalkTurn()
     return true;
 }
 
+bool testHuberIrlsFastCalibAndBootstrap()
+{
+    // 1. Huber-IRLS slope estimator rejects strong outlier spikes and converges cleanly.
+    const float samples[6] = { 0.080f, 0.081f, 0.450f, 0.079f, 0.080f, 0.081f };
+    const uint32_t weights[6] = { 20u, 20u, 20u, 20u, 20u, 20u };
+    const float est = CameraTracker::computeHuberIrlsSlope(samples, weights, 6u, 0.08f, 0.015f);
+    if (std::fabs(est - 0.080f) > 0.006f)
+    {
+        std::fprintf(stderr, "Huber-IRLS failed to reject spike: got %.5f expected ~0.080\n", est);
+        return false;
+    }
+
+    // 2. Yaw -> pitch magnitude bootstrap: once yaw calibrates and pitch receives 1 clean vertical frame
+    //    (|dy| >= 3, |pitch| >= 0.05 deg), pitch becomes immediately usable with correct sign before 6+ frames.
+    CameraTracker tracker;
+    const float fovRad = math::degToRad(75.0f);
+    for (int i = 0; i < 10; ++i)
+        tracker.updateCalibrationFromAngles(25.0f * 0.10f, 0.0f, 25, 0, 25, 0, 16667ull, fovRad);
+    if (!tracker.isYawTrustedForFov(fovRad) || tracker.hasUsablePitchCalibration(fovRad))
+    {
+        std::fprintf(stderr, "bootstrap precondition mismatch\n");
+        return false;
+    }
+    // Single clean vertical frame (non-inverted: negative dy -> positive pitch).
+    tracker.updateCalibrationFromAngles(0.0f, 0.4f, 0, -4, 0, -4, 16667ull, fovRad);
+    if (!tracker.hasUsablePitchCalibration(fovRad) || tracker.isPitchTrustedForFov(fovRad) ||
+        std::fabs(tracker.signedPitchDegPerCountForFov(fovRad) - (-0.10f)) > 0.01f)
+    {
+        std::fprintf(stderr, "yaw->pitch bootstrap mismatch: usable=%d trusted=%d sens=%.5f\n",
+                     tracker.hasUsablePitchCalibration(fovRad) ? 1 : 0, tracker.isPitchTrustedForFov(fovRad) ? 1 : 0,
+                     tracker.signedPitchDegPerCountForFov(fovRad));
+        return false;
+    }
+    return true;
+}
+
+bool testContinuousFovExponentAndMouseAccel()
+{
+    // 1. Game using constant deg/count across hipfire (75 deg) and ADS (35 deg) -> gamma converges toward 0.0.
+    {
+        CameraTracker tracker;
+        const float hip = math::degToRad(75.0f);
+        const float ads = math::degToRad(35.0f);
+        for (int i = 0; i < 12; ++i)
+            tracker.updateCalibrationFromAngles(25.0f * 0.10f, 0.0f, 25, 0, 25, 0, 16667ull, hip);
+        for (int i = 0; i < 14; ++i)
+            tracker.updateCalibrationFromAngles(25.0f * 0.10f, 0.0f, 25, 0, 25, 0, 16667ull, ads);
+        if (tracker.fovScaleExponent() > 0.25f)
+        {
+            std::fprintf(stderr, "constant-sens FOV exponent should approach 0, got %.3f\n",
+                         tracker.fovScaleExponent());
+            return false;
+        }
+    }
+
+    // 2. Game using tan(fov/2) scaling -> gamma stays near 1.0.
+    {
+        CameraTracker tracker;
+        const float hip = math::degToRad(75.0f);
+        const float ads = math::degToRad(35.0f);
+        const float adsSens = 0.10f * (std::tan(ads * 0.5f) / std::tan(hip * 0.5f));
+        for (int i = 0; i < 12; ++i)
+            tracker.updateCalibrationFromAngles(25.0f * 0.10f, 0.0f, 25, 0, 25, 0, 16667ull, hip);
+        for (int i = 0; i < 14; ++i)
+            tracker.updateCalibrationFromAngles(25.0f * adsSens, 0.0f, 25, 0, 25, 0, 16667ull, ads);
+        if (tracker.fovScaleExponent() < 0.85f)
+        {
+            std::fprintf(stderr, "tan-scaled FOV exponent should stay near 1, got %.3f\n", tracker.fovScaleExponent());
+            return false;
+        }
+    }
+
+    // 3. Speed-dependent mouse accel detection: |deg/count| = 0.06 + 0.00001 * speed.
+    {
+        CameraTracker tracker;
+        const int32_t counts[] = { 10, 25, 40, 60, 80, 100 };
+        for (int cycle = 0; cycle < 4; ++cycle)
+        {
+            for (int32_t c : counts)
+            {
+                const float speed = static_cast<float>(c) / 0.016f;
+                const float sens = 0.06f + 1e-5f * speed;
+                tracker.updateCalibrationFromAngles(static_cast<float>(c) * sens, 0.0f, c, 0, c, 0, 16000ull);
+            }
+        }
+        if (!tracker.isMouseAccelDetected())
+        {
+            std::fprintf(stderr, "expected speed-dependent mouse accel to be detected\n");
+            return false;
+        }
+    }
+    return true;
+}
+
+bool testProfileExportImportAndDpiOverride()
+{
+    CameraTracker src;
+    src.recordCamera(makeCam(1, 0.0f, 0.0f));
+    src.recordCamera(makeCam(2, 0.0f, 0.0f));
+    src.recordCamera(makeCam(3, 0.0f, 0.0f));
+    for (int i = 0; i < 12; ++i)
+        src.updateCalibrationFromAngles(25.0f * 0.08f, -20.0f * (-0.08f), 25, -20, 25, -20, 16667ull,
+                                        math::degToRad(75.0f));
+
+    CalibrationProfile p {};
+    src.exportProfile(p, 0xCAFEull, 1790000000ull);
+    if (!isValidCalibrationProfile(p) || !p.hasWorldUp || std::fabs(p.hipfireYawPerCount - 0.08f) > 0.005f)
+    {
+        std::fprintf(stderr, "exportProfile invalid or mismatched\n");
+        return false;
+    }
+
+    // Fresh tracker importing cached profile is trusted from frame 1 (zero warmup!).
+    CameraTracker dst;
+    if (!dst.importProfile(p) || !dst.isYawTrusted() || !dst.isPitchTrusted() ||
+        std::fabs(dst.measuredYawDegPerCount() - 0.08f) > 0.005f)
+    {
+        std::fprintf(stderr, "importProfile failed to seed trusted zero-warmup state\n");
+        return false;
+    }
+
+    // If user switched DPI (0.08 -> 0.14 deg/count = 1.75x), contradictionStreak cleanly revokes & recalibrates.
+    for (int i = 0; i < 25; ++i)
+        dst.updateCalibrationFromAngles(40.0f * 0.14f, 0.0f, 40, 0, 40, 0, 16667ull);
+    if (!dst.isYawTrusted() || std::fabs(dst.measuredYawDegPerCount() - 0.14f) > 0.01f)
+    {
+        std::fprintf(stderr, "seeded profile failed to recalibrate after DPI shift: trusted=%d sens=%.5f\n",
+                     dst.isYawTrusted() ? 1 : 0, dst.measuredYawDegPerCount());
+        return false;
+    }
+    return true;
+}
+
 } // namespace
 
 int main()
@@ -3773,6 +3906,12 @@ int main()
     if (!testSo3RollPreservationInAnchorWarp())
         return 1;
     if (!testOrbitPivotSurvivesSprintFovWobbleAndWalkTurn())
+        return 1;
+    if (!testHuberIrlsFastCalibAndBootstrap())
+        return 1;
+    if (!testContinuousFovExponentAndMouseAccel())
+        return 1;
+    if (!testProfileExportImportAndDpiOverride())
         return 1;
     std::printf("test_camera_tracker: all tests passed\n");
     return 0;
