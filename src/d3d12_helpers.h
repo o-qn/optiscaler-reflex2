@@ -15,6 +15,10 @@ namespace reflex2::d3d12
 inline constexpr uint32_t kResourceLifecycleValidUntilPresent = 1u;
 inline constexpr uint32_t kMvProbeRowPitch = 256u;
 inline constexpr uint32_t kMvProbeBufferBytes = kMvProbeRowPitch * 8u;
+inline constexpr uint32_t kMvProbe16x12Width = 16u;
+inline constexpr uint32_t kMvProbe16x12Height = 12u;
+inline constexpr uint32_t kMvProbe16x12RowPitch = 256u; // 16 * 16B = 256B, exact D3D12 pitch alignment
+inline constexpr uint32_t kMvProbe16x12BufferBytes = kMvProbe16x12RowPitch * kMvProbe16x12Height;
 
 // Per-present-slot shader-visible descriptor layout inside auxHeap_ (4 x 52 = 208 descriptors).
 // Every descriptor is written inside onBeforePresent() after waiting on the GPU fence so
@@ -24,7 +28,7 @@ inline constexpr uint32_t kMvProbeBufferBytes = kMvProbeRowPitch * 8u;
 //   [5..8]   (4):  TEMPORAL_UPDATE (colourCopy_ SRV, prevBackbuffer_ SRV, conf[ping] SRV, conf[writeIdx] UAV)
 //   [9..11]  (3):  TEMPORAL_MASK / GUN_MASK (mutually exclusive)
 //   [12..15] (4):  CHAR_MASK       (depth/pyramid, mv/dummy, existing/dummy, characterMask_ UAV)
-//   [16..18] (3):  MV_PROBE        (mv, depth/mv, mvProbeTex_ UAV)
+//   [16..18] (3):  MV_PROBE        (mv, depth/mv, mvProbe16x12Tex_ or mvProbeTex_ UAV)
 //   [19..33] (15): MIRROR_PAD      (5 pairs x 3 stride: rgba = src, mask/dummy, dst; r = src, dst)
 //   [34..37] (4):  EDGE_BLUR       (outputTex_, uiColorAlpha_/outputTex_, mask/outputTex_, edgeBlurTex_ UAV)
 //   [38..41] (4):  DEPTH_PREP      (raw/depth SRV, cleanDepth UAV, depthPyramidQRes UAV, gunMask UAV)

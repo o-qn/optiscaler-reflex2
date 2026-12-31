@@ -30,6 +30,7 @@ SHADERS: tuple[tuple[str, str], ...] = (
     ("temporal_border_cs", "kTemporalBorderCsBytecode"),
     ("depth_reproject_cs", "kDepthReprojectCsBytecode"),
     ("hud_matte_linear_cs", "kHudMatteLinearCsBytecode"),
+    ("mv_camera_probe_16x12_cs", "kMvCameraProbe16x12CsBytecode"),
 )
 
 

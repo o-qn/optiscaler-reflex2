@@ -31,21 +31,60 @@ void FrameWarpEngine::processCompletedMvProbes()
         if (!s.mvProbePending || !s.mvProbeMap || completed < s.mvProbeFenceValue)
             continue;
 
-        MvProbeSample samples[64] {};
-        for (uint32_t row = 0; row < 8u; ++row)
+        if (s.mvProbeIs16x12)
         {
-            std::memcpy(samples + row * 8u, s.mvProbeMap + row * d3d12::kMvProbeRowPitch, 8u * sizeof(MvProbeSample));
-        }
+            MvProbeSample samples[d3d12::kMvProbe16x12Width * d3d12::kMvProbe16x12Height] {};
+            for (uint32_t row = 0; row < d3d12::kMvProbe16x12Height; ++row)
+            {
+                std::memcpy(samples + row * d3d12::kMvProbe16x12Width,
+                            s.mvProbeMap + row * d3d12::kMvProbe16x12RowPitch,
+                            d3d12::kMvProbe16x12Width * sizeof(MvProbeSample));
+            }
 
-        const MvRotationEstimate est =
-            estimateRotationFromMvGrid(samples, s.mvProbeW, s.mvProbeH, s.mvProbeFovYRad, s.mvProbeAspect,
-                                       s.mvProbeDepthInverted, s.mvProbeHasDepth);
-        if (est.valid)
-        {
-            cameraTracker_.updateCalibrationFromAngles(est.yawDeg, est.pitchDeg, s.mvProbeDeltaConsumedX,
-                                                       s.mvProbeDeltaConsumedY, s.mvProbeDeltaArrivedX,
-                                                       s.mvProbeDeltaArrivedY, s.mvProbeDtUs, s.mvProbeFovYRad);
+            const float projM10 = (s.mvProbeHasDepth && s.mvProbeHasProjParams) ? s.mvProbeProjM10 : 0.0f;
+            const float projM14 = (s.mvProbeHasDepth && s.mvProbeHasProjParams) ? s.mvProbeProjM14 : 0.0f;
+            MvCamera6DofEstimate est6 {};
+            if (estimateCamera6DofFromMvGrid(samples, d3d12::kMvProbe16x12Width * d3d12::kMvProbe16x12Height,
+                                             s.mvProbeFovYRad, s.mvProbeAspect, s.mvProbeDepthInverted, projM10,
+                                             projM14, est6, s.mvProbeW, s.mvProbeH))
+            {
+                const bool discontinuity =
+                    !hasLastVirtualPitchFrameId_ || s.mvProbeFrameId < lastVirtualPitchFrameId_ ||
+                    (s.mvProbeFrameId - lastVirtualPitchFrameId_) > 4u || s.mvProbeDtUs > 250000ull;
+                if (discontinuity)
+                    virtualPitchEstimator_.reset();
+
+                virtualPitchEstimator_.update(est6.yawDeg, est6.pitchDeg, est6.rollDeg);
+                lastVirtualPitchFrameId_ = s.mvProbeFrameId;
+                hasLastVirtualPitchFrameId_ = true;
+
+                const float worldYawDeg = virtualPitchEstimator_.worldUpYawDeg(est6.yawDeg, est6.rollDeg);
+                cameraTracker_.updateCalibrationFromAngles(worldYawDeg, est6.pitchDeg, s.mvProbeDeltaConsumedX,
+                                                           s.mvProbeDeltaConsumedY, s.mvProbeDeltaArrivedX,
+                                                           s.mvProbeDeltaArrivedY, s.mvProbeDtUs, s.mvProbeFovYRad);
+            }
         }
+        else
+        {
+            MvProbeSample samples[64] {};
+            for (uint32_t row = 0; row < 8u; ++row)
+            {
+                std::memcpy(samples + row * 8u, s.mvProbeMap + row * d3d12::kMvProbeRowPitch,
+                            8u * sizeof(MvProbeSample));
+            }
+
+            const MvRotationEstimate est =
+                estimateRotationFromMvGrid(samples, s.mvProbeW, s.mvProbeH, s.mvProbeFovYRad, s.mvProbeAspect,
+                                           s.mvProbeDepthInverted, s.mvProbeHasDepth);
+            if (est.valid)
+            {
+                cameraTracker_.updateCalibrationFromAngles(est.yawDeg, est.pitchDeg, s.mvProbeDeltaConsumedX,
+                                                           s.mvProbeDeltaConsumedY, s.mvProbeDeltaArrivedX,
+                                                           s.mvProbeDeltaArrivedY, s.mvProbeDtUs, s.mvProbeFovYRad);
+            }
+        }
+        s.mvProbeIs16x12 = false;
+        s.mvProbeHasProjParams = false;
         s.mvProbePending = false;
     }
 }
@@ -827,11 +866,16 @@ bool FrameWarpEngine::dispatchMvProbePass(uint32_t presentSlotIdx, int depthSlot
                                           bool useUniversalPath)
 {
     FrameSlot& slot = slots_[presentSlotIdx];
-    if (!useUniversalPath || mvSlot < 0 || mvRing_[mvSlot].probed || !mvProbePso_ || !mvProbeRootSig_ || !auxHeap_ ||
-        !slot.mvProbeReadback || !slot.mvProbeMap || !ensureMvProbeTexture())
+    if (!useUniversalPath || mvSlot < 0 || mvRing_[mvSlot].probed || !auxHeap_ || !slot.mvProbeReadback ||
+        !slot.mvProbeMap)
     {
         return false;
     }
+
+    const bool use16x12 = mvProbe16x12Pso_ && mvProbe16x12RootSig_ && ensureMvProbe16x12Texture();
+    const bool use8x8 = !use16x12 && mvProbePso_ && mvProbeRootSig_ && ensureMvProbeTexture();
+    if (!use16x12 && !use8x8)
+        return false;
 
     const MvSnapshot& mvSnap = mvRing_[mvSlot];
     const DepthSnapshot& probeDepth = upscalerDepthRing_[mvSlot];
@@ -839,8 +883,40 @@ bool FrameWarpEngine::dispatchMvProbePass(uint32_t presentSlotIdx, int depthSlot
                                probeDepth.tex != nullptr && probeDepth.frameId == mvSnap.frameId &&
                                (probeDepth.format == static_cast<uint32_t>(DXGI_FORMAT_R32_FLOAT) ||
                                 probeDepth.format == static_cast<uint32_t>(DXGI_FORMAT_R16_UNORM));
+    const bool effDepthInverted =
+        d3d12::resolveDepthInverted(mvSnap.depthInverted, presentConfig_.depthInvertedOverride);
     const float hasDepthFlag = probeHasDepth ? 1.0f : 0.0f;
 
+    float projM10 = 0.0f;
+    float projM14 = 0.0f;
+    bool hasProjParams = false;
+    if (use16x12 && probeHasDepth)
+    {
+        const UpscalerFrameState& fs = upscalerFrameRing_[mvSlot];
+        const float nearP = (fs.valid && fs.cam.frameId == mvSnap.frameId && std::isfinite(fs.cam.nearPlane) &&
+                             fs.cam.nearPlane > 1e-4f)
+                                ? fs.cam.nearPlane
+                                : 0.1f;
+        const float farP =
+            (fs.valid && fs.cam.frameId == mvSnap.frameId && std::isfinite(fs.cam.farPlane) && fs.cam.farPlane > nearP)
+                ? fs.cam.farPlane
+                : 1000.0f;
+        const CameraConstants probeCam =
+            (fs.valid && fs.cam.frameId == mvSnap.frameId && fs.cam.depthInverted == effDepthInverted &&
+             std::fabs(fs.cam.fovYRad - mvSnap.fovYRad) <= 1e-3f)
+                ? fs.cam
+                : math::buildViewSpaceCamera(mvSnap.frameId, mvSnap.fovYRad, mvSnap.aspect, nearP, farP,
+                                             effDepthInverted, 0ull);
+        DepthMaskProjectionParams proj {};
+        if (tryComputeDepthMaskProjectionParams(probeCam.viewToClip, 1.0f, proj))
+        {
+            projM10 = proj.effM10;
+            projM14 = proj.m14;
+            hasProjParams = true;
+        }
+    }
+
+    ID3D12Resource* probeOutTex = use16x12 ? mvProbe16x12Tex_ : mvProbeTex_;
     D3D12_CPU_DESCRIPTOR_HANDLE cpu {};
     D3D12_GPU_DESCRIPTOR_HANDLE probeGpu {};
     UINT descInc = 0;
@@ -853,47 +929,78 @@ bool FrameWarpEngine::dispatchMvProbePass(uint32_t presentSlotIdx, int depthSlot
     else
         d3d12::writeTex2DSrv(device_, mvSnap.tex, mvFmt, cpu);
     cpu.ptr += descInc;
-    d3d12::writeTex2DUav(device_, mvProbeTex_, DXGI_FORMAT_R32G32B32A32_FLOAT, cpu);
+    d3d12::writeTex2DUav(device_, probeOutTex, DXGI_FORMAT_R32G32B32A32_FLOAT, cpu);
 
-    cmdList_->SetComputeRootSignature(mvProbeRootSig_);
-    cmdList_->SetPipelineState(mvProbePso_);
+    if (use16x12)
+    {
+        cmdList_->SetComputeRootSignature(mvProbe16x12RootSig_);
+        cmdList_->SetPipelineState(mvProbe16x12Pso_);
 
-    uint32_t probeConsts[8] {};
-    probeConsts[0] = mvSnap.mvW;
-    probeConsts[1] = mvSnap.mvH;
-    probeConsts[2] = probeHasDepth ? probeDepth.depthW : 0u;
-    probeConsts[3] = probeHasDepth ? probeDepth.depthH : 0u;
-    std::memcpy(&probeConsts[4], &mvSnap.mvScaleX, sizeof(float));
-    std::memcpy(&probeConsts[5], &mvSnap.mvScaleY, sizeof(float));
-    std::memcpy(&probeConsts[6], &hasDepthFlag, sizeof(float));
-    cmdList_->SetComputeRoot32BitConstants(0, 8, probeConsts, 0);
-    cmdList_->SetComputeRootDescriptorTable(1, probeGpu);
-    cmdList_->Dispatch(1u, 1u, 1u);
+        const float edgeRelTol = 0.08f;
+        const float marginX = 0.08f;
+        const float marginY = 0.08f;
+        uint32_t probeConsts[12] {};
+        probeConsts[0] = mvSnap.mvW;
+        probeConsts[1] = mvSnap.mvH;
+        probeConsts[2] = probeHasDepth ? probeDepth.depthW : 0u;
+        probeConsts[3] = probeHasDepth ? probeDepth.depthH : 0u;
+        std::memcpy(&probeConsts[4], &mvSnap.mvScaleX, sizeof(float));
+        std::memcpy(&probeConsts[5], &mvSnap.mvScaleY, sizeof(float));
+        std::memcpy(&probeConsts[6], &hasDepthFlag, sizeof(float));
+        std::memcpy(&probeConsts[7], &edgeRelTol, sizeof(float));
+        std::memcpy(&probeConsts[8], &marginX, sizeof(float));
+        std::memcpy(&probeConsts[9], &marginY, sizeof(float));
+        cmdList_->SetComputeRoot32BitConstants(0, 12, probeConsts, 0);
+        cmdList_->SetComputeRootDescriptorTable(1, probeGpu);
+        cmdList_->Dispatch(1u, 1u, 1u);
+    }
+    else
+    {
+        cmdList_->SetComputeRootSignature(mvProbeRootSig_);
+        cmdList_->SetPipelineState(mvProbePso_);
 
-    d3d12::pushTransition(cmdList_, mvProbeTex_, D3D12_RESOURCE_STATE_UNORDERED_ACCESS,
+        uint32_t probeConsts[8] {};
+        probeConsts[0] = mvSnap.mvW;
+        probeConsts[1] = mvSnap.mvH;
+        probeConsts[2] = probeHasDepth ? probeDepth.depthW : 0u;
+        probeConsts[3] = probeHasDepth ? probeDepth.depthH : 0u;
+        std::memcpy(&probeConsts[4], &mvSnap.mvScaleX, sizeof(float));
+        std::memcpy(&probeConsts[5], &mvSnap.mvScaleY, sizeof(float));
+        std::memcpy(&probeConsts[6], &hasDepthFlag, sizeof(float));
+        cmdList_->SetComputeRoot32BitConstants(0, 8, probeConsts, 0);
+        cmdList_->SetComputeRootDescriptorTable(1, probeGpu);
+        cmdList_->Dispatch(1u, 1u, 1u);
+    }
+
+    d3d12::pushTransition(cmdList_, probeOutTex, D3D12_RESOURCE_STATE_UNORDERED_ACCESS,
                           D3D12_RESOURCE_STATE_COPY_SOURCE);
     D3D12_TEXTURE_COPY_LOCATION rbDst {};
     rbDst.pResource = slot.mvProbeReadback;
     rbDst.Type = D3D12_TEXTURE_COPY_TYPE_PLACED_FOOTPRINT;
     rbDst.PlacedFootprint.Offset = 0;
     rbDst.PlacedFootprint.Footprint.Format = DXGI_FORMAT_R32G32B32A32_FLOAT;
-    rbDst.PlacedFootprint.Footprint.Width = 8u;
-    rbDst.PlacedFootprint.Footprint.Height = 8u;
+    rbDst.PlacedFootprint.Footprint.Width = use16x12 ? d3d12::kMvProbe16x12Width : 8u;
+    rbDst.PlacedFootprint.Footprint.Height = use16x12 ? d3d12::kMvProbe16x12Height : 8u;
     rbDst.PlacedFootprint.Footprint.Depth = 1u;
-    rbDst.PlacedFootprint.Footprint.RowPitch = d3d12::kMvProbeRowPitch;
+    rbDst.PlacedFootprint.Footprint.RowPitch = use16x12 ? d3d12::kMvProbe16x12RowPitch : d3d12::kMvProbeRowPitch;
     D3D12_TEXTURE_COPY_LOCATION rbSrc {};
-    rbSrc.pResource = mvProbeTex_;
+    rbSrc.pResource = probeOutTex;
     rbSrc.Type = D3D12_TEXTURE_COPY_TYPE_SUBRESOURCE_INDEX;
     rbSrc.SubresourceIndex = 0;
     cmdList_->CopyTextureRegion(&rbDst, 0, 0, 0, &rbSrc, nullptr);
-    d3d12::pushTransition(cmdList_, mvProbeTex_, D3D12_RESOURCE_STATE_COPY_SOURCE,
+    d3d12::pushTransition(cmdList_, probeOutTex, D3D12_RESOURCE_STATE_COPY_SOURCE,
                           D3D12_RESOURCE_STATE_UNORDERED_ACCESS);
 
+    slot.mvProbeFrameId = mvSnap.frameId;
     slot.mvProbeW = mvSnap.mvW;
     slot.mvProbeH = mvSnap.mvH;
     slot.mvProbeFovYRad = mvSnap.fovYRad;
     slot.mvProbeAspect = mvSnap.aspect;
-    slot.mvProbeDepthInverted = d3d12::resolveDepthInverted(mvSnap.depthInverted, presentConfig_.depthInvertedOverride);
+    slot.mvProbeProjM10 = projM10;
+    slot.mvProbeProjM14 = projM14;
+    slot.mvProbeHasProjParams = hasProjParams;
+    slot.mvProbeIs16x12 = use16x12;
+    slot.mvProbeDepthInverted = effDepthInverted;
     slot.mvProbeHasDepth = probeHasDepth;
     slot.mvProbeDeltaConsumedX = mvSnap.deltaConsumedX;
     slot.mvProbeDeltaConsumedY = mvSnap.deltaConsumedY;

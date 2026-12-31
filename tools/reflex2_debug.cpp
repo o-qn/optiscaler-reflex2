@@ -2856,7 +2856,7 @@ int cmdDoctor(int argc, char** argv)
     }
     else
     {
-        const std::array<std::pair<const char*, const char*>, 17> shaders = { {
+        const std::array<std::pair<const char*, const char*>, 18> shaders = { {
             { "hud_diff_cs", "kHudDiffCsBytecode" },
             { "gun_mask_cs", "kGunMaskCsBytecode" },
             { "fg_apart_cs", "kFgApartCsBytecode" },
@@ -2865,6 +2865,7 @@ int cmdDoctor(int argc, char** argv)
             { "temporal_hud_update_cs", "kTemporalHudUpdateCsBytecode" },
             { "temporal_hud_mask_cs", "kTemporalHudMaskCsBytecode" },
             { "mv_camera_probe_cs", "kMvCameraProbeCsBytecode" },
+            { "mv_camera_probe_16x12_cs", "kMvCameraProbe16x12CsBytecode" },
             { "depth_extract_cs", "kDepthExtractCsBytecode" },
             { "mirror_pad_rgba_cs", "kMirrorPadRgbaCsBytecode" },
             { "mirror_pad_r_cs", "kMirrorPadRCsBytecode" },

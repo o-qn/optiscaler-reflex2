@@ -5,9 +5,11 @@
 #include "reflex2/draw_ahead.h"
 #include "reflex2/engine_policy.h"
 #include "reflex2/fg_cadence.h"
+#include "reflex2/gamepad_input.h"
 #include "reflex2/late_latch.h"
 #include "reflex2/latewarp_ngx.h"
 #include "reflex2/mv_camera.h"
+#include "reflex2/profile_cache.h"
 #include "reflex2/raw_input.h"
 #include "reflex2/temporal_hud.h"
 #include "reflex2/types.h"
@@ -64,6 +66,14 @@ class FrameWarpEngine
     uint64_t onRawMouseArrived(int32_t dx, int32_t dy);
     void onRawMouseConsumed(uint64_t seq, int64_t leadTotalX = 0, int64_t leadTotalY = 0);
     uint64_t currentRawMouseSeq() const;
+
+    // Opt-in analog stick / gamepad input hooks (zero impact on mouse-only games when unused).
+    void onGamepadStickArrived(float rx, float ry, int64_t timestampUs);
+    void onGamepadStickConsumed(float rx, float ry, int64_t timestampUs);
+
+    // Persistent per-game calibration profile cache.
+    bool saveCalibrationProfile(const std::string& path, uint64_t exeHash) const;
+    bool loadCalibrationProfile(const std::string& path, uint64_t expectedExeHash = 0ull);
 
     // Draw Ahead lead prediction (safe to call from the Raw Input thread without waiting on GPU).
     void computeDrawAheadPacketDelta(int32_t rawDx, int32_t rawDy, int32_t& outAddDx, int32_t& outAddDy,
@@ -149,10 +159,15 @@ class FrameWarpEngine
         ID3D12Resource* mvProbeReadback = nullptr;
         uint8_t* mvProbeMap = nullptr;
         uint64_t mvProbeFenceValue = 0;
+        uint32_t mvProbeFrameId = 0;
         uint32_t mvProbeW = 0;
         uint32_t mvProbeH = 0;
         float mvProbeFovYRad = 0.0f;
         float mvProbeAspect = 16.0f / 9.0f;
+        float mvProbeProjM10 = 0.0f;
+        float mvProbeProjM14 = 0.0f;
+        bool mvProbeHasProjParams = false;
+        bool mvProbeIs16x12 = false;
         bool mvProbeDepthInverted = true;
         bool mvProbeHasDepth = false;
         int32_t mvProbeDeltaConsumedX = 0;
@@ -280,6 +295,7 @@ class FrameWarpEngine
     bool ensureUiColorAlphaSnapshot(uint32_t slot, uint32_t width, uint32_t height, uint32_t rawFormat);
     bool ensureMvSnapshot(uint32_t slot, uint32_t width, uint32_t height, uint32_t readableFormat);
     bool ensureMvProbeTexture();
+    bool ensureMvProbe16x12Texture();
     bool snapshotDepthOnCmdList(ID3D12GraphicsCommandList* cmdList, uint32_t frameId, ID3D12Resource* src,
                                 uint32_t srcW, uint32_t srcH, uint32_t srcState, bool isUpscaler = false);
     void snapshotHudlessOnCmdList(ID3D12GraphicsCommandList* cmdList, uint32_t frameId, ID3D12Resource* src,
@@ -358,6 +374,16 @@ class FrameWarpEngine
     void logMessage(LogLevel level, const char* message) const;
 
     CameraTracker cameraTracker_;
+    VirtualPitchEstimator virtualPitchEstimator_;
+    uint32_t lastVirtualPitchFrameId_ = 0;
+    bool hasLastVirtualPitchFrameId_ = false;
+    StickStateRing stickRing_;
+    StickCurveCalibrator stickCalib_;
+    mutable std::mutex stickMutex_;
+    std::atomic<bool> liveStickActive_ { false };
+    uint64_t lastStickConsumedUs_ = 0;
+    float lastStickConsumedRx_ = 0.0f;
+    float lastStickConsumedRy_ = 0.0f;
     TemporalHudTracker temporalHud_;
     FgCadenceTracker fgCadence_;
     DlssgQueueTracker dlssgQueue_;
@@ -531,6 +557,7 @@ class FrameWarpEngine
     ID3D12Resource* prevNoWarpMaskTex_ = nullptr;
     ID3D12Resource* temporalHudConf_[2] {};
     ID3D12Resource* mvProbeTex_ = nullptr;
+    ID3D12Resource* mvProbe16x12Tex_ = nullptr;
     ID3D12Resource* edgeBlurTex_ = nullptr;
     ID3D12Resource* paddedColourTex_ = nullptr;
     ID3D12Resource* paddedBackbufferTex_ = nullptr;
@@ -556,6 +583,8 @@ class FrameWarpEngine
     ID3D12PipelineState* temporalHudMaskPso_ = nullptr;
     ID3D12RootSignature* mvProbeRootSig_ = nullptr;
     ID3D12PipelineState* mvProbePso_ = nullptr;
+    ID3D12RootSignature* mvProbe16x12RootSig_ = nullptr;
+    ID3D12PipelineState* mvProbe16x12Pso_ = nullptr;
     ID3D12RootSignature* depthExtractRootSig_ = nullptr;
     ID3D12PipelineState* depthExtractPso_ = nullptr;
     ID3D12RootSignature* mirrorPadRgbaRootSig_ = nullptr;

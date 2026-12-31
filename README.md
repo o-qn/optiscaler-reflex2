@@ -14,7 +14,8 @@ All non-D3D12 code (matrix/SO(3) math, `Latewarp.MatrixBuffer` packing, camera h
 
 - **1x Frame Warp (Streamline & Universal):**
   - Streamline mode consumes exact-frame `sl::Constants` camera poses, `eSimulationStart` / `ePresentStart` markers, typed `StreamlineResourceTag` resources (depth, HUD-less, motion vectors, and optional native `eBufferTypeUIColorAndAlpha` with `uiPremultiplied`), and SDR / HDR10 PQ / FP16 scRGB swapchains.
-  - Universal view-space mode (`CameraSourceMode::Auto` / `Universal`) drives non-Streamline games from OptiScaler's DX12 upscaler depth and motion vectors using an 8x8 MV camera probe.
+  - Universal view-space mode (`CameraSourceMode::Auto` / `Universal`) drives non-Streamline games from OptiScaler's DX12 upscaler depth and motion vectors using a depth-edge-filtered 16x12 6-DOF MV camera probe (`mv_camera_probe_16x12_cs` + `VirtualPitchEstimator`, with fallback to `mv_camera_probe_cs` 8x8).
+  - Fast Huber-IRLS calibration (`tan(fov/2)^gamma` + mouse-accel detection), persistent per-game profile caching (`saveCalibrationProfile()` / `loadCalibrationProfile()`), 8 kHz `GetRawInputBuffer` burst batching, and opt-in analog-stick hooks (`onGamepadStickArrived()` / `onGamepadStickConsumed()`).
   - Fused `depth_prep_cs` extracts plane 0 of packed depth-stencil buffers, builds a 1/4-res min/max depth pyramid, and optionally emits the viewmodel mask in a single pass (with fallback to `depth_extract_cs`).
   - Opt-in zero-copy direct swapchain SRV read (`setBackbufferHasShaderResourceUsage(true)`) skips the `backbuffer -> colourCopy_` copy when HUD, border-history, mirror-pad, and host-FG passes are inactive.
 - **Masking, HUD matting & border reconstruction:**
@@ -40,7 +41,7 @@ Supply your own `nvngx_latewarp.dll` next to the game executable or OptiScaler D
 ## Project layout
 
 ```text
-CMakeLists.txt                   Portable CMake build (reflex2::reflex2 static lib, tools, 16 CTest targets)
+CMakeLists.txt                   Portable CMake build (reflex2::reflex2 static lib, tools, 18 CTest targets)
 scripts/shader_bytecode.py       SM5.0 HLSL compile, canonical header wrap, verify, and self-check tool
 include/reflex2/
   types.h                        Log callback types, camera constants, config, input, and status structs
@@ -53,22 +54,25 @@ include/reflex2/
   fg_depth_and_hud.h             Header-only FP64 depth reprojection & linear-light HUD matting references
   temporal_hud.h                 Temporal static-HUD reprojection matrix & update gating
   temporal_border.h              Header-only FP64 temporal border matrices, depth pyramid & qres mask refs
-  mv_camera.h                    8x8 motion-vector camera rotation estimator
+  mv_camera.h                    8x8 rotation & 16x12 6-DOF IRLS MV estimators + VirtualPitchEstimator
+  profile_cache.h                Header-only persistent per-game CalibrationProfile serialization/IO
+  gamepad_input.h                Header-only lock-free StickStateRing & StickCurveCalibrator
   raw_input.h                    Lock-free atomic seqlock mouse delta ring and Win32 Raw Input reader
   late_latch.h                   Two-stage late-latch job, state machine, clock calibration & EMA/p95 metrics
   latewarp_ngx.h                 Host-injected NGX feature 15 wrapper (MV, UIAlpha, EvalFlags, FrameID)
   trace_log.h                    Optional JSONL trace recorder/reader (Phase 1-3 compatible)
   framewarp_engine.h             D3D12 pre-Present Frame Warp orchestrator
-  *_cs_bytecode.h                17 precompiled SM5.0 compute shader bytecodes (fxc)
+  *_cs_bytecode.h                18 precompiled SM5.0 compute shader bytecodes (fxc)
 src/                             Implementations (portable core plus _WIN32 D3D12 and Raw Input code)
-shaders/                         17 SM5.0 HLSL compute shaders:
+shaders/                         18 SM5.0 HLSL compute shaders:
                                    character_mask_cs, character_mask_qres_cs, depth_extract_cs,
                                    depth_prep_cs, depth_reproject_cs, edge_blur_cs, fg_apart_cs,
                                    fg_unhud_cs, gun_mask_cs, hud_diff_cs, hud_matte_linear_cs,
-                                   mirror_pad_r_cs, mirror_pad_rgba_cs, mv_camera_probe_cs,
-                                   temporal_border_cs, temporal_hud_mask_cs, temporal_hud_update_cs
-tools/reflex2_debug.cpp          Offline diagnostic CLI (doctor, replay, inspect-fg/hud/border, diff-traces, ...)
-tests/                           16 CTest checks (15 C++20 unit/CLI tests + shader_bytecode self-check)
+                                   mirror_pad_r_cs, mirror_pad_rgba_cs, mv_camera_probe_16x12_cs,
+                                   mv_camera_probe_cs, temporal_border_cs, temporal_hud_mask_cs,
+                                   temporal_hud_update_cs
+tools/reflex2_debug.cpp          Offline diagnostic CLI (doctor, replay, inspect-fg/hud/border/mv6dof/stick/calib, ...)
+tests/                           18 CTest checks (17 C++20 unit/CLI tests + shader_bytecode self-check)
 ```
 
 ## Building and running tests
@@ -79,7 +83,7 @@ cmake --build build --parallel
 ctest --test-dir build --output-on-failure
 ```
 
-Verify the 17 canonical SM5.0 shader headers:
+Verify the 18 canonical SM5.0 shader headers:
 
 ```bash
 python3 scripts/shader_bytecode.py self-check --header-dir include/reflex2

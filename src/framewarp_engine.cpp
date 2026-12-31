@@ -7,6 +7,7 @@
 #include "reflex2/trace_log.h"
 
 #include <algorithm>
+#include <chrono>
 #include <cmath>
 #include <cstdio>
 #include <cstring>
@@ -116,6 +117,18 @@ void FrameWarpEngine::shutdown()
     latewarp_.shutdown();
     releaseD3D12Resources();
     cameraTracker_.reset();
+    virtualPitchEstimator_.reset();
+    lastVirtualPitchFrameId_ = 0;
+    hasLastVirtualPitchFrameId_ = false;
+    stickRing_.clear();
+    {
+        std::scoped_lock stickLock(stickMutex_);
+        stickCalib_.reset();
+        lastStickConsumedUs_ = 0;
+        lastStickConsumedRx_ = 0.0f;
+        lastStickConsumedRy_ = 0.0f;
+    }
+    liveStickActive_.store(false, std::memory_order_release);
     temporalHud_.reset();
     fgCadence_.reset();
     dlssgQueue_.reset();
@@ -312,6 +325,15 @@ void FrameWarpEngine::onSwapChainResize()
     prevBorderUniversal_ = false;
     hasPrevBorderCam_ = false;
     temporalHud_.reset();
+    virtualPitchEstimator_.reset();
+    lastVirtualPitchFrameId_ = 0;
+    hasLastVirtualPitchFrameId_ = false;
+    for (uint32_t i = 0; i < kPresentSlots; ++i)
+    {
+        slots_[i].mvProbePending = false;
+        slots_[i].mvProbeIs16x12 = false;
+        slots_[i].mvProbeHasProjParams = false;
+    }
     edgeBlurW_ = 0;
     edgeBlurH_ = 0;
     edgeBlurFormat_ = 0;
@@ -433,6 +455,49 @@ uint64_t FrameWarpEngine::onRawMouseArrived(int32_t dx, int32_t dy)
 void FrameWarpEngine::onRawMouseConsumed(uint64_t seq, int64_t leadTotalX, int64_t leadTotalY)
 {
     rawInput_.ring().markConsumed(seq, leadTotalX, leadTotalY);
+}
+
+void FrameWarpEngine::onGamepadStickArrived(float rx, float ry, int64_t timestampUs)
+{
+    if (!std::isfinite(rx) || !std::isfinite(ry) || timestampUs < 0)
+        return;
+    liveStickActive_.store(true, std::memory_order_release);
+    stickRing_.push(rx, ry, static_cast<uint64_t>(timestampUs));
+}
+
+void FrameWarpEngine::onGamepadStickConsumed(float rx, float ry, int64_t timestampUs)
+{
+    if (!std::isfinite(rx) || !std::isfinite(ry) || timestampUs < 0)
+        return;
+    liveStickActive_.store(true, std::memory_order_release);
+    {
+        std::scoped_lock stickLock(stickMutex_);
+        lastStickConsumedRx_ = std::clamp(rx, -1.0f, 1.0f);
+        lastStickConsumedRy_ = std::clamp(ry, -1.0f, 1.0f);
+        lastStickConsumedUs_ = static_cast<uint64_t>(timestampUs);
+    }
+    // Never push into single-producer stickRing_ here; advance consumed anchor only.
+    stickRing_.markConsumed(stickRing_.currentSeq());
+}
+
+bool FrameWarpEngine::saveCalibrationProfile(const std::string& path, uint64_t exeHash) const
+{
+    const auto nowSec =
+        std::chrono::duration_cast<std::chrono::seconds>(std::chrono::system_clock::now().time_since_epoch()).count();
+    const uint64_t unixSec = (nowSec > 0) ? static_cast<uint64_t>(nowSec) : 0ull;
+    CalibrationProfile profile {};
+    cameraTracker_.exportProfile(profile, exeHash, unixSec);
+    return saveProfileToFile(path, profile);
+}
+
+bool FrameWarpEngine::loadCalibrationProfile(const std::string& path, uint64_t expectedExeHash)
+{
+    CalibrationProfile profile {};
+    if (!loadProfileFromFile(path, profile))
+        return false;
+    if (expectedExeHash != 0ull && profile.exeHash != expectedExeHash)
+        return false;
+    return cameraTracker_.importProfile(profile);
 }
 
 void FrameWarpEngine::computeDrawAheadPacketDelta(int32_t rawDx, int32_t rawDy, int32_t& outAddDx, int32_t& outAddDy,
@@ -1590,8 +1655,9 @@ void FrameWarpEngine::lateLatchThreadLoop()
 
 void FrameWarpEngine::submitMvProbeOnly(ID3D12CommandQueue* queue, int depthSlot, bool depthFromUpscaler, int mvSlot)
 {
+    const bool hasAnyProbePso = (mvProbe16x12Pso_ && mvProbe16x12RootSig_) || (mvProbePso_ && mvProbeRootSig_);
     if (!initialized_.load(std::memory_order_relaxed) || deviceLost_.load(std::memory_order_acquire) || !queue ||
-        !fence_ || mvSlot < 0 || mvRing_[mvSlot].probed || !cmdList_ || !mvProbePso_ || !mvProbeRootSig_ || !auxHeap_)
+        !fence_ || mvSlot < 0 || mvRing_[mvSlot].probed || !cmdList_ || !hasAnyProbePso || !auxHeap_)
         return;
 
     const uint32_t presentSlotIdx =
@@ -1948,6 +2014,9 @@ bool FrameWarpEngine::onBeforePresentEx(ID3D12CommandQueue* queue, ID3D12Resourc
                 }
             }
             temporalHud_.reset();
+            virtualPitchEstimator_.reset();
+            lastVirtualPitchFrameId_ = 0;
+            hasLastVirtualPitchFrameId_ = false;
             dlssgQueue_.reset();
             fgWarpGate_.reset();
             reversalScaleEma_ = 1.0f;
@@ -3197,7 +3266,7 @@ bool FrameWarpEngine::onBeforePresentEx(ID3D12CommandQueue* queue, ID3D12Resourc
                               depthH, depthMatchesFrame, depthPyramidReady, mvSlot, useUniversalPath, hostFgActive,
                               fgPhase, sourceCam, noWarpMaskForEval, maskW, maskH, usedCharMvSlot);
 
-    // Lightweight 8x8 motion-vector camera probe in Universal mode.
+    // 16x12 depth-edge-filtered 6-DOF MV camera probe (falls back to 8x8 rotation-only probe).
     const bool submitMvProbe =
         dispatchMvProbePass(presentSlotIdx, depthSlot, depthFromUpscaler, mvSlot, useUniversalPath);
 

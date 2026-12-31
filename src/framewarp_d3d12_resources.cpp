@@ -15,6 +15,7 @@
 #include "reflex2/math.h"
 #include "reflex2/mirror_pad_r_cs_bytecode.h"
 #include "reflex2/mirror_pad_rgba_cs_bytecode.h"
+#include "reflex2/mv_camera_probe_16x12_cs_bytecode.h"
 #include "reflex2/mv_camera_probe_cs_bytecode.h"
 #include "reflex2/temporal_border_cs_bytecode.h"
 #include "reflex2/temporal_hud_mask_cs_bytecode.h"
@@ -392,8 +393,8 @@ bool FrameWarpEngine::ensureCommandObjects()
         {
             const D3D12_HEAP_PROPERTIES readbackHeap = d3d12::makeHeapProps(D3D12_HEAP_TYPE_READBACK);
             D3D12_RESOURCE_DESC rbDesc = bufDesc;
-            rbDesc.Width = d3d12::kMvProbeBufferBytes;
-            D3D12_RANGE rbRange { 0, d3d12::kMvProbeBufferBytes };
+            rbDesc.Width = d3d12::kMvProbe16x12BufferBytes;
+            D3D12_RANGE rbRange { 0, d3d12::kMvProbe16x12BufferBytes };
             if (FAILED(device_->CreateCommittedResource(&readbackHeap, D3D12_HEAP_FLAG_NONE, &rbDesc,
                                                         D3D12_RESOURCE_STATE_COPY_DEST, nullptr,
                                                         IID_PPV_ARGS(&slots_[i].mvProbeReadback))))
@@ -484,8 +485,8 @@ bool FrameWarpEngine::ensureCommandObjects()
 bool FrameWarpEngine::ensureAuxPipelines()
 {
     if (auxHeap_ && hudCoverPso_ && hudMatteLinearPso_ && gunMaskPso_ && edgeBlurPso_ && temporalHudUpdatePso_ &&
-        temporalHudMaskPso_ && mvProbePso_ && depthExtractPso_ && mirrorPadRgbaPso_ && mirrorPadRPso_ && charMaskPso_ &&
-        depthPrepPso_ && charMaskQresPso_ && temporalBorderPso_ && depthReprojectPso_)
+        temporalHudMaskPso_ && mvProbePso_ && mvProbe16x12Pso_ && depthExtractPso_ && mirrorPadRgbaPso_ &&
+        mirrorPadRPso_ && charMaskPso_ && depthPrepPso_ && charMaskQresPso_ && temporalBorderPso_ && depthReprojectPso_)
         return true;
 
     HMODULE d3d12Mod = GetModuleHandleW(L"d3d12.dll");
@@ -537,6 +538,11 @@ bool FrameWarpEngine::ensureAuxPipelines()
     {
         d3d12::createComputePass(device_, serializeRootSig, 2u, kMvCameraProbeCsBytecode,
                                  sizeof(kMvCameraProbeCsBytecode), mvProbeRootSig_, mvProbePso_, 8u);
+    }
+    if (!mvProbe16x12Pso_)
+    {
+        d3d12::createComputePass(device_, serializeRootSig, 2u, kMvCameraProbe16x12CsBytecode,
+                                 sizeof(kMvCameraProbe16x12CsBytecode), mvProbe16x12RootSig_, mvProbe16x12Pso_, 12u);
     }
     if (!depthExtractPso_)
     {
@@ -1282,6 +1288,24 @@ bool FrameWarpEngine::ensureMvProbeTexture()
     return true;
 }
 
+bool FrameWarpEngine::ensureMvProbe16x12Texture()
+{
+    if (mvProbe16x12Tex_)
+        return true;
+
+    const D3D12_HEAP_PROPERTIES defaultHeap = d3d12::makeHeapProps(D3D12_HEAP_TYPE_DEFAULT);
+    const D3D12_RESOURCE_DESC desc =
+        d3d12::makeTex2DDesc(d3d12::kMvProbe16x12Width, d3d12::kMvProbe16x12Height, DXGI_FORMAT_R32G32B32A32_FLOAT,
+                             D3D12_RESOURCE_FLAG_ALLOW_UNORDERED_ACCESS);
+    if (FAILED(device_->CreateCommittedResource(&defaultHeap, D3D12_HEAP_FLAG_NONE, &desc,
+                                                D3D12_RESOURCE_STATE_UNORDERED_ACCESS, nullptr,
+                                                IID_PPV_ARGS(&mvProbe16x12Tex_))))
+    {
+        return false;
+    }
+    return true;
+}
+
 bool FrameWarpEngine::ensureHudlessSnapshot(uint32_t slot, uint32_t width, uint32_t height, uint32_t rawFormat)
 {
     if (slot >= kSnapshotSlots || width == 0 || height == 0)
@@ -1760,6 +1784,8 @@ void FrameWarpEngine::releaseD3D12Resources()
         }
         d3d12::safeRelease(slots_[i].mvProbeReadback);
         slots_[i].mvProbePending = false;
+        slots_[i].mvProbeIs16x12 = false;
+        slots_[i].mvProbeHasProjParams = false;
         slots_[i].mvProbeFenceValue = 0;
         slots_[i].timestampBaseIndex = 0;
         slots_[i].timestampFreqHz = 0;
@@ -1792,6 +1818,7 @@ void FrameWarpEngine::releaseD3D12Resources()
     d3d12::safeRelease(temporalHudConf_[0]);
     d3d12::safeRelease(temporalHudConf_[1]);
     d3d12::safeRelease(mvProbeTex_);
+    d3d12::safeRelease(mvProbe16x12Tex_);
     d3d12::safeRelease(edgeBlurTex_);
     d3d12::safeRelease(paddedColourTex_);
     d3d12::safeRelease(paddedBackbufferTex_);
@@ -1817,6 +1844,8 @@ void FrameWarpEngine::releaseD3D12Resources()
     d3d12::safeRelease(temporalHudMaskRootSig_);
     d3d12::safeRelease(mvProbePso_);
     d3d12::safeRelease(mvProbeRootSig_);
+    d3d12::safeRelease(mvProbe16x12Pso_);
+    d3d12::safeRelease(mvProbe16x12RootSig_);
     d3d12::safeRelease(depthExtractPso_);
     d3d12::safeRelease(depthExtractRootSig_);
     d3d12::safeRelease(mirrorPadRgbaPso_);
