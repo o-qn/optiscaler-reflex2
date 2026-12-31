@@ -3469,6 +3469,217 @@ bool testConcurrentCameraTrackerStress()
     return true;
 }
 
+bool testTranslationParallaxLeadAndDamping()
+{
+    CameraTracker tracker;
+    WarpConfig cfg {};
+    cfg.enabled = true;
+    cfg.translationLeadScale = 0.5f;
+    cfg.maxTranslationLeadMeters = 0.15f;
+
+    uint32_t f = 1;
+    uint64_t ts = 100000ull;
+    const uint64_t dtUs = 16000ull; // 0.016 s
+    CameraConstants prev = makeCam(f++, 0.0f, 0.0f);
+    prev.pos = { 0.0f, 0.0f, 0.0f };
+    prev.timestampUs = ts;
+
+    // 1. Steady lateral strafe at +6 m/s (0.096 m / 16 ms).
+    for (int i = 0; i < 8; ++i)
+    {
+        ts += dtUs;
+        CameraConstants cur = makeCam(f++, 0.0f, 0.0f);
+        cur.pos = { prev.pos.x + 0.096f, 0.0f, 0.0f };
+        cur.timestampUs = ts;
+        tracker.updateCalibration(prev, cur, 0, 0);
+        prev = cur;
+    }
+
+    const Vec3 vel = tracker.estimatedLinearVelocity();
+    if (std::fabs(vel.x - 6.0f) > 0.3f || std::fabs(vel.y) > 0.05f || std::fabs(vel.z) > 0.05f)
+    {
+        std::fprintf(stderr, "steady strafe velocity mismatch: (%.3f, %.3f, %.3f)\n", vel.x, vel.y, vel.z);
+        return false;
+    }
+
+    float off[3] {};
+    // 20 ms * 0.5 * 6 m/s = 0.06 m lead.
+    if (!tracker.computeTranslationLeadOffset(0.020f, cfg, off) || std::fabs(off[0] - 0.06f) > 0.005f)
+    {
+        std::fprintf(stderr, "steady strafe lead mismatch: (%.4f, %.4f, %.4f)\n", off[0], off[1], off[2]);
+        return false;
+    }
+
+    // 2. Opt-in default (translationLeadScale == 0) returns zero lead.
+    WarpConfig zeroCfg = cfg;
+    zeroCfg.translationLeadScale = 0.0f;
+    if (tracker.computeTranslationLeadOffset(0.020f, zeroCfg, off) || off[0] != 0.0f)
+    {
+        std::fprintf(stderr, "zero translationLeadScale should disable lead\n");
+        return false;
+    }
+
+    // 3. Max meters clamp (100 ms * 1.0 * 6 m/s = 0.6 m -> clamped to 0.15 m).
+    WarpConfig clampCfg = cfg;
+    clampCfg.translationLeadScale = 1.0f;
+    if (!tracker.computeTranslationLeadOffset(0.100f, clampCfg, off) || std::fabs(off[0] - 0.15f) > 1e-4f)
+    {
+        std::fprintf(stderr, "translation lead max meters clamp failed: %.4f\n", off[0]);
+        return false;
+    }
+
+    // 4. A/D reversal damping: sudden reversal to -6 m/s damps lead heavily instead of full overshoot.
+    ts += dtUs;
+    CameraConstants rev = makeCam(f++, 0.0f, 0.0f);
+    rev.pos = { prev.pos.x - 0.096f, 0.0f, 0.0f };
+    rev.timestampUs = ts;
+    tracker.updateCalibration(prev, rev, 0, 0);
+    prev = rev;
+    if (!tracker.computeTranslationLeadOffset(0.020f, cfg, off) || std::fabs(off[0]) >= 0.02f)
+    {
+        std::fprintf(stderr, "A/D reversal was not damped: off.x=%.4f\n", off[0]);
+        return false;
+    }
+
+    // 5. Pause suppression via visible cursor.
+    tracker.setExternalCursorVisible(true);
+    if (tracker.computeTranslationLeadOffset(0.020f, cfg, off) || off[0] != 0.0f)
+    {
+        std::fprintf(stderr, "visible cursor did not suppress translation lead\n");
+        return false;
+    }
+    tracker.setExternalCursorVisible(false);
+
+    // 6. Teleport rejection (50 m jump in 16 ms = 3125 m/s > 80 m/s).
+    ts += dtUs;
+    CameraConstants tele = makeCam(f++, 0.0f, 0.0f);
+    tele.pos = { prev.pos.x + 50.0f, 0.0f, 0.0f };
+    tele.timestampUs = ts;
+    tracker.updateCalibration(prev, tele, 0, 0);
+    if (tracker.computeTranslationLeadOffset(0.020f, cfg, off) ||
+        math::vec3Length(tracker.estimatedLinearVelocity()) > 1e-4f)
+    {
+        std::fprintf(stderr, "teleport was not rejected from linear velocity\n");
+        return false;
+    }
+    return true;
+}
+
+bool testSo3RollPreservationInAnchorWarp()
+{
+    CameraTracker tracker;
+    WarpConfig cfg {};
+    cfg.autoSensitivity = false;
+    cfg.sensitivityYawDegPerCount = 0.1f;
+    cfg.sensitivityPitchDegPerCount = 0.1f;
+    cfg.latencyReduction = 0.5f;
+    cfg.maxAngleDeg = 20.0f;
+    cfg.preserveCameraRoll = true;
+
+    const CameraConstants renderedFrom = makeCam(10, 0.0f, 0.0f);
+    // Anchor camera leaned 20 deg roll + 4 deg yaw.
+    CameraConstants anchor = makeCam(10, 4.0f, 0.0f);
+    const float rollRad = math::degToRad(20.0f);
+    const Vec3 rRolled = math::vec3Normalize(
+        math::vec3Add(math::vec3Scale(anchor.right, std::cos(rollRad)), math::vec3Scale(anchor.up, std::sin(rollRad))));
+    const Vec3 uRolled = math::vec3Normalize(math::vec3Cross(anchor.fwd, rRolled));
+    anchor.right = rRolled;
+    anchor.up = uRolled;
+    anchor.worldToView = math::buildWorldToView(anchor.pos, anchor.right, anchor.up, anchor.fwd);
+
+    CameraConstants target {};
+    float yawOut = 0.0f;
+    float pitchOut = 0.0f;
+    WarpPauseReason pause = WarpPauseReason::None;
+    if (!tracker.computeTargetCameraFromAnchor(renderedFrom, anchor, 0, 0, cfg, target, yawOut, pitchOut, pause))
+    {
+        std::fprintf(stderr, "SO(3) anchor warp failed: pause=%d\n", static_cast<int>(pause));
+        return false;
+    }
+    const float rollDeg = math::radToDeg(std::asin(std::clamp(target.right.y, -1.0f, 1.0f)));
+    if (std::fabs(rollDeg) < 8.0f || std::fabs(rollDeg) > 12.0f)
+    {
+        std::fprintf(stderr, "SO(3) anchor warp dropped camera roll: got %.3f deg expected ~10 deg\n", rollDeg);
+        return false;
+    }
+
+    // Disabling preserveCameraRoll falls back to 2-DOF yaw/pitch extraction (roll flattened to ~0 deg).
+    cfg.preserveCameraRoll = false;
+    if (!tracker.computeTargetCameraFromAnchor(renderedFrom, anchor, 0, 0, cfg, target, yawOut, pitchOut, pause))
+        return false;
+    const float flatRollDeg = math::radToDeg(std::asin(std::clamp(target.right.y, -1.0f, 1.0f)));
+    if (std::fabs(flatRollDeg) > 0.5f)
+    {
+        std::fprintf(stderr, "preserveCameraRoll=false should flatten roll, got %.3f deg\n", flatRollDeg);
+        return false;
+    }
+    return true;
+}
+
+bool testOrbitPivotSurvivesSprintFovWobbleAndWalkTurn()
+{
+    auto makeOrbitCam =
+        [](uint32_t frameId, uint64_t tsUs, float fovDeg, float yawDeg, float dist, float lat, Vec3 base = {})
+    {
+        CameraConstants c = makeCam(frameId, yawDeg, 0.0f);
+        c.fovYRad = math::degToRad(fovDeg);
+        c.timestampUs = tsUs;
+        c.pos = { base.x - c.fwd.x * dist - c.right.x * lat, base.y - c.fwd.y * dist - c.right.y * lat,
+                  base.z - c.fwd.z * dist - c.right.z * lat };
+        return c;
+    };
+
+    CameraTracker tracker;
+    uint32_t f = 1;
+    uint64_t ts = 100000ull;
+    float yaw = 0.0f;
+    CameraConstants prev = makeOrbitCam(f++, ts, 75.0f, yaw, 3.0f, 0.5f);
+    for (int i = 0; i < 12; ++i)
+    {
+        yaw += 3.0f;
+        ts += 16000ull;
+        CameraConstants cur = makeOrbitCam(f++, ts, 75.0f, yaw, 3.0f, 0.5f);
+        tracker.updateCalibration(prev, cur, 25, 0);
+        prev = cur;
+    }
+    if (std::fabs(tracker.estimatedPivotDistance() - 3.0f) > 0.15f)
+    {
+        std::fprintf(stderr, "orbit pivot sprint warmup failed: %.3f\n", tracker.estimatedPivotDistance());
+        return false;
+    }
+
+    // Minor sprint FOV wobble (0.01 rad ~= 0.57 deg) must decay gently rather than wipe pivot to 0.
+    yaw += 3.0f;
+    ts += 16000ull;
+    CameraConstants wobble = makeOrbitCam(f++, ts, 75.0f + math::radToDeg(0.01f), yaw, 3.0f, 0.5f);
+    tracker.updateCalibration(prev, wobble, 25, 0);
+    prev = wobble;
+    if (tracker.pivotSampleCount() == 0u || std::fabs(tracker.estimatedPivotDistance() - 3.0f) > 0.25f)
+    {
+        std::fprintf(stderr, "minor sprint FOV wobble wiped pivot: count=%u dist=%.3f\n", tracker.pivotSampleCount(),
+                     tracker.estimatedPivotDistance());
+        return false;
+    }
+
+    // Walking slowly forward while orbiting preserves pivot lock (does not wipe).
+    Vec3 playerPos {};
+    for (int i = 0; i < 6; ++i)
+    {
+        yaw += 3.0f;
+        ts += 16000ull;
+        playerPos.z += 0.04f; // ~2.5 m/s walk
+        CameraConstants cur = makeOrbitCam(f++, ts, 75.0f, yaw, 3.0f, 0.5f, playerPos);
+        tracker.updateCalibration(prev, cur, 25, 0);
+        prev = cur;
+    }
+    if (tracker.estimatedPivotDistance() <= 0.0f || std::fabs(tracker.estimatedPivotDistance() - 3.0f) > 0.4f)
+    {
+        std::fprintf(stderr, "walking+turning lost orbit pivot: %.3f\n", tracker.estimatedPivotDistance());
+        return false;
+    }
+    return true;
+}
+
 } // namespace
 
 int main()
@@ -3556,6 +3767,12 @@ int main()
     if (!testLowFpsFastFlickCalibration())
         return 1;
     if (!testConcurrentCameraTrackerStress())
+        return 1;
+    if (!testTranslationParallaxLeadAndDamping())
+        return 1;
+    if (!testSo3RollPreservationInAnchorWarp())
+        return 1;
+    if (!testOrbitPivotSurvivesSprintFovWobbleAndWalkTurn())
         return 1;
     std::printf("test_camera_tracker: all tests passed\n");
     return 0;

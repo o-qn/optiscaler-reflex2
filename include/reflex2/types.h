@@ -152,6 +152,11 @@ struct WarpConfig
     LateLatchMode lateLatchMode = LateLatchMode::Off; // Safe opt-in default until validated on target driver/Proton
     float lateLatchWatchdogMs = 2.5f;                 // [0.5..16.0] QueueWait watchdog fallback timeout
     float lateLatchMaxPresentWaitMs = 12.0f;          // Cap for BoundedPresentWait mode
+
+    // --- SO(3) roll & translation parallax ---
+    bool preserveCameraRoll = true;         // Scale rolled/FG relative rotations in SO(3) to preserve exact 3-DOF roll
+    float translationLeadScale = 0.0f;      // [0..1] damped linear camera velocity lead (0 = off)
+    float maxTranslationLeadMeters = 0.15f; // [0..0.5] max world-space translation parallax lead in meters
 };
 
 enum class WarpPauseReason : uint8_t

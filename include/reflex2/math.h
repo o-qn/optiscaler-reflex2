@@ -34,10 +34,28 @@ bool isRightHandedViewToClip(const Mat4& viewToClip);
 Mat4 buildWorldToView(const Vec3& pos, const Vec3& right, const Vec3& up, const Vec3& fwd,
                       bool rightHandedView = false);
 
-// Computes the camera eye offset required to orbit around a pivot located orbitMeters ahead of sourceFwd
-// and lateralMeters along sourceRight (positive = pivot to the right of camera center).
+// Computes the camera eye offset required to orbit around a pivot located orbitMeters ahead of sourceFwd,
+// lateralMeters along sourceRight (positive = pivot to the right of camera center), and verticalMeters along sourceUp.
 Vec3 computeOrbitEyeOffset(const Vec3& sourceFwd, const Vec3& targetFwd, float orbitMeters,
-                           const Vec3& sourceRight = {}, const Vec3& targetRight = {}, float lateralMeters = 0.0f);
+                           const Vec3& sourceRight = {}, const Vec3& targetRight = {}, float lateralMeters = 0.0f,
+                           const Vec3& sourceUp = {}, const Vec3& targetUp = {}, float verticalMeters = 0.0f);
+
+// Applies a world-space camera translation offset to a row-major row-vector WorldToView matrix:
+//   pos' = pos + offset  =>  row3[0..2] -= (offset . col_0..2)
+void applyTranslationLeadToWorldToView(Mat4& w2v, const float offset[3]);
+
+// Numerically robust FP64-internal SO(3) logarithm map: maps a 3x3 row-major rotation matrix R
+// to its axis-angle vector omega[3] (angle in [0, pi]), handling theta -> 0 and theta -> pi cleanly.
+void so3Log(const float R[9], float outOmega[3]);
+
+// Numerically robust FP64-internal SO(3) exponential map (Rodrigues formula with small-angle Taylor series):
+// maps axis-angle vector omega[3] to a 3x3 row-major orthonormal rotation matrix outR[9].
+void so3Exp(const float omega[3], float outR[9]);
+
+// Scales the relative SO(3) rotation between fromW2V and toW2V by `scale` and optionally caps total
+// geodesic angle at `maxAngleDeg` (> 0). Preserves exact 3-DOF roll (lean/bank/head-bob/FG interpolation)
+// and keeps fromW2V's camera translation row intact (including LH/RH z-column handedness).
+bool composeScaledRotationSO3(const Mat4& fromW2V, const Mat4& toW2V, float scale, float maxAngleDeg, Mat4& outW2V);
 
 // Computes the maximum warp angle (degrees) that stays within a fractional edge budget
 // for a given half-FOV tangent (tan(fov / 2)). Returns 0 for invalid or non-positive inputs.
