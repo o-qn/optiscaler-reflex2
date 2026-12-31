@@ -580,4 +580,73 @@ inline bool areHudlessFormatsCompatible(uint32_t bbRawFormat, uint32_t hlRawForm
     return true;
 }
 
+// Typed alternative to positional onStreamlineResources() arguments.
+// All resource states default to kUnknownResourceState (never 0 / COMMON).
+struct StreamlineResourceTag
+{
+    uint32_t frameId = 0u;
+    void* depth = nullptr;
+    uint32_t depthState = kUnknownResourceState;
+    uint32_t depthWidth = 0u;
+    uint32_t depthHeight = 0u;
+    uint32_t depthLifecycle = 0u;
+
+    void* hudless = nullptr;
+    uint32_t hudlessState = kUnknownResourceState;
+    uint32_t hudlessLifecycle = 0u;
+
+    void* motionVectors = nullptr;
+    uint32_t mvState = kUnknownResourceState;
+    uint32_t mvWidth = 0u;
+    uint32_t mvHeight = 0u;
+    float mvScaleX = 1.0f;
+    float mvScaleY = 1.0f;
+
+    void* uiColorAlpha = nullptr;
+    uint32_t uiColorAlphaState = kUnknownResourceState;
+    uint32_t uiColorAlphaFormat = 0u;
+    uint32_t uiColorAlphaWidth = 0u;
+    uint32_t uiColorAlphaHeight = 0u;
+    bool uiPremultiplied = false;
+};
+
+// Explicit per-present metadata (alternative to async ePresentStart cadence guessing).
+struct PresentFrameMeta
+{
+    uint32_t frameId = 0u;
+    bool hasExplicitFg = false;
+    uint32_t prevFrameId = 0u;
+    uint32_t curFrameId = 0u;
+    float phaseT = 1.0f;
+    bool isGenerated = false;
+    uint32_t swapChainBackBufferIndex = UINT32_MAX;
+    bool forceDisableUiHud = false;
+    uint32_t fgSourceMode = 0u; // 0 = auto cadence, 1 = OptiFG/FSR-FG explicit, 2 = DLSS-G queue
+};
+
+// Computes a shared FG soft-cap angle (degrees) anchored on the common (anchorCam -> targetCam) delta.
+// Returns the exact same C0-continuous cap in [0.5, baseMaxDeg] for both generated frames (any fgPhaseT)
+// and real frames so generated frames never hit a tighter cap early and sawtooth.
+inline float computeUnifiedFgMaxAngleDeg(float baseMaxDeg, float fgPhaseT, float anchorToTargetYawDeg,
+                                         float anchorToTargetPitchDeg, bool isGenerated)
+{
+    (void) fgPhaseT;
+    (void) isGenerated;
+    const float safeBase = std::isfinite(baseMaxDeg) ? std::clamp(baseMaxDeg, 0.5f, 45.0f) : 0.5f;
+    const float yaw = std::isfinite(anchorToTargetYawDeg) ? anchorToTargetYawDeg : 0.0f;
+    const float pitch = std::isfinite(anchorToTargetPitchDeg) ? anchorToTargetPitchDeg : 0.0f;
+    const float anchorDelta = std::hypot(yaw, pitch);
+    if (!std::isfinite(anchorDelta) || anchorDelta <= safeBase)
+        return safeBase;
+
+    const float knee = 0.70f * safeBase;
+    const float headroom = safeBase - knee;
+    const float cappedShared =
+        (headroom > 1e-5f) ? (knee + headroom * std::tanh((anchorDelta - knee) / headroom)) : safeBase;
+    const float excess = (anchorDelta - safeBase) / safeBase;
+    const float blend = std::tanh(excess * 2.0f);
+    const float unified = safeBase * (1.0f - blend) + cappedShared * blend;
+    return std::clamp(unified, 0.5f, safeBase);
+}
+
 } // namespace reflex2
