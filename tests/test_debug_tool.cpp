@@ -970,6 +970,125 @@ bool testCliEndToEnd(const std::string& exePath, const std::string& repoDir)
         }
     }
 
+    // 10. inspect-fg (2x, 3x, 4x in JSON & text).
+    for (const char* multStr : { "2", "3", "4" })
+    {
+        if (runCli(exePath,
+                   { "inspect-fg", "--mult", multStr, "--queue-depth", "3", "--yaw-dps", "240", "--fps", "60",
+                     "--fov-deg", "60", "--width", "1920", "--height", "1080", "--format", "json" },
+                   outPath, errPath) != 0)
+        {
+            std::fprintf(stderr, "inspect-fg %sx json failed: %s\n", multStr, readFileString(errPath).c_str());
+            return false;
+        }
+        const std::string fgJson = readFileString(outPath);
+        trace_detail::JsonParser jp(fgJson);
+        trace_detail::JsonValue root {};
+        std::string jErr;
+        if (!jp.parse(root, jErr))
+        {
+            std::fprintf(stderr, "inspect-fg %sx JSON parse failed: %s\n", multStr, jErr.c_str());
+            return false;
+        }
+        const auto* expFifo = root.find("explicitFifo");
+        const auto* depthMis = root.find("depthMisalignmentPx");
+        const auto* saw = root.find("softCapSawtoothDeg");
+        if (!expFifo || !depthMis || !saw)
+        {
+            std::fprintf(stderr, "inspect-fg %sx JSON missing sections\n", multStr);
+            return false;
+        }
+        double expLock = 0.0, expErr = 1.0, beforePx = 0.0, afterPx = 100.0, sawBefore = 0.0, sawAfter = 1.0;
+        if (!expFifo->find("lockRatePct") || !expFifo->find("lockRatePct")->asDouble(expLock) || expLock < 99.9 ||
+            !expFifo->find("maxPhaseErr") || !expFifo->find("maxPhaseErr")->asDouble(expErr) || expErr > 1e-4 ||
+            !depthMis->find("beforeMax") || !depthMis->find("beforeMax")->asDouble(beforePx) ||
+            !depthMis->find("afterMax") || !depthMis->find("afterMax")->asDouble(afterPx) ||
+            !(beforePx > 10.0 && afterPx <= 1.0) || !saw->find("beforeMaxDeg") ||
+            !saw->find("beforeMaxDeg")->asDouble(sawBefore) || !saw->find("afterMaxDeg") ||
+            !saw->find("afterMaxDeg")->asDouble(sawAfter) || !(sawBefore > 0.05 && sawAfter < 1e-4))
+        {
+            std::fprintf(stderr,
+                         "inspect-fg %sx metric check failed (lock=%.1f, err=%.4f, dPx=%.2f->%.2f, saw=%.3f->%.3f)\n",
+                         multStr, expLock, expErr, beforePx, afterPx, sawBefore, sawAfter);
+            return false;
+        }
+    }
+    if (runCli(exePath, { "inspect-fg", "--mult", "3", "--queue-depth", "3", "--format", "text" }, outPath, errPath) !=
+        0)
+    {
+        std::fprintf(stderr, "inspect-fg text failed: %s\n", readFileString(errPath).c_str());
+        return false;
+    }
+    if (readFileString(outPath).find("explicit_fifo_queue") == std::string::npos)
+    {
+        std::fprintf(stderr, "inspect-fg text missing explicit_fifo_queue row\n");
+        return false;
+    }
+
+    // 11. inspect-hud --compare-matte (opaque 250-nit PQ & 50% translucent scRGB).
+    {
+        if (runCli(exePath,
+                   { "inspect-hud", "--mode", "pq", "--ui-nits", "250", "--bg-nits", "20", "--bg2-nits", "100",
+                     "--alpha", "1.0", "--ui-peak-nits", "250", "--compare-matte", "--format", "json" },
+                   outPath, errPath) != 0)
+        {
+            std::fprintf(stderr, "inspect-hud --compare-matte pq failed: %s\n", readFileString(errPath).c_str());
+            return false;
+        }
+        const std::string cmpJson = readFileString(outPath);
+        trace_detail::JsonParser jp(cmpJson);
+        trace_detail::JsonValue root {};
+        std::string jErr;
+        if (!jp.parse(root, jErr) || !root.find("legacy") || !root.find("linearMatte"))
+        {
+            std::fprintf(stderr, "inspect-hud --compare-matte pq JSON invalid: %s\n", jErr.c_str());
+            return false;
+        }
+        double legA = 1.0, linA = 0.0, linRet = 0.0;
+        if (!root.find("legacy")->find("estAlpha")->asDouble(legA) ||
+            !root.find("linearMatte")->find("estAlpha")->asDouble(linA) ||
+            !root.find("linearMatte")->find("highlightRetentionPct")->asDouble(linRet) ||
+            !(legA < 0.70 && linA > 0.99 && linRet > 99.0))
+        {
+            std::fprintf(stderr, "inspect-hud --compare-matte pq check failed (legA=%.3f, linA=%.3f, ret=%.1f)\n", legA,
+                         linA, linRet);
+            return false;
+        }
+
+        if (runCli(exePath,
+                   { "inspect-hud", "--mode", "scrgb", "--ui-nits", "250", "--bg-nits", "20", "--bg2-nits", "120",
+                     "--alpha", "0.5", "--ui-peak-nits", "250", "--compare-matte", "--format", "json" },
+                   outPath, errPath) != 0)
+        {
+            std::fprintf(stderr, "inspect-hud --compare-matte scrgb failed: %s\n", readFileString(errPath).c_str());
+            return false;
+        }
+        const std::string scJson = readFileString(outPath);
+        trace_detail::JsonParser jp2(scJson);
+        trace_detail::JsonValue root2 {};
+        if (!jp2.parse(root2, jErr) || !root2.find("legacy") || !root2.find("linearMatte"))
+        {
+            std::fprintf(stderr, "inspect-hud --compare-matte scrgb JSON invalid\n");
+            return false;
+        }
+        double legLeak = 0.0, linLeak = 100.0;
+        if (!root2.find("legacy")->find("oldBgLeakPct")->asDouble(legLeak) ||
+            !root2.find("linearMatte")->find("oldBgLeakPct")->asDouble(linLeak) || !(legLeak > 5.0 && linLeak < 1.0))
+        {
+            std::fprintf(stderr, "inspect-hud --compare-matte scrgb leak check failed (leg=%.2f%%, lin=%.2f%%)\n",
+                         legLeak, linLeak);
+            return false;
+        }
+        if (runCli(exePath,
+                   { "inspect-hud", "--mode", "scrgb", "--ui-nits", "250", "--bg-nits", "20", "--alpha", "0.5",
+                     "--compare-matte", "--format", "text" },
+                   outPath, errPath) != 0)
+        {
+            std::fprintf(stderr, "inspect-hud --compare-matte text failed\n");
+            return false;
+        }
+    }
+
     return true;
 }
 
@@ -1057,6 +1176,97 @@ bool testPhase2PresentTelemetryAndBackcompat()
     return true;
 }
 
+bool testPhase3FgMetadataAndBackcompat()
+{
+    // 1. Phase 1/2 JSONL lines without Phase 3 FG metadata must parse cleanly and omit Phase 3 keys on re-serialize.
+    const std::string p2Line = "{\"t\":\"present\",\"ts\":20000,\"fid\":8,\"w\":2560,\"h\":1440,\"fg\":true,"
+                               "\"depth\":true,\"latchMode\":1,\"preWarpDoneUs\":24000,\"cpuLatchUs\":24100,"
+                               "\"gpuDoneUs\":24500}";
+    TraceEvent p2 {};
+    std::string err;
+    if (!parseTraceEvent(p2Line, p2, &err) || !p2.present.hasLatchTelemetry || p2.present.hasFgMeta ||
+        !nearFloat(p2.present.fgPhaseT, 1.0f) || p2.present.fgIsGenerated || p2.present.fgSourceMode != 0u ||
+        p2.present.fgQueueDepth != 0u || p2.present.hasUiAlpha)
+    {
+        std::fprintf(stderr, "Phase 2 backcompat parse failed: %s\n", err.c_str());
+        return false;
+    }
+    const std::string reser = serializeTraceEvent(p2);
+    if (reser.find("fgPhaseT") != std::string::npos || reser.find("fgGen") != std::string::npos ||
+        reser.find("fgSrc") != std::string::npos || reser.find("fgQ") != std::string::npos ||
+        reser.find("uiAlpha") != std::string::npos)
+    {
+        std::fprintf(stderr, "Phase 2 re-serialization leaked Phase 3 FG keys: %s\n", reser.c_str());
+        return false;
+    }
+
+    // 2. Roundtrip with all Phase 3 FG metadata fields populated.
+    TraceEvent p3 {};
+    p3.type = TraceEventType::Present;
+    p3.timestampUs = 30000ull;
+    p3.present.frameId = 12u;
+    p3.present.width = 1920u;
+    p3.present.height = 1080u;
+    p3.present.hostFgActive = true;
+    p3.present.hasDepth = true;
+    p3.present.hasFgMeta = true;
+    p3.present.fgPhaseT = 0.3333f;
+    p3.present.fgIsGenerated = true;
+    p3.present.fgSourceMode = 2u;
+    p3.present.fgQueueDepth = 3u;
+    p3.present.hasUiAlpha = true;
+
+    const std::string p3Line = serializeTraceEvent(p3);
+    TraceEvent parsed {};
+    if (!parseTraceEvent(p3Line, parsed, &err) || !parsed.present.hasFgMeta ||
+        !nearFloat(parsed.present.fgPhaseT, 0.3333f, 1e-4f) || !parsed.present.fgIsGenerated ||
+        parsed.present.fgSourceMode != 2u || parsed.present.fgQueueDepth != 3u || !parsed.present.hasUiAlpha)
+    {
+        std::fprintf(stderr, "Phase 3 FG metadata roundtrip failed: %s\nline: %s\n", err.c_str(), p3Line.c_str());
+        return false;
+    }
+
+    // 3. Invalid fgPhaseT and fgSrc must be rejected cleanly.
+    TraceEvent bad {};
+    if (parseTraceEvent("{\"t\":\"present\",\"ts\":1,\"fid\":1,\"fgPhaseT\":1.5}", bad, &err))
+    {
+        std::fprintf(stderr, "invalid fgPhaseT=1.5 unexpectedly parsed\n");
+        return false;
+    }
+    if (parseTraceEvent("{\"t\":\"present\",\"ts\":1,\"fid\":1,\"fgPhaseT\":-0.1}", bad, &err))
+    {
+        std::fprintf(stderr, "invalid fgPhaseT=-0.1 unexpectedly parsed\n");
+        return false;
+    }
+    if (parseTraceEvent("{\"t\":\"present\",\"ts\":1,\"fid\":1,\"fgSrc\":9}", bad, &err))
+    {
+        std::fprintf(stderr, "invalid fgSrc=9 unexpectedly parsed\n");
+        return false;
+    }
+
+    // 4. TraceRecorder::recordPresentEx roundtrip.
+    TempDirGuard tmp;
+    const fs::path recPath = tmp.dir / "phase3_rec.jsonl";
+    TraceRecorder rec;
+    if (!rec.open(recPath.string()))
+    {
+        std::fprintf(stderr, "TraceRecorder::open failed for Phase 3 FG test\n");
+        return false;
+    }
+    rec.recordPresentEx(30000ull, 12u, 1920u, 1080u, true, true, 0.5f, true, 2u, 3u, true);
+    rec.close();
+    std::vector<TraceEvent> loaded;
+    if (!readTraceFile(recPath.string(), loaded) || loaded.size() != 1u || !loaded[0].present.hasFgMeta ||
+        !nearFloat(loaded[0].present.fgPhaseT, 0.5f) || !loaded[0].present.fgIsGenerated ||
+        loaded[0].present.fgSourceMode != 2u || loaded[0].present.fgQueueDepth != 3u || !loaded[0].present.hasUiAlpha)
+    {
+        std::fprintf(stderr, "TraceRecorder::recordPresentEx readback mismatch\n");
+        return false;
+    }
+
+    return true;
+}
+
 } // namespace
 
 int main(int argc, char** argv)
@@ -1071,6 +1281,11 @@ int main(int argc, char** argv)
     if (!testPhase2PresentTelemetryAndBackcompat())
     {
         std::fprintf(stderr, "FAIL: testPhase2PresentTelemetryAndBackcompat\n");
+        ++failed;
+    }
+    if (!testPhase3FgMetadataAndBackcompat())
+    {
+        std::fprintf(stderr, "FAIL: testPhase3FgMetadataAndBackcompat\n");
         ++failed;
     }
     if (!testMalformedInputResilience())
