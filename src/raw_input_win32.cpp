@@ -101,7 +101,14 @@ struct ThreadContext
     size_t intervalCount = 0;
     size_t intervalNext = 0;
     uint64_t pollingIntervalUs = 1000ull;
+    struct PendingDelta
+    {
+        int32_t dx;
+        int32_t dy;
+    };
     std::vector<uint8_t> rawBuf;
+    std::vector<PendingDelta> pendingBatch;
+    std::vector<uint64_t> pendingTimestamps;
 };
 
 void updatePollingInterval(ThreadContext* ctx, uint64_t nowUs)
@@ -151,19 +158,16 @@ void pushMouseDelta(ThreadContext* ctx, int32_t dx, int32_t dy, uint64_t tsUs)
         ctx->liveMouseCallback(ctx->liveMouseUserContext);
 }
 
-void drainRawInputBuffer(ThreadContext* ctx, uint64_t nowUs)
+void drainRawInputBatch(ThreadContext* ctx, bool hasInitial, int32_t initDx, int32_t initDy, uint64_t nowUs)
 {
     if (!ctx)
         return;
-    struct PendingDelta
-    {
-        int32_t dx;
-        int32_t dy;
-    };
-    PendingDelta batch[64] {};
-    size_t batchCount = 0u;
 
-    for (int pass = 0; pass < 4; ++pass)
+    ctx->pendingBatch.clear();
+    if (hasInitial && (initDx != 0 || initDy != 0))
+        ctx->pendingBatch.push_back(ThreadContext::PendingDelta { initDx, initDy });
+
+    for (int pass = 0; pass < 8; ++pass)
     {
         UINT cbSize = 0;
         if (GetRawInputBuffer(nullptr, &cbSize, sizeof(RAWINPUTHEADER)) != 0 || cbSize == 0)
@@ -177,34 +181,42 @@ void drainRawInputBuffer(ThreadContext* ctx, uint64_t nowUs)
         if (count == 0 || count == static_cast<UINT>(-1))
             break;
 
-        PRAWINPUT cur = reinterpret_cast<PRAWINPUT>(ctx->rawBuf.data());
-        const uintptr_t bufEnd = reinterpret_cast<uintptr_t>(ctx->rawBuf.data()) + bufBytes;
+        const uintptr_t bufStart = reinterpret_cast<uintptr_t>(ctx->rawBuf.data());
+        const uintptr_t bufEnd = bufStart + bufBytes;
+        uintptr_t curAddr = bufStart;
         for (UINT i = 0; i < count; ++i)
         {
-            if (cur->header.dwType == RIM_TYPEMOUSE && (cur->data.mouse.usFlags & MOUSE_MOVE_ABSOLUTE) == 0 &&
-                (cur->data.mouse.lLastX != 0 || cur->data.mouse.lLastY != 0) && batchCount < 64u)
-            {
-                batch[batchCount++] = PendingDelta { cur->data.mouse.lLastX, cur->data.mouse.lLastY };
-            }
-            const uintptr_t curAddr = reinterpret_cast<uintptr_t>(cur);
-            const uintptr_t step = static_cast<uintptr_t>(cur->header.dwSize);
-            if (step < sizeof(RAWINPUTHEADER))
+            if (bufEnd <= curAddr || (bufEnd - curAddr) < sizeof(RAWINPUTHEADER))
                 break;
+            PRAWINPUT cur = reinterpret_cast<PRAWINPUT>(curAddr);
+            const uintptr_t step = static_cast<uintptr_t>(cur->header.dwSize);
+            if (step < sizeof(RAWINPUTHEADER) || step > (bufEnd - curAddr))
+                break;
+            if (cur->header.dwType == RIM_TYPEMOUSE && step >= sizeof(RAWINPUTHEADER) + sizeof(RAWMOUSE) &&
+                (cur->data.mouse.usFlags & MOUSE_MOVE_ABSOLUTE) == 0 &&
+                (cur->data.mouse.lLastX != 0 || cur->data.mouse.lLastY != 0))
+            {
+                ctx->pendingBatch.push_back(
+                    ThreadContext::PendingDelta { cur->data.mouse.lLastX, cur->data.mouse.lLastY });
+            }
             constexpr uintptr_t kAlign = sizeof(void*);
             const uintptr_t nextAddr = (curAddr + step + (kAlign - 1u)) & ~(kAlign - 1u);
-            if (nextAddr >= bufEnd)
+            if (nextAddr <= curAddr || nextAddr >= bufEnd)
                 break;
-            cur = reinterpret_cast<PRAWINPUT>(nextAddr);
+            curAddr = nextAddr;
         }
     }
 
-    if (batchCount == 0u)
+    const size_t totalCount = ctx->pendingBatch.size();
+    if (totalCount == 0u)
         return;
 
-    uint64_t timestamps[64] {};
-    MouseDeltaRing::interpolateBurstTimestamps(nowUs, batchCount, ctx->pollingIntervalUs, timestamps);
-    for (size_t i = 0; i < batchCount; ++i)
-        pushMouseDelta(ctx, batch[i].dx, batch[i].dy, timestamps[i]);
+    if (ctx->pendingTimestamps.size() < totalCount)
+        ctx->pendingTimestamps.resize(totalCount);
+    MouseDeltaRing::interpolateBurstTimestamps(nowUs, totalCount, ctx->pollingIntervalUs,
+                                               ctx->pendingTimestamps.data());
+    for (size_t i = 0; i < totalCount; ++i)
+        pushMouseDelta(ctx, ctx->pendingBatch[i].dx, ctx->pendingBatch[i].dy, ctx->pendingTimestamps[i]);
 }
 
 void releaseThreadContext(ThreadContext* ctx)
@@ -225,8 +237,11 @@ LRESULT CALLBACK rawInputWndProc(HWND hwnd, UINT msg, WPARAM wParam, LPARAM lPar
         const uint64_t nowUs = queryQpcUs();
         updatePollingInterval(ctx, nowUs);
 
-        // Read the triggering message packet first via GetRawInputData, then drain any additional
-        // queued packets via GetRawInputBuffer with sub-ms backward timestamp interpolation.
+        // Read the triggering message packet (oldest in queue) and combine it with any queued
+        // GetRawInputBuffer packets into one oldest->newest batch before interpolating timestamps.
+        bool hasInitial = false;
+        int32_t initDx = 0;
+        int32_t initDy = 0;
         RAWINPUT raw {};
         UINT size = sizeof(raw);
         const UINT bytesRead =
@@ -237,10 +252,12 @@ LRESULT CALLBACK rawInputWndProc(HWND hwnd, UINT msg, WPARAM wParam, LPARAM lPar
             if ((raw.data.mouse.usFlags & MOUSE_MOVE_ABSOLUTE) == 0 &&
                 (raw.data.mouse.lLastX != 0 || raw.data.mouse.lLastY != 0))
             {
-                pushMouseDelta(ctx, raw.data.mouse.lLastX, raw.data.mouse.lLastY, nowUs);
+                hasInitial = true;
+                initDx = raw.data.mouse.lLastX;
+                initDy = raw.data.mouse.lLastY;
             }
         }
-        drainRawInputBuffer(ctx, nowUs);
+        drainRawInputBatch(ctx, hasInitial, initDx, initDy, nowUs);
         return 0;
     }
     if (msg == WM_CLOSE)
