@@ -1,6 +1,7 @@
 #pragma once
 
 #include "reflex2/camera_tracker.h"
+#include "reflex2/dlssg_queue.h"
 #include "reflex2/draw_ahead.h"
 #include "reflex2/engine_policy.h"
 #include "reflex2/fg_cadence.h"
@@ -95,12 +96,19 @@ class FrameWarpEngine
     // for Universal (MV) mode when Streamline/Reflex markers are unavailable.
     void onGameMouseRead();
 
-    // Called from Streamline slSetTag / slSetTagForFrame hook.
+    // Called from Streamline slSetTag / slSetTagForFrame hook (legacy positional overload).
     void onStreamlineResources(ID3D12Resource* depth, uint32_t depthW, uint32_t depthH, ID3D12Resource* hudless,
                                uint32_t hudlessW, uint32_t hudlessH, uint32_t depthState = kUnknownResourceState,
                                uint32_t hudlessState = kUnknownResourceState, uint32_t frameId = 0,
                                ID3D12GraphicsCommandList* cmdList = nullptr, uint32_t depthLifecycle = 0,
                                uint32_t hudlessLifecycle = 0);
+
+    // Typed Streamline resource tagging with optional native UIColorAlpha buffer.
+    void onStreamlineResources(const StreamlineResourceTag& tag, ID3D12GraphicsCommandList* cmdList = nullptr);
+
+    // Called from Streamline slEvaluateFeature(kFeatureDLSS_G) hook to track FIFO FG output order.
+    void onDlssgEvaluate(uint32_t frameToken, uint32_t prevFrameToken, uint32_t numFramesToGenerate, int64_t evalUs = 0,
+                         uint64_t backbufferHint = 0ull);
 
     // Called from Streamline slEvaluateFeature hook (DLSS / DLSS-RR) to snapshot tagged resources
     // if they were not already copied during slSetTagForFrame.
@@ -113,6 +121,9 @@ class FrameWarpEngine
     // Called right before SwapChain::Present() with backbuffer in PRESENT state.
     // Leaves backbuffer in PRESENT state on return.
     bool onBeforePresent(ID3D12CommandQueue* queue, ID3D12Resource* backbuffer, uint32_t frameId);
+
+    // Extended Present entry supporting explicit OptiFG/FSR-FG metadata and DLSS-G FIFO matching.
+    bool onBeforePresentEx(ID3D12CommandQueue* queue, ID3D12Resource* backbuffer, const PresentFrameMeta& meta);
 
     CameraTracker& cameraTracker() { return cameraTracker_; }
     RawMouseInput& rawInput() { return rawInput_; }
@@ -130,6 +141,8 @@ class FrameWarpEngine
         uint8_t* charMaskCbMap = nullptr;
         ID3D12Resource* temporalBorderCbBuf = nullptr;
         uint8_t* temporalBorderCbMap = nullptr;
+        ID3D12Resource* depthReprojectCbBuf = nullptr;
+        uint8_t* depthReprojectCbMap = nullptr;
         ID3D12Resource* mvProbeReadback = nullptr;
         uint8_t* mvProbeMap = nullptr;
         uint64_t mvProbeFenceValue = 0;
@@ -186,6 +199,19 @@ class FrameWarpEngine
         bool valid = false;
     };
 
+    struct UiColorAlphaSnapshot
+    {
+        ID3D12Resource* tex = nullptr;
+        uint32_t width = 0;
+        uint32_t height = 0;
+        uint32_t format = 0;
+        uint32_t frameId = 0;
+        uint64_t timestampUs = 0;
+        uint64_t inFlightFenceValue = 0;
+        bool premultiplied = false;
+        bool valid = false;
+    };
+
     struct MvSnapshot
     {
         ID3D12Resource* tex = nullptr;
@@ -224,6 +250,8 @@ class FrameWarpEngine
     bool ensureGunMaskTexture(uint32_t width, uint32_t height);
     bool ensureDepthPyramidTexture(uint32_t depthW, uint32_t depthH, bool needCleanSink);
     void retireDepthPyramidTextures();
+    bool ensureReprojectedDepthTexture(uint32_t depthW, uint32_t depthH);
+    void retireReprojectedDepthTexture();
     bool ensureCharacterMaskTexture(uint32_t width, uint32_t height);
     void retireCharacterMaskTexture();
     bool ensureTemporalHudTextures(uint32_t width, uint32_t height, uint32_t dxgiFormat);
@@ -246,12 +274,15 @@ class FrameWarpEngine
         return fromUpscaler ? upscalerDepthRing_[slot] : depthRing_[slot];
     }
     bool ensureHudlessSnapshot(uint32_t slot, uint32_t width, uint32_t height, uint32_t rawFormat);
+    bool ensureUiColorAlphaSnapshot(uint32_t slot, uint32_t width, uint32_t height, uint32_t rawFormat);
     bool ensureMvSnapshot(uint32_t slot, uint32_t width, uint32_t height, uint32_t readableFormat);
     bool ensureMvProbeTexture();
     bool snapshotDepthOnCmdList(ID3D12GraphicsCommandList* cmdList, uint32_t frameId, ID3D12Resource* src,
                                 uint32_t srcW, uint32_t srcH, uint32_t srcState, bool isUpscaler = false);
     void snapshotHudlessOnCmdList(ID3D12GraphicsCommandList* cmdList, uint32_t frameId, ID3D12Resource* src,
                                   uint32_t srcState);
+    void snapshotUiColorAlphaOnCmdList(ID3D12GraphicsCommandList* cmdList, uint32_t frameId, ID3D12Resource* src,
+                                       uint32_t srcState, bool premultiplied);
     void snapshotMvOnCmdList(ID3D12GraphicsCommandList* cmdList, const UpscalerFrameInputs& in, uint32_t slot,
                              int32_t dConsumedX, int32_t dConsumedY, int32_t dArrivedX, int32_t dArrivedY,
                              uint64_t dtUs);
@@ -271,6 +302,11 @@ class FrameWarpEngine
                                uint32_t srcH, uint32_t depthSubW, uint32_t depthSubH, bool isPackedExtract,
                                ID3D12Resource* cleanDepthOut, const CameraConstants& sourceCam, bool depthInverted,
                                bool wantGunMask, bool& outPyramidReady, bool& outGunMaskReady);
+    bool dispatchDepthReprojectPass(uint32_t presentSlotIdx, const CameraConstants& phaseCam,
+                                    const CameraConstants& curCam, const CameraConstants* prevCam, float phaseT,
+                                    ID3D12Resource* curDepthTex, uint32_t curDepthSrvFmt, uint32_t curDepthSubW,
+                                    uint32_t curDepthSubH, ID3D12Resource* prevDepthTex, uint32_t prevDepthSrvFmt,
+                                    uint32_t prevDepthSubW, uint32_t prevDepthSubH, bool depthInverted);
     bool dispatchHudCoverPass(uint32_t presentSlotIdx, uint32_t width, uint32_t height, uint32_t bbRawFmt,
                               uint32_t bbComparableFmt, uint32_t colorSpace, uint32_t targetFrameId, uint32_t snapSlot,
                               bool hostFgActive, const FgPresentPhase& fgPhase, ID3D12Resource*& outColourForWarp,
@@ -321,6 +357,7 @@ class FrameWarpEngine
     CameraTracker cameraTracker_;
     TemporalHudTracker temporalHud_;
     FgCadenceTracker fgCadence_;
+    DlssgQueueTracker dlssgQueue_;
     FgWarpGateSmoother fgWarpGate_;
     RawMouseInput rawInput_;
     LatewarpSession latewarp_;
@@ -435,11 +472,20 @@ class FrameWarpEngine
     bool hasTaggedHudlessFrameId_ = false;
     bool taggedHudlessPending_ = false;
     bool taggedHudlessPersistent_ = false;
+    ID3D12Resource* taggedUiAlpha_ = nullptr;
+    uint32_t taggedUiAlphaW_ = 0;
+    uint32_t taggedUiAlphaH_ = 0;
+    uint32_t taggedUiAlphaFormat_ = 0;
+    uint32_t taggedUiAlphaState_ = kUnknownResourceState;
+    uint32_t taggedUiAlphaFrameId_ = 0;
+    bool hasTaggedUiAlphaFrameId_ = false;
+    bool taggedUiAlphaPremul_ = false;
 
     DepthSnapshot depthRing_[kSnapshotSlots] {};
     // Lazily allocated only when onUpscalerInputs() captures depth (zero extra VRAM for pure Streamline games).
     DepthSnapshot upscalerDepthRing_[kSnapshotSlots] {};
     HudlessSnapshot hudlessRing_[kSnapshotSlots] {};
+    UiColorAlphaSnapshot uiColorAlphaRing_[kSnapshotSlots] {};
     MvSnapshot mvRing_[kSnapshotSlots] {};
     int lastDepthSlot_ = -1;
     int lastHudlessSlot_ = -1;
@@ -478,6 +524,7 @@ class FrameWarpEngine
     ID3D12Resource* noWarpMaskTex_ = nullptr;
     ID3D12Resource* depthPyramidTex_ = nullptr;
     ID3D12Resource* depthPrepCleanTex_ = nullptr;
+    ID3D12Resource* reprojectedDepthTex_ = nullptr;
     ID3D12Resource* characterMaskTex_ = nullptr;
     ID3D12Resource* prevBackbuffer_ = nullptr;
     ID3D12Resource* prevNoWarpMaskTex_ = nullptr;
@@ -494,6 +541,10 @@ class FrameWarpEngine
 
     ID3D12RootSignature* hudCoverRootSig_ = nullptr;
     ID3D12PipelineState* hudCoverPso_ = nullptr;
+    ID3D12RootSignature* hudMatteLinearRootSig_ = nullptr;
+    ID3D12PipelineState* hudMatteLinearPso_ = nullptr;
+    ID3D12RootSignature* depthReprojectRootSig_ = nullptr;
+    ID3D12PipelineState* depthReprojectPso_ = nullptr;
     ID3D12RootSignature* gunMaskRootSig_ = nullptr;
     ID3D12PipelineState* gunMaskPso_ = nullptr;
     ID3D12RootSignature* edgeBlurRootSig_ = nullptr;
@@ -544,6 +595,8 @@ class FrameWarpEngine
     uint32_t depthPyramidH_ = 0;
     uint32_t depthPrepCleanW_ = 0;
     uint32_t depthPrepCleanH_ = 0;
+    uint32_t reprojectedDepthW_ = 0;
+    uint32_t reprojectedDepthH_ = 0;
     uint32_t charMaskW_ = 0;
     uint32_t charMaskH_ = 0;
     uint32_t temporalHudW_ = 0;
@@ -582,6 +635,12 @@ class FrameWarpEngine
         uint8_t lateLatchMode = 0;
         float translationLeadMeters = 0.0f;
         float borderUncoveredPct = 0.0f;
+        float fgPhaseT = 1.0f;
+        uint32_t fgSourceMode = 0u;
+        uint32_t fgQueueDepth = 0u;
+        bool hasFgMeta = false;
+        bool fgIsGenerated = false;
+        bool hasUiAlpha = false;
         bool hostFgActive = false;
         bool hasDepth = false;
         bool hasClockCal = false;

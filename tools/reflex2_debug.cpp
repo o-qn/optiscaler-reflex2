@@ -2856,7 +2856,7 @@ int cmdDoctor(int argc, char** argv)
     }
     else
     {
-        const std::array<std::pair<const char*, const char*>, 15> shaders = { {
+        const std::array<std::pair<const char*, const char*>, 17> shaders = { {
             { "hud_diff_cs", "kHudDiffCsBytecode" },
             { "gun_mask_cs", "kGunMaskCsBytecode" },
             { "fg_apart_cs", "kFgApartCsBytecode" },
@@ -2872,6 +2872,8 @@ int cmdDoctor(int argc, char** argv)
             { "depth_prep_cs", "kDepthPrepCsBytecode" },
             { "character_mask_qres_cs", "kCharacterMaskQresCsBytecode" },
             { "temporal_border_cs", "kTemporalBorderCsBytecode" },
+            { "depth_reproject_cs", "kDepthReprojectCsBytecode" },
+            { "hud_matte_linear_cs", "kHudMatteLinearCsBytecode" },
         } };
 
         uint32_t validHeaders = 0u;

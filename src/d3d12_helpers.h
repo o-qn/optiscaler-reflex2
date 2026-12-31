@@ -16,11 +16,11 @@ inline constexpr uint32_t kResourceLifecycleValidUntilPresent = 1u;
 inline constexpr uint32_t kMvProbeRowPitch = 256u;
 inline constexpr uint32_t kMvProbeBufferBytes = kMvProbeRowPitch * 8u;
 
-// Per-present-slot shader-visible descriptor layout inside auxHeap_ (4 x 48 = 192 descriptors).
+// Per-present-slot shader-visible descriptor layout inside auxHeap_ (4 x 52 = 208 descriptors).
 // Every descriptor is written inside onBeforePresent() after waiting on the GPU fence so
 // asynchronous hooks never mutate descriptor tables that may still be in flight on the GPU.
 //   [0..1]   (2):  DEPTH_EXTRACT   (rawTex plane0 SRV, tex R32F UAV)
-//   [2..4]   (3):  COVER           (colourCopy_ SRV, hudless SRV, uiColorAlpha_ UAV)
+//   [2..4]   (3):  COVER           (colourCopy_ SRV, hudless SRV, uiColorAlpha_ UAV; shared by hud_matte_linear_cs)
 //   [5..8]   (4):  TEMPORAL_UPDATE (colourCopy_ SRV, prevBackbuffer_ SRV, conf[ping] SRV, conf[writeIdx] UAV)
 //   [9..11]  (3):  TEMPORAL_MASK / GUN_MASK (mutually exclusive)
 //   [12..15] (4):  CHAR_MASK       (depth/pyramid, mv/dummy, existing/dummy, characterMask_ UAV)
@@ -30,6 +30,7 @@ inline constexpr uint32_t kMvProbeBufferBytes = kMvProbeRowPitch * 8u;
 //   [38..41] (4):  DEPTH_PREP      (raw/depth SRV, cleanDepth UAV, depthPyramidQRes UAV, gunMask UAV)
 //   [42..47] (6):  TEMPORAL_BORDER (outputTex_, prevBackbuffer_/outputTex_, mask/outputTex_, depth/outputTex_,
 //                                   prevMask/outputTex_, edgeBlurTex_ UAV)
+//   [48..51] (4):  DEPTH_REPROJECT (curDepth, prevDepth/dummy, mv/dummy, reprojectedDepthTex_ UAV)
 inline constexpr uint32_t kSlotDepthExtractOff = 0u;
 inline constexpr uint32_t kSlotCoverOff = 2u;
 inline constexpr uint32_t kSlotTemporalUpdateOff = 5u;
@@ -40,7 +41,8 @@ inline constexpr uint32_t kSlotMirrorPadOff = 19u;
 inline constexpr uint32_t kSlotEdgeBlurOff = 34u;
 inline constexpr uint32_t kSlotDepthPrepOff = 38u;
 inline constexpr uint32_t kSlotTemporalBorderOff = 42u;
-inline constexpr uint32_t kAuxDescsPerPresentSlot = 48u;
+inline constexpr uint32_t kSlotDepthReprojectOff = 48u;
+inline constexpr uint32_t kAuxDescsPerPresentSlot = 52u;
 inline constexpr uint32_t kAuxHeapDescriptors = FrameWarpEngine::kPresentSlots * kAuxDescsPerPresentSlot;
 
 template <typename T> inline void safeRelease(T*& ptr)
