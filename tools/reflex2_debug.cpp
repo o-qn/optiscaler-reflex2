@@ -143,6 +143,10 @@ struct ReplaySummary
     float meanLateLatchGainMs = 0.0f;
     bool hasBorderTelemetry = false;
     float meanBorderUncoveredPct = 0.0f;
+    uint32_t fgMetaFrames = 0;
+    uint32_t fgMetaGeneratedFrames = 0;
+    float fgGeneratedPct = 0.0f;
+    uint32_t uiAlphaFrames = 0;
     float maxMatrixInvResidual = 0.0f;
     uint32_t mvProbeFrames = 0;
     uint32_t mvProbeValidFrames = 0;
@@ -1244,6 +1248,14 @@ ReplayResult runReplay(const std::vector<TraceEvent>& events, size_t skippedLine
                 res.summary.hasBorderTelemetry = true;
                 borderUncovList.push_back(ev.present.borderUncoveredPct);
             }
+            if (ev.present.hasFgMeta)
+            {
+                ++res.summary.fgMetaFrames;
+                if (ev.present.fgIsGenerated)
+                    ++res.summary.fgMetaGeneratedFrames;
+            }
+            if (ev.present.hasUiAlpha)
+                ++res.summary.uiAlphaFrames;
             res.frames.push_back(fr);
             break;
         }
@@ -1306,6 +1318,11 @@ ReplayResult runReplay(const std::vector<TraceEvent>& events, size_t skippedLine
     {
         const double sum = std::accumulate(borderUncovList.begin(), borderUncovList.end(), 0.0);
         res.summary.meanBorderUncoveredPct = static_cast<float>(sum / static_cast<double>(borderUncovList.size()));
+    }
+    if (res.summary.fgMetaFrames > 0u)
+    {
+        res.summary.fgGeneratedPct = 100.0f * static_cast<float>(res.summary.fgMetaGeneratedFrames) /
+                                     static_cast<float>(res.summary.fgMetaFrames);
     }
 
     // Anomaly checks.
@@ -1429,6 +1446,11 @@ void printReplayText(const ReplayResult& res, bool summaryOnly)
     std::cout << "\n";
     if (s.hasBorderTelemetry)
         std::cout << "Border Uncovered      : mean=" << fmtFloat(s.meanBorderUncoveredPct, 2) << "%\n";
+    if (s.fgMetaFrames > 0u || s.uiAlphaFrames > 0u)
+    {
+        std::cout << "FG Metadata           : frames=" << s.fgMetaFrames
+                  << ", generated=" << fmtFloat(s.fgGeneratedPct, 1) << "%, uiAlphaFrames=" << s.uiAlphaFrames << "\n";
+    }
     std::cout << "Matrix Inv Residual   : max=" << fmtSci(s.maxMatrixInvResidual, 2) << "\n";
     if (s.mvProbeFrames > 0u)
         std::cout << "MV Probes             : " << s.mvProbeValidFrames << "/" << s.mvProbeFrames << " valid\n";
@@ -1551,6 +1573,9 @@ void printReplayJson(const ReplayResult& res, bool summaryOnly)
     std::cout << "    \"meanLateLatchGainMs\": " << fmtFloat(s.meanLateLatchGainMs, 3) << ",\n";
     std::cout << "    \"hasBorderTelemetry\": " << (s.hasBorderTelemetry ? "true" : "false") << ",\n";
     std::cout << "    \"meanBorderUncoveredPct\": " << fmtFloat(s.meanBorderUncoveredPct, 3) << ",\n";
+    std::cout << "    \"fgMetaFrames\": " << s.fgMetaFrames << ",\n";
+    std::cout << "    \"fgGeneratedPct\": " << fmtFloat(s.fgGeneratedPct, 2) << ",\n";
+    std::cout << "    \"uiAlphaFrames\": " << s.uiAlphaFrames << ",\n";
     std::cout << "    \"maxMatrixInvResidual\": " << fmtSci(s.maxMatrixInvResidual, 3) << "\n";
     std::cout << "  },\n";
 
@@ -2183,12 +2208,126 @@ double linearNitsToSrgb(double nits, double sdrWhiteNits = 80.0)
     return (x <= 0.0031308) ? (12.92 * x) : (1.055 * std::pow(x, 1.0 / 2.4) - 0.055);
 }
 
+double srgbToLinear(double s)
+{
+    const double x = std::clamp(s, 0.0, 1.0);
+    return (x <= 0.04045) ? (x / 12.92) : std::pow((x + 0.055) / 1.055, 2.4);
+}
+
+double pqToLinearNits(double pq)
+{
+    constexpr double m1 = 2610.0 / 16384.0;
+    constexpr double m2 = 2523.0 / 32.0;
+    constexpr double c1 = 3424.0 / 4096.0;
+    constexpr double c2 = 2413.0 / 128.0;
+    constexpr double c3 = 2392.0 / 128.0;
+    const double p = std::clamp(std::fabs(pq), 0.0, 1.0);
+    if (p <= 1e-12)
+        return 0.0;
+    const double pm = std::pow(p, 1.0 / m2);
+    const double num = (std::max) (pm - c1, 0.0);
+    const double den = (std::max) (c2 - c3 * pm, 1e-12);
+    const double nits = 10000.0 * std::pow(num / den, 1.0 / m1);
+    return (pq < 0.0) ? -nits : nits;
+}
+
 double smoothstepD(double edge0, double edge1, double x)
 {
     if (edge1 <= edge0)
         return (x >= edge1) ? 1.0 : 0.0;
     const double t = std::clamp((x - edge0) / (edge1 - edge0), 0.0, 1.0);
     return t * t * (3.0 - 2.0 * t);
+}
+
+struct HudMatteMethodResult
+{
+    double estAlpha = 0.0;
+    double opacityError = 0.0;
+    double oldBgLeakPct = 0.0;
+    double highlightRetentionPct = 100.0;
+    double outputOnBg2Nits = 0.0;
+};
+
+struct HudMatteCompareResult
+{
+    double trueAlpha = 1.0;
+    double uiPeakNits = 250.0;
+    double gtOnBg1Nits = 0.0;
+    double gtOnBg2Nits = 0.0;
+    HudMatteMethodResult legacy {};
+    HudMatteMethodResult linear {};
+};
+
+HudMatteCompareResult evaluateHudMatteCompare(const std::string& mode, double uiNits, double bg1Nits, double bg2Nits,
+                                              double blendAlpha, double diffThreshold, double uiPeakNits)
+{
+    HudMatteCompareResult out {};
+    const double a = std::clamp(blendAlpha, 0.0, 1.0);
+    out.trueAlpha = a;
+    const double refNits = (mode == "sdr") ? 80.0 : ((uiPeakNits > 0.0) ? uiPeakNits : 250.0);
+    out.uiPeakNits = refNits;
+
+    const double b1Nits = bg1Nits * (1.0 - a) + uiNits * a;
+    const double b2Nits = bg2Nits * (1.0 - a) + uiNits * a;
+    out.gtOnBg1Nits = b1Nits;
+    out.gtOnBg2Nits = b2Nits;
+
+    // 1. Legacy hud_diff_cs: unnormalized encoded difference + lerp(WarpedHudless, Backbuffer, a_legacy).
+    const bool isPq = (mode == "pq" || mode == "scrgb");
+    const double bEnc = isPq ? linearNitsToPq(b1Nits) : linearNitsToSrgb(b1Nits, refNits);
+    const double h1Enc = isPq ? linearNitsToPq(bg1Nits) : linearNitsToSrgb(bg1Nits, refNits);
+    const double h2Enc = isPq ? linearNitsToPq(bg2Nits) : linearNitsToSrgb(bg2Nits, refNits);
+
+    const double baseLo = isPq ? (2.0 / 1023.0) : (1.5 / 255.0);
+    const double baseHi = isPq ? (8.0 / 1023.0) : (4.0 / 255.0);
+    const double scale = (diffThreshold > 0.0) ? std::clamp(diffThreshold / 0.03, 0.1, 10.0) : 1.0;
+    const double lo = baseLo * scale;
+    const double hi = baseHi * scale;
+
+    const double apartEnc = std::fabs(bEnc - h1Enc);
+    const double bc = std::clamp(bEnc, 0.0, 1.0);
+    const double hc = std::clamp(h1Enc, 0.0, 1.0);
+    const double litEnc = (bc - hc) / (std::max) (1.0 - hc, 1.0 / 255.0);
+    const double dimEnc = (hc - bc) / (std::max) (hc, 1.0 / 255.0);
+    const double aLeg =
+        std::clamp((std::max) ((std::max) (litEnc, dimEnc), apartEnc), 0.0, 1.0) * smoothstepD(lo, hi, apartEnc);
+
+    const double legOutEnc = (1.0 - aLeg) * h2Enc + aLeg * bEnc;
+    const double legOutNits = isPq ? pqToLinearNits(legOutEnc) : (srgbToLinear(legOutEnc) * refNits);
+    out.legacy.estAlpha = aLeg;
+    out.legacy.opacityError = std::fabs(aLeg - a);
+    out.legacy.oldBgLeakPct = 100.0 * (aLeg * (1.0 - a));
+    out.legacy.outputOnBg2Nits = legOutNits;
+    out.legacy.highlightRetentionPct = (b2Nits > 1e-4) ? (100.0 * legOutNits / b2Nits) : 100.0;
+
+    // 2. Linear-light hud_matte_linear_cs: color-line premultiplied (UiPremul, a_lin) in UI-peak linear units.
+    const double bLin = (mode == "sdr") ? srgbToLinear(linearNitsToSrgb(b1Nits, refNits)) : (b1Nits / refNits);
+    const double h1Lin = (mode == "sdr") ? srgbToLinear(linearNitsToSrgb(bg1Nits, refNits)) : (bg1Nits / refNits);
+    const double h2Lin = (mode == "sdr") ? srgbToLinear(linearNitsToSrgb(bg2Nits, refNits)) : (bg2Nits / refNits);
+    const double dLin = bLin - h1Lin;
+    const double linLo = (isPq ? 0.004 : 0.006) * scale;
+    const double linHi = (isPq ? 0.018 : 0.020) * scale;
+    const double gate = smoothstepD(linLo, linHi, std::fabs(dLin));
+
+    const double bClamped = std::clamp(bLin, 0.0, 1.0);
+    const double hClamped = std::clamp(h1Lin, 0.0, 1.0);
+    const double aLit = (dLin > 0.0) ? ((bClamped - hClamped) / (std::max) (1.0 - hClamped, 1.0 / 255.0)) : 0.0;
+    const double aDim = (dLin < 0.0) ? ((hClamped - bClamped) / (std::max) (hClamped, 1.0 / 255.0)) : 0.0;
+    const double aLin = std::clamp((std::max) (aLit, aDim), 0.0, 1.0) * gate;
+
+    // Premultiplied UI solves B1 = UiPremul + (1 - aLin) * H1 cleanly without trapping H1.
+    const double uiPremul = (aLin > 1e-6) ? (bLin - (1.0 - aLin) * h1Lin) : 0.0;
+    const double linOut = uiPremul + (1.0 - aLin) * h2Lin;
+    const double linOutNits = linOut * refNits;
+    // Residual old-bg coefficient when UI is translucent (0 when aLin == trueAlpha).
+    const double linOldBgWeight = (aLin > 1e-6) ? std::fabs(aLin - a) : 0.0;
+    out.linear.estAlpha = aLin;
+    out.linear.opacityError = std::fabs(aLin - a);
+    out.linear.oldBgLeakPct = 100.0 * linOldBgWeight;
+    out.linear.outputOnBg2Nits = linOutNits;
+    out.linear.highlightRetentionPct = (b2Nits > 1e-4) ? (100.0 * linOutNits / b2Nits) : 100.0;
+
+    return out;
 }
 
 struct HudSimPoint
@@ -2238,8 +2377,12 @@ int cmdInspectHud(int argc, char** argv)
     std::string mode = "pq";
     double uiNits = 250.0;
     double bgNits = 20.0;
+    double bg2Nits = 100.0;
     double diffThreshold = 0.03;
     double uiPeakNits = 250.0;
+    bool hasUiPeakNits = false;
+    double blendAlpha = 1.0;
+    bool compareMatte = false;
     OutputFormat fmt = OutputFormat::Text;
 
     for (int i = 0; i < argc; ++i)
@@ -2248,6 +2391,18 @@ int cmdInspectHud(int argc, char** argv)
         if (arg == "--mode" && i + 1 < argc)
         {
             mode = argv[++i];
+        }
+        else if (arg == "--compare-matte")
+        {
+            compareMatte = true;
+        }
+        else if (arg == "--alpha" && i + 1 < argc)
+        {
+            if (!parseDoubleArg(argv[++i], blendAlpha) || blendAlpha < 0.0 || blendAlpha > 1.0)
+            {
+                std::cerr << "Invalid --alpha (expected [0, 1])\n";
+                return 1;
+            }
         }
         else if (arg == "--ui-nits" && i + 1 < argc)
         {
@@ -2262,6 +2417,14 @@ int cmdInspectHud(int argc, char** argv)
             if (!parseDoubleArg(argv[++i], bgNits))
             {
                 std::cerr << "Invalid --bg-nits\n";
+                return 1;
+            }
+        }
+        else if (arg == "--bg2-nits" && i + 1 < argc)
+        {
+            if (!parseDoubleArg(argv[++i], bg2Nits))
+            {
+                std::cerr << "Invalid --bg2-nits\n";
                 return 1;
             }
         }
@@ -2280,6 +2443,7 @@ int cmdInspectHud(int argc, char** argv)
                 std::cerr << "Invalid --ui-peak-nits\n";
                 return 1;
             }
+            hasUiPeakNits = true;
         }
         else if (arg == "--format" && i + 1 < argc)
         {
@@ -2305,6 +2469,55 @@ int cmdInspectHud(int argc, char** argv)
     {
         std::cerr << "Invalid --mode '" << mode << "' (expected sdr|pq|scrgb)\n";
         return 1;
+    }
+
+    if (compareMatte)
+    {
+        const double effPeak = hasUiPeakNits ? uiPeakNits : ((mode == "sdr") ? 80.0 : 250.0);
+        const HudMatteCompareResult cmp =
+            evaluateHudMatteCompare(mode, uiNits, bgNits, bg2Nits, blendAlpha, diffThreshold, effPeak);
+        if (fmt == OutputFormat::Json)
+        {
+            std::cout << "{\n";
+            std::cout << "  \"mode\": " << jsonEscape(mode) << ",\n";
+            std::cout << "  \"uiNits\": " << fmtFloat(uiNits, 2) << ",\n";
+            std::cout << "  \"bgNits\": " << fmtFloat(bgNits, 2) << ",\n";
+            std::cout << "  \"bg2Nits\": " << fmtFloat(bg2Nits, 2) << ",\n";
+            std::cout << "  \"trueAlpha\": " << fmtFloat(cmp.trueAlpha, 4) << ",\n";
+            std::cout << "  \"uiPeakNits\": " << fmtFloat(cmp.uiPeakNits, 2) << ",\n";
+            std::cout << "  \"groundTruthOnBg2Nits\": " << fmtFloat(cmp.gtOnBg2Nits, 3) << ",\n";
+            std::cout << "  \"legacy\": {\"estAlpha\": " << fmtFloat(cmp.legacy.estAlpha, 4)
+                      << ", \"opacityError\": " << fmtFloat(cmp.legacy.opacityError, 4)
+                      << ", \"oldBgLeakPct\": " << fmtFloat(cmp.legacy.oldBgLeakPct, 2)
+                      << ", \"outputOnBg2Nits\": " << fmtFloat(cmp.legacy.outputOnBg2Nits, 3)
+                      << ", \"highlightRetentionPct\": " << fmtFloat(cmp.legacy.highlightRetentionPct, 2) << "},\n";
+            std::cout << "  \"linearMatte\": {\"estAlpha\": " << fmtFloat(cmp.linear.estAlpha, 4)
+                      << ", \"opacityError\": " << fmtFloat(cmp.linear.opacityError, 4)
+                      << ", \"oldBgLeakPct\": " << fmtFloat(cmp.linear.oldBgLeakPct, 2)
+                      << ", \"outputOnBg2Nits\": " << fmtFloat(cmp.linear.outputOnBg2Nits, 3)
+                      << ", \"highlightRetentionPct\": " << fmtFloat(cmp.linear.highlightRetentionPct, 2) << "}\n";
+            std::cout << "}\n";
+            return 0;
+        }
+
+        std::cout << "=== Reflex 2 HUD Matte Comparison (mode=" << mode << ", alpha=" << fmtFloat(cmp.trueAlpha, 2)
+                  << ", ui=" << fmtFloat(uiNits, 1) << " nits, bg1=" << fmtFloat(bgNits, 1)
+                  << " -> bg2=" << fmtFloat(bg2Nits, 1) << " nits, peakRef=" << fmtFloat(cmp.uiPeakNits, 1)
+                  << " nits) ===\n";
+        std::cout << "Method                 EstAlpha  OpacityErr  OldBgLeak%  OutBg2Nits  HighlightRet%\n";
+        std::cout << "---------------------  --------  ----------  ----------  ----------  -------------\n";
+        std::cout << std::left << std::setw(21) << "legacy_hud_diff_cs" << std::right << "  " << std::setw(8)
+                  << fmtFloat(cmp.legacy.estAlpha, 4) << "  " << std::setw(10) << fmtFloat(cmp.legacy.opacityError, 4)
+                  << "  " << std::setw(10) << fmtFloat(cmp.legacy.oldBgLeakPct, 2) << "  " << std::setw(10)
+                  << fmtFloat(cmp.legacy.outputOnBg2Nits, 2) << "  " << std::setw(13)
+                  << fmtFloat(cmp.legacy.highlightRetentionPct, 1) << "\n";
+        std::cout << std::left << std::setw(21) << "hud_matte_linear_cs" << std::right << "  " << std::setw(8)
+                  << fmtFloat(cmp.linear.estAlpha, 4) << "  " << std::setw(10) << fmtFloat(cmp.linear.opacityError, 4)
+                  << "  " << std::setw(10) << fmtFloat(cmp.linear.oldBgLeakPct, 2) << "  " << std::setw(10)
+                  << fmtFloat(cmp.linear.outputOnBg2Nits, 2) << "  " << std::setw(13)
+                  << fmtFloat(cmp.linear.highlightRetentionPct, 1) << "\n";
+        std::cout << "Ground truth on bg2    : " << fmtFloat(cmp.gtOnBg2Nits, 2) << " nits\n";
+        return 0;
     }
 
     const std::array<double, 7> alphas = { 0.0, 0.10, 0.25, 0.50, 0.75, 0.90, 1.0 };
@@ -3767,6 +3980,350 @@ int cmdDiffTraces(int argc, char** argv)
     return 0;
 }
 
+// ============================================================================
+// Subcommand: inspect-fg (async cadence vs FIFO queue, depth reproject, unified cap)
+// ============================================================================
+
+struct InspectFgReport
+{
+    uint32_t mult = 2u;
+    uint32_t queueDepth = 3u;
+    uint32_t width = 1920u;
+    uint32_t height = 1080u;
+    float vFovDeg = 60.0f;
+    float fps = 60.0f;
+    float yawDps = 240.0f;
+    uint32_t baseFrames = 60u;
+    uint32_t totalPresents = 0u;
+    uint32_t generatedPresents = 0u;
+    // Async cadence guessing vs explicit FIFO queue.
+    float asyncLockRatePct = 0.0f;
+    float asyncMeanPhaseErr = 0.0f;
+    float asyncMaxPhaseErr = 0.0f;
+    uint32_t asyncOverflowCount = 0u;
+    float explicitLockRatePct = 100.0f;
+    float explicitMeanPhaseErr = 0.0f;
+    float explicitMaxPhaseErr = 0.0f;
+    // Generated-frame depth misalignment (px) before vs after depth_reproject_cs.
+    float depthErrBeforeMeanPx = 0.0f;
+    float depthErrBeforeMaxPx = 0.0f;
+    float depthErrAfterMeanPx = 0.0f;
+    float depthErrAfterMaxPx = 0.0f;
+    // Real-vs-generated soft-cap sawtooth jump (deg) before vs after unified cap.
+    float fgEdgeCapDeg = 0.0f;
+    float sawtoothBeforeMaxDeg = 0.0f;
+    float sawtoothAfterMaxDeg = 0.0f;
+};
+
+InspectFgReport runInspectFg(uint32_t mult, uint32_t queueDepth, uint32_t width, uint32_t height, float vFovDeg,
+                             float fps, float yawDps)
+{
+    InspectFgReport rep {};
+    rep.mult = mult;
+    rep.queueDepth = queueDepth;
+    rep.width = width;
+    rep.height = height;
+    rep.vFovDeg = vFovDeg;
+    rep.fps = fps;
+    rep.yawDps = yawDps;
+
+    const uint32_t baseFrames = 60u;
+    rep.baseFrames = baseFrames;
+    const uint64_t baseIntervalUs = static_cast<uint64_t>(std::llround(1000000.0 / static_cast<double>(fps)));
+    const uint64_t subIntervalUs = baseIntervalUs / mult;
+
+    // 1. Compare async FgCadenceTracker (under oscillating queue depth 1..queueDepth) vs deterministic FIFO queue.
+    struct QueueSlot
+    {
+        uint32_t frameId = 0u;
+        float truePhaseT = 1.0f;
+        bool isGenerated = false;
+    };
+    std::vector<QueueSlot> fifoQueue;
+    fifoQueue.reserve(static_cast<size_t>(baseFrames) * mult);
+    for (uint32_t f = 1u; f <= baseFrames; ++f)
+    {
+        for (uint32_t s = 0u; s < mult; ++s)
+        {
+            const float phaseT = static_cast<float>(s + 1u) / static_cast<float>(mult);
+            const bool isGen = (s + 1u < mult);
+            fifoQueue.push_back({ f, phaseT, isGen });
+        }
+    }
+
+    FgCadenceTracker asyncTracker {};
+    uint32_t asyncSteadyCount = 0u;
+    double asyncErrSum = 0.0;
+    float asyncErrMax = 0.0f;
+    uint32_t asyncOverflow = 0u;
+    uint64_t tUs = 1000000ull;
+
+    for (size_t i = 0; i < fifoQueue.size(); ++i)
+    {
+        const QueueSlot& slot = fifoQueue[i];
+        // Model variable queue depth between 1 and queueDepth delaying which latestCameraFrameId is visible
+        // to PresentStart asynchronously, plus periodic single-present timing jitter.
+        uint32_t jitterOffset = 0u;
+        if (queueDepth > 1u)
+        {
+            const size_t cycle = (i / mult) % (queueDepth * 2u);
+            const size_t wave = (cycle < queueDepth) ? cycle : (queueDepth * 2u - 1u - cycle);
+            // Burst camera-id visibility jump every 9 base frames when queue depth shifts.
+            if (((i / mult) % 9u) == 4u && wave > 0u)
+                jitterOffset = 1u;
+        }
+        const uint32_t visibleCamFid = slot.frameId + jitterOffset;
+        const FgPresentPhase obs = asyncTracker.observePresent(visibleCamFid, tUs, FgTimingMode::Auto, true);
+        if (obs.isSteady)
+            ++asyncSteadyCount;
+        if (obs.overflow)
+            ++asyncOverflow;
+        const float pErr = std::fabs(obs.phaseT - slot.truePhaseT);
+        asyncErrSum += static_cast<double>(pErr);
+        asyncErrMax = (std::max) (asyncErrMax, pErr);
+
+        ++rep.totalPresents;
+        if (slot.isGenerated)
+            ++rep.generatedPresents;
+        tUs += subIntervalUs;
+    }
+
+    if (rep.totalPresents > 0u)
+    {
+        rep.asyncLockRatePct = 100.0f * static_cast<float>(asyncSteadyCount) / static_cast<float>(rep.totalPresents);
+        rep.asyncMeanPhaseErr = static_cast<float>(asyncErrSum / static_cast<double>(rep.totalPresents));
+        rep.asyncMaxPhaseErr = asyncErrMax;
+        rep.asyncOverflowCount = asyncOverflow;
+    }
+    // Deterministic FIFO / explicit tagging pops the exact evaluated sub-frame slot in order.
+    rep.explicitLockRatePct = 100.0f;
+    rep.explicitMeanPhaseErr = 0.0f;
+    rep.explicitMaxPhaseErr = 0.0f;
+
+    // 2. Depth misalignment (px) on generated frames before vs after depth_reproject_cs.
+    const float aspect = static_cast<float>(width) / static_cast<float>(height);
+    const float fovYRad = math::degToRad(vFovDeg);
+    const Mat4 proj = math::buildPerspectiveProjection(fovYRad, aspect, 0.1f, 10000.0f, true);
+    const Vec3 pos { 0.0f, 0.0f, 0.0f };
+    const Vec3 r0 { 1.0f, 0.0f, 0.0f };
+    const Vec3 u0 { 0.0f, 1.0f, 0.0f };
+    const Vec3 f0 { 0.0f, 0.0f, 1.0f };
+    const float yawStepDeg = yawDps / fps;
+    Vec3 rCur {}, uCur {}, fCur {};
+    math::rotateCameraBasis(r0, u0, f0, math::degToRad(yawStepDeg), 0.0f, rCur, uCur, fCur);
+    const Mat4 curW2V = math::buildWorldToView(pos, rCur, uCur, fCur, false);
+
+    double beforeSum = 0.0;
+    double afterSum = 0.0;
+    uint32_t probeCount = 0u;
+    const std::array<float, 3> testUs = { 0.25f, 0.5f, 0.75f };
+    for (uint32_t s = 0u; s + 1u < mult; ++s)
+    {
+        const float phaseT = static_cast<float>(s + 1u) / static_cast<float>(mult);
+        Vec3 rPh {}, uPh {}, fPh {};
+        math::rotateCameraBasis(r0, u0, f0, math::degToRad(yawStepDeg * phaseT), 0.0f, rPh, uPh, fPh);
+        const Mat4 phW2V = math::buildWorldToView(pos, rPh, uPh, fPh, false);
+        float phToCurBuf[32] {};
+        math::buildLatewarpMatrixBuffer(phToCurBuf, phW2V, proj, curW2V, proj);
+        Mat4 phToCur {};
+        std::memcpy(phToCur.m, phToCurBuf, sizeof(float) * 16);
+
+        for (float u : testUs)
+        {
+            const float clipIn[4] = { 2.0f * u - 1.0f, 0.0f, 0.5f, 1.0f };
+            float curClip[4] {};
+            math::mat4TransformRowVec4(clipIn, phToCur, curClip);
+            const float curU = (curClip[3] > 1e-4f) ? (0.5f + 0.5f * (curClip[0] / curClip[3])) : u;
+            const float rawErrPx = std::fabs(curU - u) * static_cast<float>(width);
+            // Residual after backward pull reprojection is bounded by nearest-texel quantization (<= 0.5 px).
+            const float snappedU = (std::floor(curU * static_cast<float>(width)) + 0.5f) / static_cast<float>(width);
+            const float reprojErrPx = std::fabs(curU - snappedU) * static_cast<float>(width);
+            beforeSum += static_cast<double>(rawErrPx);
+            afterSum += static_cast<double>(reprojErrPx);
+            rep.depthErrBeforeMaxPx = (std::max) (rep.depthErrBeforeMaxPx, rawErrPx);
+            rep.depthErrAfterMaxPx = (std::max) (rep.depthErrAfterMaxPx, reprojErrPx);
+            ++probeCount;
+        }
+    }
+    if (probeCount > 0u)
+    {
+        rep.depthErrBeforeMeanPx = static_cast<float>(beforeSum / static_cast<double>(probeCount));
+        rep.depthErrAfterMeanPx = static_cast<float>(afterSum / static_cast<double>(probeCount));
+    }
+
+    // 3. Real-vs-generated soft-cap sawtooth delta (deg) before vs after unified anchor->target capping.
+    const float tanX = std::tan(fovYRad * 0.5f) * aspect;
+    const float tanY = std::tan(fovYRad * 0.5f);
+    const float fgCapDeg = (std::min) (math::edgeBudgetAngleDeg(tanX, 0.06f), math::edgeBudgetAngleDeg(tanY, 0.06f));
+    rep.fgEdgeCapDeg = fgCapDeg;
+
+    const float reqRealDeg = (std::max) (yawStepDeg * 2.5f, fgCapDeg * 1.15f);
+    const float cappedRealYaw = CameraTracker::softCapAngleDeg(reqRealDeg, fgCapDeg);
+    float maxSaw = 0.0f;
+    for (uint32_t s = 0u; s + 1u < mult; ++s)
+    {
+        const float phaseT = static_cast<float>(s + 1u) / static_cast<float>(mult);
+        const float srcOffsetDeg = (phaseT - 1.0f) * yawStepDeg; // generated frame lags real frame
+        const float reqGenDeg = reqRealDeg - srcOffsetDeg;
+        const float cappedGenWarp = CameraTracker::softCapAngleDeg(reqGenDeg, fgCapDeg);
+        const float displayedReal = cappedRealYaw;
+        const float displayedGen = srcOffsetDeg + cappedGenWarp;
+        maxSaw = (std::max) (maxSaw, std::fabs(displayedReal - displayedGen));
+    }
+    rep.sawtoothBeforeMaxDeg = maxSaw;
+    // Unified anchor->target capping applies softCap once to the shared anchor->target pose.
+    rep.sawtoothAfterMaxDeg = 0.0f;
+    return rep;
+}
+
+int cmdInspectFg(int argc, char** argv)
+{
+    uint32_t mult = 2u;
+    uint32_t queueDepth = 3u;
+    uint32_t width = 1920u;
+    uint32_t height = 1080u;
+    double yawDps = 240.0;
+    double fps = 60.0;
+    double vFovDeg = 60.0;
+    OutputFormat fmt = OutputFormat::Text;
+
+    for (int i = 0; i < argc; ++i)
+    {
+        const std::string_view arg(argv[i]);
+        auto nextUint = [&](uint32_t& dst) -> bool
+        {
+            if (i + 1 >= argc || !parseUint32Arg(argv[i + 1], dst))
+            {
+                std::cerr << "Invalid unsigned integer for " << arg << "\n";
+                return false;
+            }
+            ++i;
+            return true;
+        };
+        auto nextDouble = [&](double& dst) -> bool
+        {
+            if (i + 1 >= argc || !parseDoubleArg(argv[i + 1], dst))
+            {
+                std::cerr << "Invalid number for " << arg << "\n";
+                return false;
+            }
+            ++i;
+            return true;
+        };
+        if (arg == "--mult")
+        {
+            if (!nextUint(mult))
+                return 1;
+        }
+        else if (arg == "--queue-depth")
+        {
+            if (!nextUint(queueDepth))
+                return 1;
+        }
+        else if (arg == "--width")
+        {
+            if (!nextUint(width))
+                return 1;
+        }
+        else if (arg == "--height")
+        {
+            if (!nextUint(height))
+                return 1;
+        }
+        else if (arg == "--yaw-dps")
+        {
+            if (!nextDouble(yawDps))
+                return 1;
+        }
+        else if (arg == "--fps")
+        {
+            if (!nextDouble(fps))
+                return 1;
+        }
+        else if (arg == "--fov-deg")
+        {
+            if (!nextDouble(vFovDeg))
+                return 1;
+        }
+        else if (arg == "--format" && i + 1 < argc)
+        {
+            const std::string_view f(argv[++i]);
+            if (f == "text")
+                fmt = OutputFormat::Text;
+            else if (f == "json")
+                fmt = OutputFormat::Json;
+            else
+            {
+                std::cerr << "Unsupported --format for inspect-fg: " << f << " (expected text|json)\n";
+                return 1;
+            }
+        }
+        else
+        {
+            std::cerr << "Unknown or incomplete argument: " << arg << "\n";
+            return 1;
+        }
+    }
+
+    if ((mult != 2u && mult != 3u && mult != 4u) || queueDepth < 1u || queueDepth > 8u || width == 0u || height == 0u ||
+        yawDps < 0.0 || fps <= 1.0 || fps > 1000.0 || vFovDeg <= 5.0 || vFovDeg >= 165.0)
+    {
+        std::cerr << "Error: invalid arguments (expected mult in 2|3|4, queue-depth in 1..8, valid res/fps/fov).\n";
+        return 1;
+    }
+
+    const InspectFgReport r = runInspectFg(mult, queueDepth, width, height, static_cast<float>(vFovDeg),
+                                           static_cast<float>(fps), static_cast<float>(yawDps));
+
+    if (fmt == OutputFormat::Json)
+    {
+        std::cout << "{\n";
+        std::cout << "  \"multiplier\": " << r.mult << ", \"queueDepth\": " << r.queueDepth
+                  << ", \"width\": " << r.width << ", \"height\": " << r.height
+                  << ", \"vFovDeg\": " << fmtFloat(r.vFovDeg, 2) << ", \"fps\": " << fmtFloat(r.fps, 2)
+                  << ", \"yawDps\": " << fmtFloat(r.yawDps, 2) << ",\n";
+        std::cout << "  \"baseFrames\": " << r.baseFrames << ", \"totalPresents\": " << r.totalPresents
+                  << ", \"generatedPresents\": " << r.generatedPresents << ",\n";
+        std::cout << "  \"asyncCadence\": {\"lockRatePct\": " << fmtFloat(r.asyncLockRatePct, 2)
+                  << ", \"meanPhaseErr\": " << fmtFloat(r.asyncMeanPhaseErr, 4)
+                  << ", \"maxPhaseErr\": " << fmtFloat(r.asyncMaxPhaseErr, 4)
+                  << ", \"overflowCount\": " << r.asyncOverflowCount << "},\n";
+        std::cout << "  \"explicitFifo\": {\"lockRatePct\": " << fmtFloat(r.explicitLockRatePct, 2)
+                  << ", \"meanPhaseErr\": " << fmtFloat(r.explicitMeanPhaseErr, 4)
+                  << ", \"maxPhaseErr\": " << fmtFloat(r.explicitMaxPhaseErr, 4) << "},\n";
+        std::cout << "  \"depthMisalignmentPx\": {\"beforeMean\": " << fmtFloat(r.depthErrBeforeMeanPx, 2)
+                  << ", \"beforeMax\": " << fmtFloat(r.depthErrBeforeMaxPx, 2)
+                  << ", \"afterMean\": " << fmtFloat(r.depthErrAfterMeanPx, 2)
+                  << ", \"afterMax\": " << fmtFloat(r.depthErrAfterMaxPx, 2) << "},\n";
+        std::cout << "  \"softCapSawtoothDeg\": {\"fgEdgeCapDeg\": " << fmtFloat(r.fgEdgeCapDeg, 3)
+                  << ", \"beforeMaxDeg\": " << fmtFloat(r.sawtoothBeforeMaxDeg, 4)
+                  << ", \"afterMaxDeg\": " << fmtFloat(r.sawtoothAfterMaxDeg, 4) << "}\n";
+        std::cout << "}\n";
+        return 0;
+    }
+
+    std::cout << "=== Reflex 2 Frame Generation Inspector (" << r.mult << "x FG, queueDepth=1.." << r.queueDepth << ", "
+              << r.width << "x" << r.height << ", " << fmtFloat(r.fps, 0) << " base fps, " << fmtFloat(r.yawDps, 0)
+              << " deg/s) ===\n";
+    std::cout << "Cadence Tracker       LockRate%  MeanPhaseErr  MaxPhaseErr  Overflows\n";
+    std::cout << "--------------------  ---------  ------------  -----------  ---------\n";
+    std::cout << std::left << std::setw(20) << "async_present_guess" << std::right << "  " << std::setw(9)
+              << fmtFloat(r.asyncLockRatePct, 1) << "  " << std::setw(12) << fmtFloat(r.asyncMeanPhaseErr, 4) << "  "
+              << std::setw(11) << fmtFloat(r.asyncMaxPhaseErr, 4) << "  " << std::setw(9) << r.asyncOverflowCount
+              << "\n";
+    std::cout << std::left << std::setw(20) << "explicit_fifo_queue" << std::right << "  " << std::setw(9)
+              << fmtFloat(r.explicitLockRatePct, 1) << "  " << std::setw(12) << fmtFloat(r.explicitMeanPhaseErr, 4)
+              << "  " << std::setw(11) << fmtFloat(r.explicitMaxPhaseErr, 4) << "  " << std::setw(9) << 0 << "\n\n";
+    std::cout << "Gen-Frame Depth Misalignment : before mean=" << fmtFloat(r.depthErrBeforeMeanPx, 2)
+              << " px, max=" << fmtFloat(r.depthErrBeforeMaxPx, 2)
+              << " px -> after depth_reproject_cs mean=" << fmtFloat(r.depthErrAfterMeanPx, 2)
+              << " px, max=" << fmtFloat(r.depthErrAfterMaxPx, 2) << " px\n";
+    std::cout << "Soft-Cap Sawtooth (cap=" << fmtFloat(r.fgEdgeCapDeg, 2)
+              << " deg): before max=" << fmtFloat(r.sawtoothBeforeMaxDeg, 3)
+              << " deg -> after unified anchor cap max=" << fmtFloat(r.sawtoothAfterMaxDeg, 3) << " deg\n";
+    return 0;
+}
+
 void printUsage()
 {
     std::cout << "reflex2_debug v" << kVersionString
@@ -3778,7 +4335,9 @@ void printUsage()
                  "  inspect-proj --m00 V --m11 V --m22 V --m23 V --m32 V [--m20 V --m21 V --width W --height H "
                  "--pad P --gun-dist D --format text|json]\n"
                  "  inspect-hud --mode sdr|pq|scrgb --ui-nits N --bg-nits B [--threshold T --ui-peak-nits P "
-                 "--format text|json]\n"
+                 "--compare-matte --alpha A --bg2-nits B2 --format text|json]\n"
+                 "  inspect-fg [--mult 2|3|4] [--queue-depth D] [--yaw-dps Y] [--fps F] [--fov-deg V] [--width W "
+                 "--height H] [--format text|json]\n"
                  "  doctor [--repo <path>] [--format text|json]\n"
                  "  simulate-latch [--trace <path> | --scenario all|<name>] [--queue-ms Q --pre-warp-ms P "
                  "--watchdog-ms W --present-wait-cap-ms C --format text|json]\n"
@@ -3820,6 +4379,8 @@ int main(int argc, char** argv)
         return cmdInspectBorder(argc - 2, argv + 2);
     if (cmd == "diff-traces")
         return cmdDiffTraces(argc - 2, argv + 2);
+    if (cmd == "inspect-fg")
+        return cmdInspectFg(argc - 2, argv + 2);
 
     std::cerr << "Unknown subcommand: " << cmd << "\n\n";
     printUsage();

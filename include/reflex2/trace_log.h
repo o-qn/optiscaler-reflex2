@@ -157,6 +157,14 @@ struct TracePresentEvent
     uint64_t gpuDoneUs = 0;
     float translationLeadMeters = 0.0f;
     float borderUncoveredPct = 0.0f;
+
+    // Optional Phase 3 FG metadata (omitted when unset; Phase 1 & 2 traces stay 100% compatible).
+    bool hasFgMeta = false;
+    float fgPhaseT = 1.0f;
+    bool fgIsGenerated = false;
+    uint32_t fgSourceMode = 0; // 0 = auto cadence, 1 = explicit/OptiFG, 2 = dlssg-queue
+    uint32_t fgQueueDepth = 0;
+    bool hasUiAlpha = false;
 };
 
 struct TraceMvProbeEvent
@@ -1098,6 +1106,21 @@ inline std::string serializeTraceEvent(const TraceEvent& ev)
             out.append(",\"borderUncovPct\":");
             trace_detail::appendFloat(out, ev.present.borderUncoveredPct);
         }
+        if (ev.present.hasFgMeta)
+        {
+            out.append(",\"fgPhaseT\":");
+            trace_detail::appendFloat(out, ev.present.fgPhaseT);
+            out.append(",\"fgGen\":");
+            out.append(ev.present.fgIsGenerated ? "true" : "false");
+            out.append(",\"fgSrc\":");
+            out.append(std::to_string(ev.present.fgSourceMode));
+            out.append(",\"fgQ\":");
+            out.append(std::to_string(ev.present.fgQueueDepth));
+        }
+        if (ev.present.hasUiAlpha)
+        {
+            out.append(",\"uiAlpha\":true");
+        }
         break;
     case TraceEventType::MvProbe:
     {
@@ -1315,16 +1338,30 @@ inline bool parseTraceEvent(std::string_view line, TraceEvent& out, std::string*
             !trace_detail::readOptUint64(root, "cpuLatchUs", ev.present.cpuLatchUs) ||
             !trace_detail::readOptUint64(root, "gpuDoneUs", ev.present.gpuDoneUs) ||
             !trace_detail::readOptFloat(root, "transLeadM", ev.present.translationLeadMeters) ||
-            !trace_detail::readOptFloat(root, "borderUncovPct", ev.present.borderUncoveredPct))
+            !trace_detail::readOptFloat(root, "borderUncovPct", ev.present.borderUncoveredPct) ||
+            !trace_detail::readOptFloat(root, "fgPhaseT", ev.present.fgPhaseT) ||
+            !trace_detail::readOptBool(root, "fgGen", ev.present.fgIsGenerated) ||
+            !trace_detail::readOptUint32(root, "fgSrc", ev.present.fgSourceMode) ||
+            !trace_detail::readOptUint32(root, "fgQ", ev.present.fgQueueDepth) ||
+            !trace_detail::readOptBool(root, "uiAlpha", ev.present.hasUiAlpha))
         {
             return setErr("invalid field in present event");
         }
         if (ev.present.lateLatchMode > 2u)
             return setErr("invalid 'latchMode' in present event (expected 0, 1, or 2)");
+        if (!std::isfinite(ev.present.fgPhaseT) || ev.present.fgPhaseT < 0.0f || ev.present.fgPhaseT > 1.0f)
+            return setErr("invalid 'fgPhaseT' in present event (expected finite value in [0, 1])");
+        if (ev.present.fgSourceMode > 2u)
+            return setErr("invalid 'fgSrc' in present event (expected 0, 1, or 2)");
         if (root.find("latchMode") != nullptr || root.find("preWarpDoneUs") != nullptr ||
             root.find("cpuLatchUs") != nullptr || root.find("gpuDoneUs") != nullptr)
         {
             ev.present.hasLatchTelemetry = true;
+        }
+        if (root.find("fgPhaseT") != nullptr || root.find("fgGen") != nullptr || root.find("fgSrc") != nullptr ||
+            root.find("fgQ") != nullptr)
+        {
+            ev.present.hasFgMeta = true;
         }
         break;
     case TraceEventType::MvProbe:
@@ -1575,6 +1612,29 @@ class TraceRecorder
         ev.type = TraceEventType::Present;
         ev.timestampUs = timestampUs;
         ev.present = present;
+        writeLocked(ev);
+    }
+
+    void recordPresentEx(uint64_t timestampUs, uint32_t frameId, uint32_t width, uint32_t height, bool hostFgActive,
+                         bool hasDepth, float fgPhaseT, bool fgIsGenerated, uint32_t fgSourceMode = 0u,
+                         uint32_t fgQueueDepth = 0u, bool hasUiAlpha = false)
+    {
+        if (!isEnabled())
+            return;
+        TraceEvent ev {};
+        ev.type = TraceEventType::Present;
+        ev.timestampUs = timestampUs;
+        ev.present.frameId = frameId;
+        ev.present.width = width;
+        ev.present.height = height;
+        ev.present.hostFgActive = hostFgActive;
+        ev.present.hasDepth = hasDepth;
+        ev.present.hasFgMeta = true;
+        ev.present.fgPhaseT = fgPhaseT;
+        ev.present.fgIsGenerated = fgIsGenerated;
+        ev.present.fgSourceMode = fgSourceMode;
+        ev.present.fgQueueDepth = fgQueueDepth;
+        ev.present.hasUiAlpha = hasUiAlpha;
         writeLocked(ev);
     }
 

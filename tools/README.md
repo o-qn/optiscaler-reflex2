@@ -37,11 +37,12 @@ reflex2_debug inspect-proj --m00 0.97428 --m11 1.73205 --m22 0 --m23 -1 --m32 0.
   --width 2560 --height 1440 --pad 32 --gun-dist 0.75
 ```
 
-### 5. Diagnose HDR HUD-diff bleed-through (`inspect-hud`)
-Simulates `shaders/hud_diff_cs.hlsl` opacity curves for SDR, HDR10 PQ, and FP16 scRGB, comparing raw 10,000-nit PQ normalization against UI-peak-normalized PQ:
+### 5. Diagnose HDR HUD-diff bleed-through & linear matting (`inspect-hud`)
+Simulates `shaders/hud_diff_cs.hlsl` opacity curves for SDR, HDR10 PQ, and FP16 scRGB, comparing raw 10,000-nit PQ normalization against UI-peak-normalized PQ. Pass `--compare-matte` to compare legacy `hud_diff_cs` (`lerp`) against linear-light premultiplied `hud_matte_linear_cs` (opacity error, trapped old-background leakage, and highlight retention):
 ```bash
 reflex2_debug inspect-hud --mode pq --ui-nits 250 --bg-nits 20
-reflex2_debug inspect-hud --mode scrgb --ui-nits 250 --bg-nits 20 --format json
+reflex2_debug inspect-hud --mode scrgb --ui-nits 250 --bg-nits 20 --bg2-nits 120 --alpha 0.5 --compare-matte
+reflex2_debug inspect-hud --mode pq --ui-nits 250 --bg-nits 20 --compare-matte --format json
 ```
 
 ### 6. Repository & configuration health check (`doctor`)
@@ -71,6 +72,13 @@ reflex2_debug diff-traces before.jsonl after.jsonl --fail-on-regression
 reflex2_debug diff-traces before.jsonl after.jsonl --format json
 ```
 
+### 10. Inspect Frame Generation queue, depth reprojection & soft-cap sawtooth (`inspect-fg`)
+Simulates 2x/3x/4x FG under variable queue depth comparing async `ePresentStart` cadence guessing against deterministic FIFO / explicit `onBeforePresentEx` tagging, plus generated-frame depth misalignment before/after `depth_reproject_cs` and real-vs-generated soft-cap sawtooth before/after unified `anchorCam -> targetCam` capping:
+```bash
+reflex2_debug inspect-fg --mult 3 --queue-depth 3 --yaw-dps 240 --fps 60 --fov-deg 60
+reflex2_debug inspect-fg --mult 4 --queue-depth 4 --format json
+```
+
 ## JSONL Trace Format (`include/reflex2/trace_log.h`)
 
 Each line is a compact JSON object with `"t"` (event type) and `"ts"` (microseconds):
@@ -80,4 +88,5 @@ Each line is a compact JSON object with `"t"` (event type) and `"ts"` (microseco
 - `"camera"`: `{"t":"camera","ts":...,"fid":...,"pos":[...],"right":[...],"up":[...],"fwd":[...],"near":...,"far":...,"fovY":...,"aspect":...,"depthInv":...,"v2c":[...16...]}`
 - `"present_start"` / `"present"`: `{"t":"present","ts":...,"fid":...,"w":...,"h":...,"fg":...,"depth":...}`
   - Optional Phase 2 telemetry fields on `"present"` (omitted when unset; Phase 1 traces remain 100% compatible): `"latchMode"` (`0`/`1`/`2`), `"preWarpDoneUs"`, `"cpuLatchUs"`, `"gpuDoneUs"`, `"transLeadM"`, `"borderUncovPct"`
+  - Optional Phase 3 FG metadata fields on `"present"` (omitted when unset; Phase 1 & 2 traces remain 100% compatible): `"fgPhaseT"` (`[0, 1]`), `"fgGen"` (`bool`), `"fgSrc"` (`0=auto, 1=explicit, 2=dlssg-queue`), `"fgQ"` (queue depth), `"uiAlpha"` (`bool`)
 - `"mv_probe"`: 8x8 motion-vector probe samples
