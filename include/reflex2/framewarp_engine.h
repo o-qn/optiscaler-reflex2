@@ -4,6 +4,7 @@
 #include "reflex2/draw_ahead.h"
 #include "reflex2/engine_policy.h"
 #include "reflex2/fg_cadence.h"
+#include "reflex2/late_latch.h"
 #include "reflex2/latewarp_ngx.h"
 #include "reflex2/mv_camera.h"
 #include "reflex2/raw_input.h"
@@ -11,9 +12,12 @@
 #include "reflex2/types.h"
 
 #include <atomic>
+#include <condition_variable>
 #include <cstdint>
+#include <deque>
 #include <mutex>
 #include <string>
+#include <thread>
 #include <vector>
 
 #ifdef _WIN32
@@ -117,6 +121,7 @@ class FrameWarpEngine
     struct FrameSlot
     {
         ID3D12CommandAllocator* alloc = nullptr;
+        ID3D12CommandAllocator* allocWarp = nullptr;
         ID3D12Resource* matrixBuf = nullptr;
         uint8_t* matrixMap = nullptr;
         ID3D12Resource* temporalMatrixBuf = nullptr;
@@ -141,6 +146,10 @@ class FrameWarpEngine
         uint32_t timestampBaseIndex = 0;
         uint64_t timestampFreqHz = 0;
         bool timestampPending = false;
+        std::atomic<LateLatchSlotState> latchState { LateLatchSlotState::Idle };
+        std::atomic<uint64_t> cpuLatchUs { 0 };
+        std::atomic<uint64_t> effectiveUsedUs { 0 };
+        uint64_t latchSeq = 0;
         uint64_t fenceValue = 0;
     };
 
@@ -243,6 +252,11 @@ class FrameWarpEngine
     bool isSnapshotSlotInFlight(uint64_t slotFenceValue) const;
     void markDeviceLost(const char* message);
     void completePendingLatencySample(bool waitedOnPreviousFence);
+    void drainLateLatchWorkerAndFences();
+    bool ensureLateLatchWorker();
+    void stopLateLatchWorker();
+    void lateLatchThreadLoop();
+    void enqueueLateLatchJob(const LateLatchJob& job);
     void logFgWarpScaleIfChanged(uint64_t nowUs, float warpScale, float trustScale, float capScale, float ageScale,
                                  float effMult);
     bool dispatchDepthExtractPass(uint32_t presentSlotIdx, int depthSlot, bool depthFromUpscaler);
@@ -418,12 +432,28 @@ class FrameWarpEngine
     ID3D12Device* device_ = nullptr;
     FrameSlot slots_[kPresentSlots] {};
     ID3D12GraphicsCommandList* cmdList_ = nullptr;
+    ID3D12GraphicsCommandList* cmdListWarp_ = nullptr;
     ID3D12Fence* fence_ = nullptr;
     void* fenceEvent_ = nullptr;
     std::atomic<uint64_t> fenceValue_ { 0 };
+    ID3D12Fence* preWarpDoneFence_ = nullptr;
+    void* preWarpDoneEvent_ = nullptr;
+    ID3D12Fence* cpuLatchReadyFence_ = nullptr;
+    uint64_t nextLatchSeq_ = 0;
+    std::mutex latchQueueMutex_;
+    std::condition_variable latchQueueCv_;
+    std::deque<LateLatchJob> latchQueue_;
+    std::atomic<bool> latchWorkerStop_ { false };
+    std::atomic<bool> latchWorkerActive_ { false };
+    std::atomic<bool> latchCancelPending_ { false };
+    bool latchJobInFlight_ = false;
+    std::thread latchWorkerThread_;
+    LateLatchMetrics lateLatchMetrics_ {};
+    mutable std::mutex latchMetricsMutex_;
     ID3D12QueryHeap* timestampQueryHeap_ = nullptr;
     ID3D12Resource* timestampReadback_ = nullptr;
     uint64_t* timestampMap_ = nullptr;
+    uint64_t gpuTimestampFreq_ = 0;
 
     ID3D12Resource* colourCopy_ = nullptr;
     ID3D12Resource* uiColorAlphaTex_ = nullptr;
@@ -500,14 +530,24 @@ class FrameWarpEngine
         uint64_t submitUs = 0;
         uint64_t anchorMouseUs = 0;
         uint64_t effectiveUsedUs = 0;
+        uint64_t cpuLatchUs = 0;
+        uint64_t gpuCalTick = 0;
+        uint64_t cpuCalTick = 0;
+        uint64_t cpuFreqHz = 0;
         uint32_t timestampSlot = 0;
         uint64_t timestampFreqHz = 0;
+        bool hasClockCal = false;
         bool hasTimestamps = false;
         bool hasMotion = false;
+        bool usedLateLatch = false;
         bool valid = false;
     };
-    PendingLatencySample pendingLatSample_ {};
+    PendingLatencySample pendingLatSamples_[kPresentSlots] {};
     float gpuQueueEmaMs_ = 0.0f;
+    float frameTimeEmaMs_ = 16.67f;
+    uint64_t lastPresentTimeUs_ = 0;
+    std::atomic<bool> loggedLateLatchDegrade_ { false };
+    std::atomic<bool> loggedClockCalFail_ { false };
     std::atomic<bool> hostFgActive_ { false };
     std::atomic<bool> liveMouseActive_ { false };
     std::atomic<uint32_t> swapChainColorSpace_ { kUnspecifiedColorSpace };

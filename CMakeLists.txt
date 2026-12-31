@@ -79,6 +79,7 @@ if(REFLEX2_BUILD_TESTS)
     reflex2_add_test(test_mv_camera tests/test_mv_camera.cpp)
     reflex2_add_test(test_draw_ahead tests/test_draw_ahead.cpp)
     reflex2_add_test(test_latewarp_ngx tests/test_latewarp_ngx.cpp)
+    reflex2_add_test(test_late_latch tests/test_late_latch.cpp)
     reflex2_add_test(test_engine_policy tests/test_engine_policy.cpp)
     reflex2_add_test(test_shader_math tests/test_shader_math.cpp)
 
