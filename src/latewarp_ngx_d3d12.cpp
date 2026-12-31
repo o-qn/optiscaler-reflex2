@@ -1,5 +1,6 @@
 #include "reflex2/latewarp_ngx.h"
 
+#include <cmath>
 #include <cstdio>
 #include <cstring>
 #include <filesystem>
@@ -249,22 +250,36 @@ bool LatewarpSession::evaluate(ID3D12GraphicsCommandList* cmdList, const Latewar
     }
 
     const bool hasHudPair = (in.backbuffer != nullptr && in.uiColorAlpha != nullptr);
+    const bool hasUiAlpha = (in.usePremultiplyUiAlpha && in.uiColorAlpha != nullptr) || hasHudPair;
+    const bool usePremulUi = (in.usePremultiplyUiAlpha && in.uiColorAlpha != nullptr);
+    const uint32_t mvW = in.motionVectors ? (in.mvWidth ? in.mvWidth : in.width) : 0u;
+    const uint32_t mvH = in.motionVectors ? (in.mvHeight ? in.mvHeight : in.height) : 0u;
+
     callbacks_.setResource(callbacks_.userContext, params_, "Latewarp.Backbuffer",
                            hasHudPair ? in.backbuffer : nullptr);
     callbacks_.setResource(callbacks_.userContext, params_, "Latewarp.HudlessColor", in.colour);
     callbacks_.setResource(callbacks_.userContext, params_, "Latewarp.UIColorAlpha",
-                           hasHudPair ? in.uiColorAlpha : nullptr);
+                           hasUiAlpha ? in.uiColorAlpha : nullptr);
     callbacks_.setResource(callbacks_.userContext, params_, "Depth", in.depth);
-    callbacks_.setResource(callbacks_.userContext, params_, "MotionVectors", nullptr);
+    callbacks_.setResource(callbacks_.userContext, params_, "MotionVectors", in.motionVectors);
     callbacks_.setResource(callbacks_.userContext, params_, "Latewarp.NoWarpMask", in.noWarpMask);
     callbacks_.setResource(callbacks_.userContext, params_, "Output", in.output);
 
     setSubrect("Latewarp.HudlessColor", in.width, in.height);
     setSubrect("Latewarp.Depth", in.depthWidth ? in.depthWidth : in.width, in.depthHeight ? in.depthHeight : in.height);
+    setSubrect("Latewarp.MotionVectors", mvW, mvH);
     setSubrect("Latewarp.Output", in.width, in.height);
     setSubrect("Latewarp.Backbuffer", hasHudPair ? in.width : 0u, hasHudPair ? in.height : 0u);
-    setSubrect("Latewarp.UIColorAlpha", hasHudPair ? in.width : 0u, hasHudPair ? in.height : 0u);
+    setSubrect("Latewarp.UIColorAlpha", hasUiAlpha ? in.width : 0u, hasUiAlpha ? in.height : 0u);
     setSubrect("Latewarp.NoWarpMask", in.noWarpMask ? in.maskWidth : 0u, in.noWarpMask ? in.maskHeight : 0u);
+
+    if (callbacks_.setFloat)
+    {
+        const float safeScaleX = (in.motionVectors && std::isfinite(in.mvScaleX)) ? in.mvScaleX : 0.0f;
+        const float safeScaleY = (in.motionVectors && std::isfinite(in.mvScaleY)) ? in.mvScaleY : 0.0f;
+        callbacks_.setFloat(callbacks_.userContext, params_, "MV.Scale.X", safeScaleX);
+        callbacks_.setFloat(callbacks_.userContext, params_, "MV.Scale.Y", safeScaleY);
+    }
 
     callbacks_.setVoidPtr(callbacks_.userContext, params_, "Latewarp.MatrixBuffer",
                           static_cast<void*>(in.matrixBuffer));
@@ -282,10 +297,11 @@ bool LatewarpSession::evaluate(ID3D12GraphicsCommandList* cmdList, const Latewar
                           static_cast<void*>(mats_[3]));
 
     callbacks_.setUInt(callbacks_.userContext, params_, "Latewarp.DepthInverted", in.depthInverted ? 1u : 0u);
-    callbacks_.setUInt(callbacks_.userContext, params_, "Latewarp.EvalFlags", 0u);
-    callbacks_.setUInt(callbacks_.userContext, params_, "Latewarp.UsePremultiplyUIAlpha", 0u);
+    callbacks_.setUInt(callbacks_.userContext, params_, "Latewarp.EvalFlags", in.evalFlags);
+    callbacks_.setUInt(callbacks_.userContext, params_, "Latewarp.UsePremultiplyUIAlpha", usePremulUi ? 1u : 0u);
     callbacks_.setUInt(callbacks_.userContext, params_, "Latewarp.IsRenderedFrame", in.isRenderedFrame ? 1u : 0u);
-    callbacks_.setUInt(callbacks_.userContext, params_, "Latewarp.FrameID", ++frameId_);
+    const uint32_t outFrameId = (in.explicitFrameId != 0u) ? in.explicitFrameId : ++frameId_;
+    callbacks_.setUInt(callbacks_.userContext, params_, "Latewarp.FrameID", outFrameId);
 
     const uint32_t evalRes = callbacks_.evaluateFeature(callbacks_.userContext, cmdList, feature_, params_);
     if (!checkResult(evalRes, "evaluate Latewarp feature"))
