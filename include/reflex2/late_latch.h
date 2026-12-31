@@ -296,6 +296,7 @@ struct LateLatchJob
 
     float orbitMeters = 0.0f;
     float orbitLateralMeters = 0.0f;
+    float translationLeadOffset[3] {};
     float latencyReduction = 1.0f;
     float maxAngleDeg = 20.0f;
     bool fovScaledMaxAngle = false;
@@ -441,8 +442,13 @@ inline bool recomputeLateLatchMatrix(const LateLatchJob& job, const MouseDeltaRi
 
     const Vec3 orbitEyeOffset = math::computeOrbitEyeOffset(job.sourceCam.fwd, newFwd, job.orbitMeters,
                                                             job.sourceCam.right, newRight, job.orbitLateralMeters);
-    const Mat4 targetW2V = math::buildWorldToView(orbitEyeOffset, newRight, newUp, newFwd,
-                                                  math::isRightHandedViewToClip(job.sourceCam.viewToClip));
+    Mat4 targetW2V = math::buildWorldToView(orbitEyeOffset, newRight, newUp, newFwd,
+                                            math::isRightHandedViewToClip(job.sourceCam.viewToClip));
+    if (job.translationLeadOffset[0] != 0.0f || job.translationLeadOffset[1] != 0.0f ||
+        job.translationLeadOffset[2] != 0.0f)
+    {
+        math::applyTranslationLeadToWorldToView(targetW2V, job.translationLeadOffset);
+    }
     Mat4 targetProj = math::applyProjectionZoom(job.sourceCam.viewToClip, job.overscanZoomIn, job.debugZoomOut);
     if (job.mirrorPadActive)
     {

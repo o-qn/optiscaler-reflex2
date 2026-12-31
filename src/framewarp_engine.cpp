@@ -190,6 +190,8 @@ void FrameWarpEngine::shutdown()
     deviceLost_.store(false, std::memory_order_release);
     prevBackbufferFrameId_ = 0;
     hasPrevBackbufferFrameId_ = false;
+    prevBorderCam_ = CameraConstants {};
+    hasPrevBorderCam_ = false;
     prevTemporalUniversal_ = false;
     liveMouseActive_.store(false, std::memory_order_release);
     hostFgActive_.store(false, std::memory_order_release);
@@ -236,6 +238,7 @@ void FrameWarpEngine::onSwapChainResize()
     retireResource(temporalHudConf_[0], 0u);
     retireResource(temporalHudConf_[1], 0u);
     retireResource(edgeBlurTex_, 0u);
+    retireDepthPyramidTextures();
     retireMirrorPadTextures();
     retireResource(outputTex_, 0u);
 
@@ -263,6 +266,8 @@ void FrameWarpEngine::onSwapChainResize()
     temporalHudPing_ = 0;
     prevBackbufferFrameId_ = 0;
     hasPrevBackbufferFrameId_ = false;
+    prevBorderCam_ = CameraConstants {};
+    hasPrevBorderCam_ = false;
     temporalHud_.reset();
     edgeBlurW_ = 0;
     edgeBlurH_ = 0;
@@ -1182,6 +1187,8 @@ void FrameWarpEngine::completePendingLatencySample(bool waitedOnPreviousFence)
 
         const uint64_t elapsedUs = (afterWaitUs > s.submitUs) ? (afterWaitUs - s.submitUs) : 0ull;
         uint64_t gpuDoneUs = afterWaitUs;
+        uint64_t tracePreWarpDoneUs = 0ull;
+        uint64_t traceCpuLatchUs = s.cpuLatchUs;
         bool usedCalibratedTimestamps = false;
 
         if (s.hasTimestamps && timestampMap_ && s.timestampSlot < kPresentSlots)
@@ -1210,6 +1217,8 @@ void FrameWarpEngine::completePendingLatencySample(bool waitedOnPreviousFence)
                         const uint64_t cpuLatchUs =
                             s.usedLateLatch ? slots_[s.timestampSlot].cpuLatchUs.load(std::memory_order_acquire)
                                             : s.cpuLatchUs;
+                        tracePreWarpDoneUs = preUs;
+                        traceCpuLatchUs = cpuLatchUs;
                         const LateLatchTelemetry tel =
                             computeLateLatchTelemetry(s.submitUs, preUs, cpuLatchUs, doneUs, s.anchorMouseUs);
                         const float qWaitMs =
@@ -1273,6 +1282,29 @@ void FrameWarpEngine::completePendingLatencySample(bool waitedOnPreviousFence)
             turnLatencyEmaMs_ = (turnLatencyEmaMs_ <= 0.0f) ? warpMs : (turnLatencyEmaMs_ * 0.88f + warpMs * 0.12f);
             presentStatus_.nativeTurnLatencyMs = nativeLatencyEmaMs_;
             presentStatus_.turnLatencyMs = turnLatencyEmaMs_;
+        }
+        if (TraceRecorder* tr = traceRecorder_.load(std::memory_order_acquire); tr && tr->isEnabled())
+        {
+            if (s.usedLateLatch && traceCpuLatchUs == s.cpuLatchUs && s.timestampSlot < kPresentSlots)
+            {
+                const uint64_t latchedCpu = slots_[s.timestampSlot].cpuLatchUs.load(std::memory_order_acquire);
+                if (latchedCpu > 0ull)
+                    traceCpuLatchUs = latchedCpu;
+            }
+            TracePresentEvent ev {};
+            ev.frameId = s.frameId;
+            ev.width = s.width;
+            ev.height = s.height;
+            ev.hostFgActive = s.hostFgActive;
+            ev.hasDepth = s.hasDepth;
+            ev.hasLatchTelemetry = true;
+            ev.lateLatchMode = s.lateLatchMode;
+            ev.preWarpDoneUs = tracePreWarpDoneUs;
+            ev.cpuLatchUs = traceCpuLatchUs;
+            ev.gpuDoneUs = gpuDoneUs;
+            ev.translationLeadMeters = s.translationLeadMeters;
+            ev.borderUncoveredPct = s.borderUncoveredPct;
+            tr->recordPresentWithTelemetry(s.submitUs, ev);
         }
         s.valid = false;
     }
@@ -2104,12 +2136,35 @@ bool FrameWarpEngine::onBeforePresent(ID3D12CommandQueue* queue, ID3D12Resource*
     (void) streamlineDepthFresh;
 
     presentStatus_.hasDepth = (depthTex != nullptr);
-    if (TraceRecorder* tr = traceRecorder_.load(std::memory_order_acquire); tr && tr->isEnabled())
+    TraceRecorder* activeTrace = traceRecorder_.load(std::memory_order_acquire);
+    const bool traceEnabled = (activeTrace != nullptr && activeTrace->isEnabled());
+    const D3D12_RESOURCE_DESC traceBbDesc = traceEnabled ? backbuffer->GetDesc() : D3D12_RESOURCE_DESC {};
+    struct PresentTraceGuard
     {
-        const D3D12_RESOURCE_DESC traceBbDesc = backbuffer->GetDesc();
-        tr->recordPresent(presentNowUs, targetFrameId, static_cast<uint32_t>(traceBbDesc.Width), traceBbDesc.Height,
-                          hostFgActive, depthTex != nullptr);
-    }
+        TraceRecorder* tr = nullptr;
+        uint64_t presentNowUs = 0;
+        uint32_t frameId = 0;
+        uint32_t width = 0;
+        uint32_t height = 0;
+        bool hostFgActive = false;
+        bool hasDepth = false;
+        bool committed = false;
+        ~PresentTraceGuard()
+        {
+            if (tr && !committed)
+                tr->recordPresent(presentNowUs, frameId, width, height, hostFgActive, hasDepth);
+        }
+    };
+    PresentTraceGuard presentTraceGuard {
+        traceEnabled ? activeTrace : nullptr,
+        presentNowUs,
+        targetFrameId,
+        traceEnabled ? static_cast<uint32_t>(traceBbDesc.Width) : 0u,
+        traceEnabled ? traceBbDesc.Height : 0u,
+        hostFgActive,
+        depthTex != nullptr,
+        false,
+    };
 #ifdef _WIN32
     if (presentConfig_.pauseOnVisibleCursor)
     {
@@ -2552,6 +2607,18 @@ bool FrameWarpEngine::onBeforePresent(ID3D12CommandQueue* queue, ID3D12Resource*
                                     targetCam.right, nextOrbitPivot.lateralMeters);
     Mat4 centeredTargetW2V = math::buildWorldToView(initialOrbitEyeOffset, targetCam.right, targetCam.up, targetCam.fwd,
                                                     math::isRightHandedViewToClip(targetCam.viewToClip));
+    float transLeadOffset[3] {};
+    float transLeadMeters = 0.0f;
+    const bool hasTransLead =
+        (presentConfig_.translationLeadScale > 0.0f && !useUniversalPath &&
+         cameraTracker_.computeTranslationLeadOffset(std::max(0.0f, presentStatus_.lastAnchorAgeMs * 0.001f),
+                                                     presentConfig_, transLeadOffset));
+    if (hasTransLead)
+    {
+        math::applyTranslationLeadToWorldToView(centeredTargetW2V, transLeadOffset);
+        transLeadMeters = std::sqrt(transLeadOffset[0] * transLeadOffset[0] + transLeadOffset[1] * transLeadOffset[1] +
+                                    transLeadOffset[2] * transLeadOffset[2]);
+    }
     Mat4 targetProj =
         math::applyProjectionZoom(targetCam.viewToClip, presentConfig_.overscanZoomIn, presentConfig_.debugZoomOut);
     Mat4 renderedProjForWarp = sourceCam.viewToClip;
@@ -2682,9 +2749,7 @@ bool FrameWarpEngine::onBeforePresent(ID3D12CommandQueue* queue, ID3D12Resource*
     if (transitionLiveDepth)
         d3d12::pushTransition(cmdList_, depthTex, depthOrigState, D3D12_RESOURCE_STATE_NON_PIXEL_SHADER_RESOURCE);
 
-    // Extract plane 0 (depth) from packed depth-stencil snapshots into clean R32_FLOAT.
-    const bool didDepthExtract = dispatchDepthExtractPass(presentSlotIdx, depthSlot, depthFromUpscaler);
-
+    // Extract plane 0 (depth) and build quarter-res min/max pyramid (+ optional fused gun mask).
     const bool depthInverted =
         d3d12::resolveDepthInverted(sourceCam.depthInverted, presentConfig_.depthInvertedOverride);
 
@@ -2696,7 +2761,48 @@ bool FrameWarpEngine::onBeforePresent(ID3D12CommandQueue* queue, ID3D12Resource*
         colorSpace, targetFrameId, snapSlot, hostFgActive, fgPhase, colourForWarp, nextUiMaskInSrvState,
         usedHudlessSlot, liveHudlessRef, liveHudlessState, liveHudlessMatches, liveHudlessLifecycle);
 
-    // NoWarpMask: temporal static-HUD lock (unioned with optional gun mask) or standalone gun mask.
+    const bool steady1xForMask = !hostFgActive && !fgPhase.isGenerated && fgPhase.multiplier == 1u && fgPhase.isSteady;
+    const bool willRunAutoStaticHud = presentConfig_.autoStaticHud && !useHudPairThisFrame && steady1xForMask &&
+                                      temporalHudUpdatePso_ && temporalHudUpdateRootSig_ && temporalHudMaskPso_ &&
+                                      temporalHudMaskRootSig_ && auxHeap_ && slot.temporalMatrixBuf &&
+                                      slot.temporalMatrixMap;
+    const bool wantFusedGunMask = !willRunAutoStaticHud && !hostFgActive && !fgPhase.isGenerated &&
+                                  fgPhase.multiplier == 1u && depthMatchesFrame &&
+                                  presentConfig_.gunMaskDistanceMeters > 0.01f &&
+                                  (depthSrvFmt == static_cast<uint32_t>(DXGI_FORMAT_R32_FLOAT) ||
+                                   depthSrvFmt == static_cast<uint32_t>(DXGI_FORMAT_R16_UNORM));
+
+    bool didDepthExtract = false;
+    bool depthPyramidReady = false;
+    bool fusedGunMaskReady = false;
+    const bool isPackedDepthExtract = (depthSlot >= 0 && depthSnapshotAt(depthSlot, depthFromUpscaler).needsExtract &&
+                                       !depthSnapshotAt(depthSlot, depthFromUpscaler).extracted);
+    if (isPackedDepthExtract)
+    {
+        const DepthSnapshot& d = depthSnapshotAt(depthSlot, depthFromUpscaler);
+        if (dispatchDepthPrepPass(presentSlotIdx, d.rawTex, d.rawSrvFormat, d.width, d.height, d.depthW, d.depthH, true,
+                                  d.tex, sourceCam, depthInverted, wantFusedGunMask, depthPyramidReady,
+                                  fusedGunMaskReady))
+        {
+            didDepthExtract = true;
+        }
+        else
+        {
+            didDepthExtract = dispatchDepthExtractPass(presentSlotIdx, depthSlot, depthFromUpscaler);
+        }
+    }
+    else if (presentConfig_.thirdPersonCharMask && charMaskQresPso_ && charMaskQresRootSig_ && !hostFgActive &&
+             !fgPhase.isGenerated && fgPhase.multiplier == 1u && depthMatchesFrame && depthTex && depthTexW > 0u &&
+             depthTexH > 0u &&
+             (depthSrvFmt == static_cast<uint32_t>(DXGI_FORMAT_R32_FLOAT) ||
+              depthSrvFmt == static_cast<uint32_t>(DXGI_FORMAT_R16_UNORM)))
+    {
+        dispatchDepthPrepPass(presentSlotIdx, depthTex, depthSrvFmt, depthTexW, depthTexH, depthSubW, depthSubH, false,
+                              nullptr, sourceCam, depthInverted, wantFusedGunMask, depthPyramidReady,
+                              fusedGunMaskReady);
+    }
+
+    // NoWarpMask: temporal static-HUD lock (unioned with optional gun mask), fused gun mask, or standalone gun mask.
     ID3D12Resource* noWarpMaskForEval = nullptr;
     uint32_t maskW = 0;
     uint32_t maskH = 0;
@@ -2705,14 +2811,14 @@ bool FrameWarpEngine::onBeforePresent(ID3D12CommandQueue* queue, ID3D12Resource*
     dispatchNoWarpMaskPass(presentSlotIdx, width, height, static_cast<uint32_t>(bbDesc.Format),
                            static_cast<uint32_t>(bbComparableFmt), colorSpace, targetFrameId, depthTex, depthSrvFmt,
                            depthTexW, depthTexH, depthW, depthH, depthMatchesFrame, depthInverted, useUniversalPath,
-                           hostFgActive, useHudPairThisFrame, fgPhase, sourceCam, noWarpMaskForEval, maskW, maskH,
-                           updatePrevBackbuffer, nextTemporalPing);
+                           hostFgActive, useHudPairThisFrame, fgPhase, sourceCam, fusedGunMaskReady, noWarpMaskForEval,
+                           maskW, maskH, updatePrevBackbuffer, nextTemporalPing);
 
-    // Third-person character protection mask (depth silhouette + optional MV residual).
+    // Third-person character protection mask (quarter-res pyramid when available, else fallback shader).
     int usedCharMvSlot = -1;
     dispatchCharacterMaskPass(presentSlotIdx, targetFrameId, depthTex, depthSrvFmt, depthTexW, depthTexH, depthW,
-                              depthH, depthMatchesFrame, mvSlot, useUniversalPath, hostFgActive, fgPhase, sourceCam,
-                              noWarpMaskForEval, maskW, maskH, usedCharMvSlot);
+                              depthH, depthMatchesFrame, depthPyramidReady, mvSlot, useUniversalPath, hostFgActive,
+                              fgPhase, sourceCam, noWarpMaskForEval, maskW, maskH, usedCharMvSlot);
 
     // Lightweight 8x8 motion-vector camera probe in Universal mode.
     const bool submitMvProbe =
@@ -2745,9 +2851,11 @@ bool FrameWarpEngine::onBeforePresent(ID3D12CommandQueue* queue, ID3D12Resource*
         const Vec3 freshOrbitOffset =
             math::computeOrbitEyeOffset(sourceCam.fwd, freshTargetCam.fwd, nextOrbitPivot.orbitMeters, sourceCam.right,
                                         freshTargetCam.right, nextOrbitPivot.lateralMeters);
-        const Mat4 freshW2V =
+        Mat4 freshW2V =
             math::buildWorldToView(freshOrbitOffset, freshTargetCam.right, freshTargetCam.up, freshTargetCam.fwd,
                                    math::isRightHandedViewToClip(freshTargetCam.viewToClip));
+        if (hasTransLead)
+            math::applyTranslationLeadToWorldToView(freshW2V, transLeadOffset);
         Mat4 freshRenderedProj = sourceCam.viewToClip;
         Mat4 freshTargetProj = math::applyProjectionZoom(freshTargetCam.viewToClip, presentConfig_.overscanZoomIn,
                                                          presentConfig_.debugZoomOut);
@@ -2817,6 +2925,8 @@ bool FrameWarpEngine::onBeforePresent(ID3D12CommandQueue* queue, ID3D12Resource*
         latchJob.mirrorPadActive = useMirrorPad;
         latchJob.orbitMeters = nextOrbitPivot.orbitMeters;
         latchJob.orbitLateralMeters = nextOrbitPivot.lateralMeters;
+        if (hasTransLead)
+            std::memcpy(latchJob.translationLeadOffset, transLeadOffset, sizeof(transLeadOffset));
         latchJob.latencyReduction = postEffectiveCfg.latencyReduction;
         latchJob.maxAngleDeg = postEffectiveCfg.maxAngleDeg;
         latchJob.fovScaledMaxAngle = postEffectiveCfg.fovScaledMaxAngle;
@@ -2872,6 +2982,9 @@ bool FrameWarpEngine::onBeforePresent(ID3D12CommandQueue* queue, ID3D12Resource*
         }
     };
 
+    CameraConstants borderTargetCam = targetCam;
+    borderTargetCam.viewToClip = targetProj;
+
     const auto recordStage2OutputAndClose = [&](bool evalOkLocal, bool& outResolvedTs) -> bool
     {
         presentStatus_.lastNgxResult = latewarp_.lastResult();
@@ -2881,6 +2994,14 @@ bool FrameWarpEngine::onBeforePresent(ID3D12CommandQueue* queue, ID3D12Resource*
         d3d12::BarrierBatch<8> postCopyBarriers;
         if (evalOkLocal)
         {
+            const bool temporalBorderHasPrev = hasPrevBorderCam_ && hasPrevBackbufferFrameId_ &&
+                                               prevBackbuffer_ != nullptr && !useHudPairThisFrame && steady1xForMask &&
+                                               targetFrameId >= prevBackbufferFrameId_ &&
+                                               (targetFrameId - prevBackbufferFrameId_) <=
+                                                   (useUniversalPath ? 1u : TemporalHudTracker::kMaxFrameGap) &&
+                                               (useUniversalPath == prevTemporalUniversal_);
+            const bool allowTemporalBorder = (activeLatchMode != LateLatchMode::QueueWait) && !useHudPairThisFrame;
+
             if (useMirrorPad)
             {
                 d3d12::BarrierBatch<4> preCopyBarriers;
@@ -2916,6 +3037,15 @@ bool FrameWarpEngine::onBeforePresent(ID3D12CommandQueue* queue, ID3D12Resource*
                 presentStatus_.edgeBlurActive = false;
                 presentStatus_.mirrorEdgePadActive = true;
             }
+            else if (allowTemporalBorder &&
+                     dispatchTemporalBorderPass(
+                         presentSlotIdx, backbuffer, width, height, static_cast<uint32_t>(bbDesc.Format),
+                         static_cast<uint32_t>(bbComparableFmt), depthInverted, sourceCam, borderTargetCam,
+                         temporalBorderHasPrev ? &prevBorderCam_ : nullptr, temporalBorderHasPrev, false,
+                         noWarpMaskForEval, maskW, maskH, depthTex, depthSrvFmt, nextUiMaskInSrvState))
+            {
+                presentStatus_.edgeBlurActive = true;
+            }
             else if (dispatchEdgeBlurPass(presentSlotIdx, backbuffer, width, height,
                                           static_cast<uint32_t>(bbDesc.Format), static_cast<uint32_t>(bbComparableFmt),
                                           depthInverted, useHudPairThisFrame, nextUiMaskInSrvState, noWarpMaskForEval,
@@ -2944,6 +3074,11 @@ bool FrameWarpEngine::onBeforePresent(ID3D12CommandQueue* queue, ID3D12Resource*
             postCopyBarriers.transition(cmdList_, backbuffer, D3D12_RESOURCE_STATE_COPY_SOURCE,
                                         D3D12_RESOURCE_STATE_PRESENT);
         }
+
+        // Restore live depth after temporal_border_cs finishes reading t3.
+        if (transitionLiveDepth)
+            postCopyBarriers.transition(cmdList_, depthTex, D3D12_RESOURCE_STATE_NON_PIXEL_SHADER_RESOURCE,
+                                        depthOrigState);
 
         outResolvedTs = canQueryTimestamps && wroteStartTimestamp && evalOkLocal;
         if (outResolvedTs)
@@ -3039,9 +3174,6 @@ bool FrameWarpEngine::onBeforePresent(ID3D12CommandQueue* queue, ID3D12Resource*
             }
             evalOk = latewarp_.evaluate(cmdList_, inputs);
             presentStatus_.hudlessActive = useHudPairThisFrame;
-            if (transitionLiveDepth)
-                d3d12::pushTransition(cmdList_, depthTex, D3D12_RESOURCE_STATE_NON_PIXEL_SHADER_RESOURCE,
-                                      depthOrigState);
             stage2Closed = recordStage2OutputAndClose(evalOk, resolvedTimestamps);
         }
         if (!stage2Closed)
@@ -3057,6 +3189,12 @@ bool FrameWarpEngine::onBeforePresent(ID3D12CommandQueue* queue, ID3D12Resource*
             temporalHudPing_ = nextTemporalPing;
             prevBackbufferFrameId_ = targetFrameId;
             hasPrevBackbufferFrameId_ = true;
+            prevBorderCam_ = sourceCam;
+            hasPrevBorderCam_ = true;
+        }
+        else
+        {
+            hasPrevBorderCam_ = false;
         }
 
         const uint64_t latchSeq = ++nextLatchSeq_;
@@ -3175,6 +3313,9 @@ bool FrameWarpEngine::onBeforePresent(ID3D12CommandQueue* queue, ID3D12Resource*
                 std::memcpy(slot.matrixMap, freshMat, sizeof(freshMat));
                 yawDeltaDeg = fYaw;
                 pitchDeltaDeg = fPitch;
+                math::rotateCameraBasis(latchJob.sourceCam.right, latchJob.sourceCam.up, latchJob.sourceCam.fwd,
+                                        math::degToRad(fYaw), math::degToRad(fPitch), borderTargetCam.right,
+                                        borderTargetCam.up, borderTargetCam.fwd);
                 reversalScaleEma_ = fRev;
                 finalEndUs = (wakeUs > latchJob.totalBackUs) ? (wakeUs - latchJob.totalBackUs) : wakeUs;
                 if (haveAnchorMouse && finalEndUs < floorUs)
@@ -3216,9 +3357,6 @@ bool FrameWarpEngine::onBeforePresent(ID3D12CommandQueue* queue, ID3D12Resource*
             }
             evalOk = latewarp_.evaluate(cmdList_, inputs);
             presentStatus_.hudlessActive = useHudPairThisFrame;
-            if (transitionLiveDepth)
-                d3d12::pushTransition(cmdList_, depthTex, D3D12_RESOURCE_STATE_NON_PIXEL_SHADER_RESOURCE,
-                                      depthOrigState);
             stage2Closed = recordStage2OutputAndClose(evalOk, resolvedTimestamps);
         }
         if (!stage2Closed)
@@ -3234,6 +3372,12 @@ bool FrameWarpEngine::onBeforePresent(ID3D12CommandQueue* queue, ID3D12Resource*
             temporalHudPing_ = nextTemporalPing;
             prevBackbufferFrameId_ = targetFrameId;
             hasPrevBackbufferFrameId_ = true;
+            prevBorderCam_ = sourceCam;
+            hasPrevBorderCam_ = true;
+        }
+        else
+        {
+            hasPrevBorderCam_ = false;
         }
 
         ID3D12CommandList* warpLists[] = { cmdListWarp_ };
@@ -3261,8 +3405,6 @@ bool FrameWarpEngine::onBeforePresent(ID3D12CommandQueue* queue, ID3D12Resource*
 
         evalOk = latewarp_.evaluate(cmdList_, inputs);
         presentStatus_.hudlessActive = useHudPairThisFrame;
-        if (transitionLiveDepth)
-            d3d12::pushTransition(cmdList_, depthTex, D3D12_RESOURCE_STATE_NON_PIXEL_SHADER_RESOURCE, depthOrigState);
 
         if (!recordStage2OutputAndClose(evalOk, resolvedTimestamps))
         {
@@ -3277,6 +3419,12 @@ bool FrameWarpEngine::onBeforePresent(ID3D12CommandQueue* queue, ID3D12Resource*
             temporalHudPing_ = nextTemporalPing;
             prevBackbufferFrameId_ = targetFrameId;
             hasPrevBackbufferFrameId_ = true;
+            prevBorderCam_ = sourceCam;
+            hasPrevBorderCam_ = true;
+        }
+        else
+        {
+            hasPrevBorderCam_ = false;
         }
 
         ID3D12CommandList* lists[] = { cmdList_ };
@@ -3317,6 +3465,22 @@ bool FrameWarpEngine::onBeforePresent(ID3D12CommandQueue* queue, ID3D12Resource*
         slot.timestampFreqHz = timestampFreqHz;
         slot.timestampPending = true;
     }
+    float borderUncoveredPct = 0.0f;
+    if (width > 0u && height > 0u && std::isfinite(sourceCam.fovYRad) && sourceCam.fovYRad > 0.05f &&
+        sourceCam.fovYRad < 3.0f && std::isfinite(yawDeltaDeg) && std::isfinite(pitchDeltaDeg))
+    {
+        const float aspect = static_cast<float>(width) / static_cast<float>(height);
+        const float tanHalfV = std::max(std::tan(sourceCam.fovYRad * 0.5f), 1e-4f);
+        const float tanHalfH = std::max(tanHalfV * aspect, 1e-4f);
+        const float rawFx = std::tan(std::min(std::fabs(math::degToRad(yawDeltaDeg)), 1.45f)) / (2.0f * tanHalfH);
+        const float rawFy = std::tan(std::min(std::fabs(math::degToRad(pitchDeltaDeg)), 1.45f)) / (2.0f * tanHalfV);
+        const float padFracX = useMirrorPad ? (static_cast<float>(padPx) / static_cast<float>(width)) : 0.0f;
+        const float padFracY = useMirrorPad ? (static_cast<float>(padPx) / static_cast<float>(height)) : 0.0f;
+        const float fx = std::clamp(rawFx - padFracX, 0.0f, 1.0f);
+        const float fy = std::clamp(rawFy - padFracY, 0.0f, 1.0f);
+        borderUncoveredPct = std::clamp((1.0f - (1.0f - fx) * (1.0f - fy)) * 100.0f, 0.0f, 100.0f);
+    }
+
     PendingLatencySample& ls = pendingLatSamples_[presentSlotIdx];
     ls.fenceValue = slot.fenceValue;
     ls.submitUs = submitDoneUs;
@@ -3326,13 +3490,22 @@ bool FrameWarpEngine::onBeforePresent(ID3D12CommandQueue* queue, ID3D12Resource*
     ls.gpuCalTick = gpuCalTick;
     ls.cpuCalTick = cpuCalTick;
     ls.cpuFreqHz = cpuFreqHz;
+    ls.frameId = targetFrameId;
+    ls.width = width;
+    ls.height = height;
     ls.timestampSlot = presentSlotIdx;
     ls.timestampFreqHz = resolvedTimestamps ? timestampFreqHz : 0ull;
+    ls.lateLatchMode = static_cast<uint8_t>(activeLatchMode);
+    ls.translationLeadMeters = transLeadMeters;
+    ls.borderUncoveredPct = borderUncoveredPct;
+    ls.hostFgActive = hostFgActive;
+    ls.hasDepth = (depthTex != nullptr);
     ls.hasClockCal = hasClockCal;
     ls.hasTimestamps = resolvedTimestamps;
     ls.hasMotion = haveAnchorMouse && (anchorDx != 0 || anchorDy != 0);
     ls.usedLateLatch = usedLateLatch;
     ls.valid = true;
+    presentTraceGuard.committed = true;
 
     presentStatus_.pausedReason = WarpPauseReason::None;
     presentStatus_.warpedThisFrame = true;

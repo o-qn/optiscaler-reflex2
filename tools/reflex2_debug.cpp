@@ -2643,7 +2643,7 @@ int cmdDoctor(int argc, char** argv)
     }
     else
     {
-        const std::array<std::pair<const char*, const char*>, 12> shaders = { {
+        const std::array<std::pair<const char*, const char*>, 15> shaders = { {
             { "hud_diff_cs", "kHudDiffCsBytecode" },
             { "gun_mask_cs", "kGunMaskCsBytecode" },
             { "fg_apart_cs", "kFgApartCsBytecode" },
@@ -2656,6 +2656,9 @@ int cmdDoctor(int argc, char** argv)
             { "mirror_pad_rgba_cs", "kMirrorPadRgbaCsBytecode" },
             { "mirror_pad_r_cs", "kMirrorPadRCsBytecode" },
             { "character_mask_cs", "kCharacterMaskCsBytecode" },
+            { "depth_prep_cs", "kDepthPrepCsBytecode" },
+            { "character_mask_qres_cs", "kCharacterMaskQresCsBytecode" },
+            { "temporal_border_cs", "kTemporalBorderCsBytecode" },
         } };
 
         uint32_t validHeaders = 0u;
@@ -2735,7 +2738,8 @@ int cmdDoctor(int argc, char** argv)
         std::string detail;
         if (allShadersOk)
         {
-            detail = "All " + std::to_string(validHeaders) + "/12 DXBC bytecode headers & .hlsl sources verified";
+            detail = "All " + std::to_string(validHeaders) + "/" + std::to_string(shaders.size()) +
+                     " DXBC bytecode headers & .hlsl sources verified";
             if (legacyDeclCount > 0u)
                 detail += " (" + std::to_string(legacyDeclCount) + " using legacy declaration style)";
         }

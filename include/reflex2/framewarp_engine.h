@@ -128,6 +128,8 @@ class FrameWarpEngine
         uint8_t* temporalMatrixMap = nullptr;
         ID3D12Resource* charMaskCbBuf = nullptr;
         uint8_t* charMaskCbMap = nullptr;
+        ID3D12Resource* temporalBorderCbBuf = nullptr;
+        uint8_t* temporalBorderCbMap = nullptr;
         ID3D12Resource* mvProbeReadback = nullptr;
         uint8_t* mvProbeMap = nullptr;
         uint64_t mvProbeFenceValue = 0;
@@ -220,6 +222,8 @@ class FrameWarpEngine
     bool ensureTextures(uint32_t width, uint32_t height, uint32_t dxgiFormat);
     bool ensureUiColorAlphaTexture(uint32_t width, uint32_t height);
     bool ensureGunMaskTexture(uint32_t width, uint32_t height);
+    bool ensureDepthPyramidTexture(uint32_t depthW, uint32_t depthH, bool needCleanSink);
+    void retireDepthPyramidTextures();
     bool ensureCharacterMaskTexture(uint32_t width, uint32_t height);
     void retireCharacterMaskTexture();
     bool ensureTemporalHudTextures(uint32_t width, uint32_t height, uint32_t dxgiFormat);
@@ -260,6 +264,10 @@ class FrameWarpEngine
     void logFgWarpScaleIfChanged(uint64_t nowUs, float warpScale, float trustScale, float capScale, float ageScale,
                                  float effMult);
     bool dispatchDepthExtractPass(uint32_t presentSlotIdx, int depthSlot, bool depthFromUpscaler);
+    bool dispatchDepthPrepPass(uint32_t presentSlotIdx, ID3D12Resource* srcDepth, uint32_t srcSrvFmt, uint32_t srcW,
+                               uint32_t srcH, uint32_t depthSubW, uint32_t depthSubH, bool isPackedExtract,
+                               ID3D12Resource* cleanDepthOut, const CameraConstants& sourceCam, bool depthInverted,
+                               bool wantGunMask, bool& outPyramidReady, bool& outGunMaskReady);
     bool dispatchHudCoverPass(uint32_t presentSlotIdx, uint32_t width, uint32_t height, uint32_t bbRawFmt,
                               uint32_t bbComparableFmt, uint32_t colorSpace, uint32_t targetFrameId, uint32_t snapSlot,
                               bool hostFgActive, const FgPresentPhase& fgPhase, ID3D12Resource*& outColourForWarp,
@@ -272,15 +280,15 @@ class FrameWarpEngine
                                 ID3D12Resource* depthTex, uint32_t depthSrvFmt, uint32_t depthTexW, uint32_t depthTexH,
                                 uint32_t depthW, uint32_t depthH, bool depthMatchesFrame, bool depthInverted,
                                 bool useUniversalPath, bool hostFgActive, bool useHudPairThisFrame,
-                                const FgPresentPhase& fgPhase, const CameraConstants& sourceCam,
+                                const FgPresentPhase& fgPhase, const CameraConstants& sourceCam, bool fusedGunMaskReady,
                                 ID3D12Resource*& outMask, uint32_t& outMaskW, uint32_t& outMaskH,
                                 bool& outUpdatePrevBackbuffer, uint32_t& outNextTemporalPing);
     void dispatchCharacterMaskPass(uint32_t presentSlotIdx, uint32_t targetFrameId, ID3D12Resource* depthTex,
                                    uint32_t depthSrvFmt, uint32_t depthTexW, uint32_t depthTexH, uint32_t depthW,
-                                   uint32_t depthH, bool depthMatchesFrame, int mvSlot, bool useUniversalPath,
-                                   bool hostFgActive, const FgPresentPhase& fgPhase, const CameraConstants& sourceCam,
-                                   ID3D12Resource*& inOutMask, uint32_t& inOutMaskW, uint32_t& inOutMaskH,
-                                   int& outUsedMvSlot);
+                                   uint32_t depthH, bool depthMatchesFrame, bool depthPyramidReady, int mvSlot,
+                                   bool useUniversalPath, bool hostFgActive, const FgPresentPhase& fgPhase,
+                                   const CameraConstants& sourceCam, ID3D12Resource*& inOutMask, uint32_t& inOutMaskW,
+                                   uint32_t& inOutMaskH, int& outUsedMvSlot);
     bool dispatchMvProbePass(uint32_t presentSlotIdx, int depthSlot, bool depthFromUpscaler, int mvSlot,
                              bool useUniversalPath);
     void submitMvProbeOnly(ID3D12CommandQueue* queue, int depthSlot, bool depthFromUpscaler, int mvSlot);
@@ -288,6 +296,12 @@ class FrameWarpEngine
                                  float scaleX, float scaleY, ID3D12Resource* colourForWarp, bool useHudPairThisFrame,
                                  ID3D12Resource* depthTex, uint32_t depthSrvFmt, uint32_t depthSubW, uint32_t depthSubH,
                                  ID3D12Resource* noWarpMaskForEval, uint32_t maskW, uint32_t maskH);
+    bool dispatchTemporalBorderPass(uint32_t presentSlotIdx, ID3D12Resource* backbuffer, uint32_t width,
+                                    uint32_t height, uint32_t bbFormat, uint32_t bbComparableFmt, bool depthInverted,
+                                    const CameraConstants& sourceCam, const CameraConstants& targetCam,
+                                    const CameraConstants* prevCam, bool hasPrevFrame, bool hasPrevMask,
+                                    ID3D12Resource* noWarpMaskForEval, uint32_t maskW, uint32_t maskH,
+                                    ID3D12Resource* depthTex, uint32_t depthSrvFmt, bool& inOutUiMaskInSrvState);
     bool dispatchEdgeBlurPass(uint32_t presentSlotIdx, ID3D12Resource* backbuffer, uint32_t width, uint32_t height,
                               uint32_t bbFormat, uint32_t bbComparableFmt, bool depthInverted, bool useHudPairThisFrame,
                               bool& inOutUiMaskInSrvState, ID3D12Resource* noWarpMaskForEval, uint32_t maskW,
@@ -458,6 +472,8 @@ class FrameWarpEngine
     ID3D12Resource* colourCopy_ = nullptr;
     ID3D12Resource* uiColorAlphaTex_ = nullptr;
     ID3D12Resource* noWarpMaskTex_ = nullptr;
+    ID3D12Resource* depthPyramidTex_ = nullptr;
+    ID3D12Resource* depthPrepCleanTex_ = nullptr;
     ID3D12Resource* characterMaskTex_ = nullptr;
     ID3D12Resource* prevBackbuffer_ = nullptr;
     ID3D12Resource* temporalHudConf_[2] {};
@@ -491,6 +507,12 @@ class FrameWarpEngine
     ID3D12PipelineState* mirrorPadRPso_ = nullptr;
     ID3D12RootSignature* charMaskRootSig_ = nullptr;
     ID3D12PipelineState* charMaskPso_ = nullptr;
+    ID3D12RootSignature* depthPrepRootSig_ = nullptr;
+    ID3D12PipelineState* depthPrepPso_ = nullptr;
+    ID3D12RootSignature* charMaskQresRootSig_ = nullptr;
+    ID3D12PipelineState* charMaskQresPso_ = nullptr;
+    ID3D12RootSignature* temporalBorderRootSig_ = nullptr;
+    ID3D12PipelineState* temporalBorderPso_ = nullptr;
     ID3D12DescriptorHeap* auxHeap_ = nullptr;
 
     bool uiMaskInSrvState_ = false;
@@ -513,6 +535,10 @@ class FrameWarpEngine
     uint32_t paddedMaskH_ = 0;
     uint32_t maskTexWidth_ = 0;
     uint32_t maskTexHeight_ = 0;
+    uint32_t depthPyramidW_ = 0;
+    uint32_t depthPyramidH_ = 0;
+    uint32_t depthPrepCleanW_ = 0;
+    uint32_t depthPrepCleanH_ = 0;
     uint32_t charMaskW_ = 0;
     uint32_t charMaskH_ = 0;
     uint32_t temporalHudW_ = 0;
@@ -521,6 +547,8 @@ class FrameWarpEngine
     uint32_t temporalHudPing_ = 0;
     uint32_t prevBackbufferFrameId_ = 0;
     bool hasPrevBackbufferFrameId_ = false;
+    CameraConstants prevBorderCam_ {};
+    bool hasPrevBorderCam_ = false;
     bool prevTemporalUniversal_ = false;
     float turnLatencyEmaMs_ = 0.0f;
     float nativeLatencyEmaMs_ = 0.0f;
@@ -534,8 +562,16 @@ class FrameWarpEngine
         uint64_t gpuCalTick = 0;
         uint64_t cpuCalTick = 0;
         uint64_t cpuFreqHz = 0;
+        uint32_t frameId = 0;
+        uint32_t width = 0;
+        uint32_t height = 0;
         uint32_t timestampSlot = 0;
         uint64_t timestampFreqHz = 0;
+        uint8_t lateLatchMode = 0;
+        float translationLeadMeters = 0.0f;
+        float borderUncoveredPct = 0.0f;
+        bool hostFgActive = false;
+        bool hasDepth = false;
         bool hasClockCal = false;
         bool hasTimestamps = false;
         bool hasMotion = false;
