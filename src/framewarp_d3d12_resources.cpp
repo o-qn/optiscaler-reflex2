@@ -246,9 +246,9 @@ void FrameWarpEngine::markDeviceLost(const char* message)
     presentStatus_.ngxReady = false;
     presentStatus_.pausedReason = WarpPauseReason::NgxUnavailable;
     presentStatus_.statusText = message ? message : "D3D12 device lost";
-    pendingLatSample_.valid = false;
     for (uint32_t i = 0; i < kPresentSlots; ++i)
     {
+        pendingLatSamples_[i].valid = false;
         slots_[i].mvProbePending = false;
         slots_[i].timestampPending = false;
     }
@@ -301,6 +301,11 @@ bool FrameWarpEngine::ensureCommandObjects()
         {
             if (FAILED(device_->CreateCommandAllocator(D3D12_COMMAND_LIST_TYPE_DIRECT, IID_PPV_ARGS(&slots_[i].alloc))))
                 return false;
+        }
+        if (!slots_[i].allocWarp)
+        {
+            // Optional second allocator for two-stage LateLatchMode (QueueWait / BoundedPresentWait).
+            device_->CreateCommandAllocator(D3D12_COMMAND_LIST_TYPE_DIRECT, IID_PPV_ARGS(&slots_[i].allocWarp));
         }
         if (!slots_[i].matrixBuf)
         {
@@ -379,6 +384,15 @@ bool FrameWarpEngine::ensureCommandObjects()
         cmdList_->Close();
     }
 
+    if (!cmdListWarp_ && slots_[0].allocWarp)
+    {
+        if (SUCCEEDED(device_->CreateCommandList(0, D3D12_COMMAND_LIST_TYPE_DIRECT, slots_[0].allocWarp, nullptr,
+                                                 IID_PPV_ARGS(&cmdListWarp_))))
+        {
+            cmdListWarp_->Close();
+        }
+    }
+
     if (!fence_)
     {
         if (FAILED(device_->CreateFence(0, D3D12_FENCE_FLAG_NONE, IID_PPV_ARGS(&fence_))))
@@ -390,6 +404,14 @@ bool FrameWarpEngine::ensureCommandObjects()
         if (!fenceEvent_)
             return false;
     }
+
+    // Optional two-stage late-latch fences/event; gracefully degrades to LateLatchMode::Off on failure.
+    if (!preWarpDoneFence_)
+        device_->CreateFence(0, D3D12_FENCE_FLAG_NONE, IID_PPV_ARGS(&preWarpDoneFence_));
+    if (!cpuLatchReadyFence_)
+        device_->CreateFence(0, D3D12_FENCE_FLAG_NONE, IID_PPV_ARGS(&cpuLatchReadyFence_));
+    if (!preWarpDoneEvent_)
+        preWarpDoneEvent_ = CreateEventW(nullptr, FALSE, FALSE, nullptr);
 
     // Optional GPU timestamp queries for exact pass duration telemetry; fall back cleanly on failure.
     if (!timestampQueryHeap_ && !timestampReadback_)
@@ -1395,7 +1417,12 @@ void FrameWarpEngine::releaseD3D12Resources()
         slots_[i].timestampBaseIndex = 0;
         slots_[i].timestampFreqHz = 0;
         slots_[i].timestampPending = false;
+        slots_[i].latchState.store(LateLatchSlotState::Idle, std::memory_order_relaxed);
+        slots_[i].cpuLatchUs.store(0ull, std::memory_order_relaxed);
+        slots_[i].effectiveUsedUs.store(0ull, std::memory_order_relaxed);
+        slots_[i].latchSeq = 0;
         d3d12::safeRelease(slots_[i].alloc);
+        d3d12::safeRelease(slots_[i].allocWarp);
         slots_[i].fenceValue = 0;
     }
     if (timestampReadback_ && timestampMap_)
@@ -1444,6 +1471,16 @@ void FrameWarpEngine::releaseD3D12Resources()
     d3d12::safeRelease(charMaskPso_);
     d3d12::safeRelease(charMaskRootSig_);
     d3d12::safeRelease(cmdList_);
+    d3d12::safeRelease(cmdListWarp_);
+    d3d12::safeRelease(preWarpDoneFence_);
+    d3d12::safeRelease(cpuLatchReadyFence_);
+    if (preWarpDoneEvent_)
+    {
+        CloseHandle(static_cast<HANDLE>(preWarpDoneEvent_));
+        preWarpDoneEvent_ = nullptr;
+    }
+    nextLatchSeq_ = 0;
+    gpuTimestampFreq_ = 0;
     d3d12::safeRelease(fence_);
     if (fenceEvent_)
     {
