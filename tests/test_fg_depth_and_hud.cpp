@@ -102,7 +102,7 @@ void testDepthReprojectionAccuracyAndMerge()
                 Mat4 p2c {}, p2p {};
                 assert(buildDepthReprojectMatrices(phaseCam, curCam, &prevCam, p2c, p2p));
                 const float merged = reprojectDepthSample(32u, 32u, kSmallW, kSmallH, curBuf.data(), kSmallW, kSmallH,
-                                                          prevBuf.data(), kSmallW, kSmallH, p2c, p2p, invZ, farZ);
+                                                          prevBuf.data(), kSmallW, kSmallH, p2c, p2p, invZ, farZ, true);
                 assert(approxEq(merged, nearVal, 1e-5f));
             }
         }
@@ -122,6 +122,71 @@ void testDepthReprojectionAccuracyAndMerge()
     assert(buildDepthReprojectMatrices(phaseJit, curJit, nullptr, b0, b1));
     for (int i = 0; i < 16; ++i)
         assert(approxEq(a0.m[i], b0.m[i], 1e-5f));
+}
+
+void testDepthReprojectionNoMvSingleSilhouette()
+{
+    // TLOU2-like LH std-Z (near=0.24, far=5000) moving foreground object at 3m shifting 0.15m/frame laterally
+    // while camera is static (pure object motion: zero camera-rotation diff between prevCam, phaseCam, curCam).
+    constexpr uint32_t kW = 256u;
+    constexpr uint32_t kH = 144u;
+    constexpr float kNear = 0.24f;
+    constexpr float kFar = 5000.0f;
+    constexpr float kFovDeg = 70.0f;
+    const float aspect = static_cast<float>(kW) / static_cast<float>(kH);
+    const Mat4 proj = makePerspective(false, false, math::degToRad(kFovDeg), aspect, kNear, kFar);
+    auto makeStdCam = [&](float yawDeg)
+    {
+        CameraConstants cam = makeCam(false, false, yawDeg, 0.0f, kFovDeg, aspect);
+        cam.nearPlane = kNear;
+        cam.farPlane = kFar;
+        cam.viewToClip = proj;
+        return cam;
+    };
+    auto depthAtZ = [&](float z) { return (proj.m[10] * z + proj.m[14]) / z; };
+
+    const float bgDepth = depthAtZ(20.0f);
+    const float fgDepth = depthAtZ(3.0f);
+    assert(bgDepth - fgDepth > 0.02f); // triggers silhouette guard if enabled
+
+    const CameraConstants prevCam = makeStdCam(0.0f);
+    const CameraConstants phaseCam = makeStdCam(0.0f);
+    const CameraConstants curCam = makeStdCam(0.0f);
+    Mat4 p2c {}, p2p {};
+    assert(buildDepthReprojectMatrices(phaseCam, curCam, &prevCam, p2c, p2p));
+
+    // Place a 6px-wide object at x=[100..105] in prevDepth (N-1) and shifted to x=[108..113] in curDepth (N).
+    std::vector<float> prevBuf(kW * kH, bgDepth);
+    std::vector<float> curBuf(kW * kH, bgDepth);
+    for (uint32_t y = 60u; y < 84u; ++y)
+    {
+        for (uint32_t x = 100u; x < 106u; ++x)
+            prevBuf[static_cast<size_t>(y) * kW + x] = fgDepth;
+        for (uint32_t x = 108u; x < 114u; ++x)
+            curBuf[static_cast<size_t>(y) * kW + x] = fgDepth;
+    }
+
+    // With hasMv=false:
+    //  - prev-only position (x=102) stays background (no double-depth stamp from prevDepth).
+    //  - 1px outside cur silhouette (x=107) stays background (no +-1px silhouette-guard halo).
+    //  - cur position (x=110) retains its single foreground depth.
+    const float prevSpotNoMv = reprojectDepthSample(102u, 72u, kW, kH, curBuf.data(), kW, kH, prevBuf.data(), kW, kH,
+                                                    p2c, p2p, false, 1.0f, /*hasMv=*/false);
+    const float haloSpotNoMv = reprojectDepthSample(107u, 72u, kW, kH, curBuf.data(), kW, kH, prevBuf.data(), kW, kH,
+                                                    p2c, p2p, false, 1.0f, /*hasMv=*/false);
+    const float curSpotNoMv = reprojectDepthSample(110u, 72u, kW, kH, curBuf.data(), kW, kH, prevBuf.data(), kW, kH,
+                                                   p2c, p2p, false, 1.0f, /*hasMv=*/false);
+    assert(approxEq(prevSpotNoMv, bgDepth, 1e-5f));
+    assert(approxEq(haloSpotNoMv, bgDepth, 1e-5f));
+    assert(approxEq(curSpotNoMv, fgDepth, 1e-5f));
+
+    // Contrast with hasMv=true: both prevDepth merge and 3x3 silhouette guard remain active for MV-backed callers.
+    const float prevSpotMv = reprojectDepthSample(102u, 72u, kW, kH, curBuf.data(), kW, kH, prevBuf.data(), kW, kH, p2c,
+                                                  p2p, false, 1.0f, /*hasMv=*/true);
+    const float haloSpotMv = reprojectDepthSample(107u, 72u, kW, kH, curBuf.data(), kW, kH, prevBuf.data(), kW, kH, p2c,
+                                                  p2p, false, 1.0f, /*hasMv=*/true);
+    assert(approxEq(prevSpotMv, fgDepth, 1e-5f));
+    assert(approxEq(haloSpotMv, fgDepth, 1e-5f));
 }
 
 void testHdrOpaqueWhiteAndDarkHud()
@@ -311,6 +376,7 @@ void testGrainRejectionClosureAndExtremeHdrSafety()
 int main()
 {
     testDepthReprojectionAccuracyAndMerge();
+    testDepthReprojectionNoMvSingleSilhouette();
     testHdrOpaqueWhiteAndDarkHud();
     testSemiTransparentColorLineMatting();
     testGrainRejectionClosureAndExtremeHdrSafety();

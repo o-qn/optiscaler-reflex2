@@ -6,7 +6,7 @@
 //
 // Resource & CB Layout (for Phase 3 engine wiring):
 //   t0: CurDepthTex         (Texture2D<float>, frame N depth)
-//   t1: PrevDepthTex        (Texture2D<float>, optional frame N-1 depth; bind t0 dummy if unused)
+//   t1: PrevDepthTex        (Texture2D<float>, optional frame N-1 depth; merged only when HasMv > 0.5f; bind t0 dummy if unused)
 //   t2: MvTex               (Texture2D<float4>, optional OBJECT-RELATIVE motion vectors cur->prev in px;
 //                            camera rotation MUST be subtracted out first because PhaseToCurClip/PhaseToPrevClip
 //                            already account for camera rotation; feeding full DLSS/FSR camera+object MVs directly
@@ -121,7 +121,10 @@ void main(uint3 dtid : SV_DispatchThreadID)
         curValid = isValidUv(curUv);
         if (curValid)
         {
-            outDepth = loadCurDepthWithSilhouetteGuard(curUv, inverted, FarZ);
+            // Only dilate foreground silhouettes when object-relative MVs are active; without MVs,
+            // 3x3 dilation thickens moving foreground depth halos by +-1 depth px.
+            outDepth = (HasMv > 0.5f) ? loadCurDepthWithSilhouetteGuard(curUv, inverted, FarZ)
+                                      : loadDepthAtUv(CurDepthTex, curUv, CurDepthW, CurDepthH, FarZ);
             hasAny = true;
         }
     }
@@ -149,7 +152,9 @@ void main(uint3 dtid : SV_DispatchThreadID)
         }
     }
 
-    if (HasPrevDepth > 0.5f && PrevDepthW > 0u && PrevDepthH > 0u)
+    // Without object-relative MVs (HasMv <= 0.5f), merging PrevDepthTex stamps moving objects at
+    // both N-1 and N camera-rotated positions (double-depth silhouettes). Reproject curDepth only.
+    if (HasMv > 0.5f && HasPrevDepth > 0.5f && PrevDepthW > 0u && PrevDepthH > 0u)
     {
         const float4 prevClip = mul(phaseClip, PhaseToPrevClip);
         if (prevClip.w > 1e-6f && isfinite(prevClip.x) && isfinite(prevClip.y))

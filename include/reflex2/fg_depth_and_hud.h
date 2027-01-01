@@ -289,10 +289,13 @@ inline bool buildDepthReprojectMatrices(const CameraConstants& phaseCam, const C
 }
 
 // Reprojects a pixel in phaseCam screen space via PhaseToCurClip / PhaseToPrevClip and returns the
-// closest-depth merge (handles both reversed-Z and standard-Z cleanly).
+// closest-depth merge when hasMv is true (with 3x3 silhouette guard on curDepth). When hasMv is false,
+// reprojects single-source curDepth without dilation or prevDepth merging to prevent double silhouettes
+// on moving foreground objects (handles both reversed-Z and standard-Z cleanly).
 inline float reprojectDepthSample(uint32_t px, uint32_t py, uint32_t width, uint32_t height, const float* curDepth,
                                   uint32_t curW, uint32_t curH, const float* prevDepth, uint32_t prevW, uint32_t prevH,
-                                  const Mat4& phaseToCur, const Mat4& phaseToPrev, bool depthInverted, float farZ)
+                                  const Mat4& phaseToCur, const Mat4& phaseToPrev, bool depthInverted, float farZ,
+                                  bool hasMv = true)
 {
     if (!curDepth || width == 0u || height == 0u || curW == 0u || curH == 0u)
         return farZ;
@@ -344,8 +347,8 @@ inline float reprojectDepthSample(uint32_t px, uint32_t py, uint32_t width, uint
         hasAny = true;
     };
 
-    sampleWithGuard(curDepth, curW, curH, phaseToCur, true);
-    if (prevDepth && prevW > 0u && prevH > 0u)
+    sampleWithGuard(curDepth, curW, curH, phaseToCur, hasMv);
+    if (hasMv && prevDepth && prevW > 0u && prevH > 0u)
         sampleWithGuard(prevDepth, prevW, prevH, phaseToPrev, false);
 
     return std::isfinite(outDepth) ? outDepth : farZ;

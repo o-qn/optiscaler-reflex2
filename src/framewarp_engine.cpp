@@ -2805,7 +2805,6 @@ bool FrameWarpEngine::onBeforePresentEx(ID3D12CommandQueue* queue, ID3D12Resourc
     };
 
     float fgWarpScale = 1.0f;
-    const WarpConfig preFgCapCfg = buildEffectiveConfig(0u, 0u, false, 1.0f);
     if (fgActive)
     {
         WarpConfig probeCfg = presentConfig_;
@@ -2830,6 +2829,7 @@ bool FrameWarpEngine::onBeforePresentEx(ID3D12CommandQueue* queue, ID3D12Resourc
             return skipAndPause(WarpPauseReason::CameraStillDuringMouse, WarpSkipBucket::Still);
         }
 
+        const WarpConfig preFgCapCfg = buildEffectiveConfig(0u, 0u, false, 1.0f);
         const float requestedAngleDeg = probeOk ? (std::max) (std::fabs(probeYawDeg), std::fabs(probePitchDeg)) : 0.0f;
         const float fgEdgeCapDeg = CameraTracker::effectiveMaxAngleDeg(sourceCam, preFgCapCfg, reversalScale);
         const bool yawTrustedForFov = cameraTracker_.isYawTrustedForFov(sourceCam.fovYRad);
@@ -3235,8 +3235,8 @@ bool FrameWarpEngine::onBeforePresentEx(ID3D12CommandQueue* queue, ID3D12Resourc
     // Reproject generated FG frame depth into the interpolated sourceCam(phaseT) frustum (HasMv = 0.0f).
     ID3D12Resource* depthTexForWarp = depthTex;
     uint32_t depthSrvFmtForWarp = depthSrvFmt;
-    if (fgPhase.isGenerated && hasReprojCamPair && !usingLiveDepth && depthTex != nullptr && depthSubW > 0u &&
-        depthSubH > 0u)
+    if (fgPhase.isGenerated && hasReprojCamPair && !usingLiveDepth && depthMatchesFrame && depthTex != nullptr &&
+        depthSubW > 0u && depthSubH > 0u)
     {
         if (dispatchDepthReprojectPass(presentSlotIdx, sourceCam, reprojCurCam,
                                        prevDepthReady ? &reprojPrevCam : nullptr, fgPhase.phaseT, depthTex, depthSrvFmt,
@@ -3782,7 +3782,9 @@ bool FrameWarpEngine::onBeforePresentEx(ID3D12CommandQueue* queue, ID3D12Resourc
     inputs.depthWidth = useMirrorPad ? paddedDepthW_ : (depthW ? depthW : width);
     inputs.depthHeight = useMirrorPad ? paddedDepthH_ : (depthH ? depthH : height);
     inputs.depthInverted = depthInverted;
-    inputs.isRenderedFrame = !fgPhase.isGenerated;
+    // Only claim IsRenderedFrame=1 when an explicit FG source verified real vs generated order;
+    // cadence-guessed auto mode and 1x keep 0u (matching v0.7.3).
+    inputs.isRenderedFrame = hasExplicitFgSource && !fgPhase.isGenerated;
     inputs.renderedWorldToView = centeredRenderedW2V.m;
     inputs.renderedViewToClip = renderedProjForWarp.m;
     inputs.targetWorldToView = centeredTargetW2V.m;
