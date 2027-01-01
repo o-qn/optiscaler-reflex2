@@ -277,7 +277,8 @@ void CameraTracker::observeInputPhaseSample(float yawDeg, float pitchDeg, int32_
     if (hasEnd)
         simEndObserved_ = true;
 
-    if (cameraStillDuringMouse_ || externalCursorVisible_ || !hasStart || (!hasEnd && !hasPrevStart))
+    if (cameraStillDuringMouse_ || (pauseOnVisibleCursor_ && externalCursorVisible_) || !hasStart ||
+        (!hasEnd && !hasPrevStart))
         return;
 
     const bool diffStartEnd = hasEnd && ((std::abs(dEndX - dStartX) >= 2) || (std::abs(dEndY - dStartY) >= 2));
@@ -422,6 +423,7 @@ void CameraTracker::observeInputPhaseSample(float yawDeg, float pitchDeg, int32_
     constexpr float kMinBestCorr = 0.70f;
     constexpr float kLockMargin = 0.05f;
     constexpr float kSwitchMargin = 0.08f;
+    constexpr float kMinSwitchAbsMargin = 0.04f;
     // Require meaningful speed modulation (start/stop, ramp, or reversal) before locking/switching
     // so steady unidirectional turns with tiny jitter cannot false-lock onto an arbitrary lag.
     constexpr double kMinAcModulationRatio = 0.30;
@@ -449,11 +451,12 @@ void CameraTracker::observeInputPhaseSample(float yawDeg, float pitchDeg, int32_
             secondBest = std::max(secondBest, corrs[i]);
     }
 
-    const auto hasMargin = [](float cHi, float cLo, float linearMargin, float minErrRatio) -> bool
+    const auto hasMargin = [](float cHi, float cLo, float linearMargin, float minErrRatio,
+                              float minAbsMargin = 0.0f) -> bool
     {
         if ((cHi - cLo) >= linearMargin)
             return true;
-        if (cHi >= 0.96f && (1.0f - cLo) >= minErrRatio * std::max(1e-4f, 1.0f - cHi))
+        if (cHi >= 0.96f && (cHi - cLo) >= minAbsMargin && (1.0f - cLo) >= minErrRatio * (std::max) (1e-4f, 1.0f - cHi))
             return true;
         return false;
     };
@@ -482,7 +485,7 @@ void CameraTracker::observeInputPhaseSample(float yawDeg, float pitchDeg, int32_
                               ((bestIdx != 3u && bestIdx != 4u) || (prev2Count >= kInputPhaseMinSwitchSamples));
         if (phaseCount_ >= kInputPhaseMinSwitchSamples && samplesSincePhaseChange_ >= kInputPhaseMinSwitchSamples &&
             bestIdx != curIdx && eligible && hasModulation && bestCorr >= kMinBestCorr &&
-            hasMargin(bestCorr, corrs[curIdx], kSwitchMargin, 2.5f) &&
+            hasMargin(bestCorr, corrs[curIdx], kSwitchMargin, 2.5f, kMinSwitchAbsMargin) &&
             hasMargin(bestCorr, secondBest, kLockMargin, 2.0f))
         {
             inputAnchorPhase_ = static_cast<InputAnchorPhase>(bestIdx);
@@ -1885,6 +1888,8 @@ void CameraTracker::updateCalibrationFromAnglesInternal(float yawDeg, float pitc
     const float absPitch = std::fabs(pitchDeg);
 
     std::scoped_lock lock(mutex_);
+    if (pauseOnVisibleCursor_ && externalCursorVisible_)
+        return;
 
     if (isValidFovYRad(fovYRad))
     {
@@ -2105,6 +2110,7 @@ bool CameraTracker::computeTargetCamera(const CameraConstants& rendered, int32_t
     float signedYawPerCount = cfg.sensitivityYawDegPerCount;
     float signedPitchPerCount = cfg.invertY ? cfg.sensitivityPitchDegPerCount : -cfg.sensitivityPitchDegPerCount;
     bool stillPause = false;
+    bool cursorPause = false;
     Vec3 hint {};
     bool hasHint = false;
 
@@ -2117,8 +2123,8 @@ bool CameraTracker::computeTargetCamera(const CameraConstants& rendered, int32_t
             signedYawPerCount = yawVal.perCount * yawVal.confidence;
             signedPitchPerCount = pitchVal.perCount * pitchVal.confidence;
         }
-        stillPause = (cfg.skipWhenCameraStill && cameraStillDuringMouse_) ||
-                     (cfg.pauseOnVisibleCursor && externalCursorVisible_);
+        stillPause = cfg.skipWhenCameraStill && cameraStillDuringMouse_;
+        cursorPause = cfg.pauseOnVisibleCursor && externalCursorVisible_;
         hint = worldUpHint_;
         hasHint = hasWorldUpHint_;
     }
@@ -2126,6 +2132,11 @@ bool CameraTracker::computeTargetCamera(const CameraConstants& rendered, int32_t
     if (stillPause)
     {
         outPauseReason = WarpPauseReason::CameraStillDuringMouse;
+        return false;
+    }
+    if (cursorPause)
+    {
+        outPauseReason = WarpPauseReason::CursorVisible;
         return false;
     }
 
@@ -2302,6 +2313,18 @@ bool CameraTracker::isExternalCursorVisible() const
 {
     std::scoped_lock lock(mutex_);
     return externalCursorVisible_;
+}
+
+void CameraTracker::setPauseOnVisibleCursor(bool enabled)
+{
+    std::scoped_lock lock(mutex_);
+    pauseOnVisibleCursor_ = enabled;
+}
+
+bool CameraTracker::isPauseOnVisibleCursorEnabled() const
+{
+    std::scoped_lock lock(mutex_);
+    return pauseOnVisibleCursor_;
 }
 
 bool CameraTracker::isPausedDueToStillCamera() const

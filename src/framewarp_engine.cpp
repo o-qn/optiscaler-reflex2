@@ -390,6 +390,7 @@ void FrameWarpEngine::setConfig(const WarpConfig& cfg)
 {
     std::scoped_lock lock(stateMutex_);
     config_ = cfg;
+    cameraTracker_.setPauseOnVisibleCursor(cfg.pauseOnVisibleCursor);
 }
 
 WarpConfig FrameWarpEngine::config() const
@@ -1871,6 +1872,8 @@ bool FrameWarpEngine::onBeforePresentEx(ID3D12CommandQueue* queue, ID3D12Resourc
         {
         case WarpPauseReason::CameraStillDuringMouse:
             return WarpSkipBucket::Still;
+        case WarpPauseReason::CursorVisible:
+            return WarpSkipBucket::Cursor;
         case WarpPauseReason::CalibratingSensitivity:
             return WarpSkipBucket::Calibrating;
         case WarpPauseReason::NoLiveMouse:
@@ -2518,6 +2521,7 @@ bool FrameWarpEngine::onBeforePresentEx(ID3D12CommandQueue* queue, ID3D12Resourc
         false,
     };
 #ifdef _WIN32
+    cameraTracker_.setPauseOnVisibleCursor(presentConfig_.pauseOnVisibleCursor);
     if (presentConfig_.pauseOnVisibleCursor)
     {
         CURSORINFO ci {};
@@ -2948,7 +2952,7 @@ bool FrameWarpEngine::onBeforePresentEx(ID3D12CommandQueue* queue, ID3D12Resourc
     if (!cameraTracker_.computeTargetCameraFromAnchor(sourceCam, anchorCam, anchorDx, anchorDy, preRecordCfg, targetCam,
                                                       yawDeltaDeg, pitchDeltaDeg, pauseReason, reversalScale))
     {
-        if (pauseReason == WarpPauseReason::CameraStillDuringMouse)
+        if (pauseReason == WarpPauseReason::CameraStillDuringMouse || pauseReason == WarpPauseReason::CursorVisible)
         {
             temporalHud_.reset();
             if (useUniversalPath && mvSlot >= 0)

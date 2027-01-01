@@ -150,7 +150,7 @@ struct ReplaySummary
     float maxMatrixInvResidual = 0.0f;
     uint32_t mvProbeFrames = 0;
     uint32_t mvProbeValidFrames = 0;
-    std::array<uint32_t, 10> pauseCounts {};
+    std::array<uint32_t, 11> pauseCounts {};
     std::vector<ReplayAnomaly> anomalies;
 };
 

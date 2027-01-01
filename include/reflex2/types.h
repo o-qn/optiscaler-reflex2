@@ -143,9 +143,9 @@ struct WarpConfig
     bool fovScaledMaxAngle = true;       // Scale max warp angle by horizontal FOV relative to 90 deg
     FgTimingMode fgTimingMode = FgTimingMode::Auto;
     CameraSourceMode cameraSource = CameraSourceMode::Auto;
-    float manualFovDeg = 0.0f;        // 0 = auto from Streamline/FSR/XeSS (60 deg fallback)
-    bool skipWhenCameraStill = true;  // Pause in menus/dialogue when mouse moves but camera doesn't
-    bool pauseOnVisibleCursor = true; // Frame-0 menu pause when host reports a visible OS cursor
+    float manualFovDeg = 0.0f;         // 0 = auto from Streamline/FSR/XeSS (60 deg fallback)
+    bool skipWhenCameraStill = true;   // Pause in menus/dialogue when mouse moves but camera doesn't
+    bool pauseOnVisibleCursor = false; // Opt-in frame-0 menu pause when host reports a visible OS cursor
     DepthInversionOverride depthInvertedOverride = DepthInversionOverride::Auto;
 
     // --- Late-latching & GPU telemetry ---
@@ -170,6 +170,7 @@ enum class WarpPauseReason : uint8_t
     CalibratingSensitivity,
     NoLiveMouse,
     CameraStillDuringMouse,
+    CursorVisible,
     InvalidMatrix,
 };
 
@@ -181,6 +182,7 @@ enum class WarpSkipBucket : uint8_t
     Calibrating,
     NoLiveMouse,
     Still,
+    Cursor,
     Overflow,
     Camera,
     Fence,
@@ -247,6 +249,7 @@ struct WarpStatus
     uint64_t calibratingSkips = 0;
     uint64_t noLiveMouseSkips = 0;
     uint64_t stillSkips = 0;
+    uint64_t cursorSkips = 0;
     uint64_t overflowSkips = 0;
     uint64_t cameraSkips = 0;
     uint64_t fenceSkips = 0;
@@ -292,6 +295,9 @@ inline void recordWarpSkip(WarpStatus& status, WarpPauseReason reason, WarpSkipB
     case WarpSkipBucket::Still:
         ++status.stillSkips;
         break;
+    case WarpSkipBucket::Cursor:
+        ++status.cursorSkips;
+        break;
     case WarpSkipBucket::Overflow:
         ++status.overflowSkips;
         break;
@@ -310,7 +316,7 @@ inline void recordWarpSkip(WarpStatus& status, WarpPauseReason reason, WarpSkipB
 inline uint64_t totalBucketedSkips(const WarpStatus& s)
 {
     return s.disabledSkips + s.noMarkerSkips + s.noDepthSkips + s.calibratingSkips + s.noLiveMouseSkips + s.stillSkips +
-           s.overflowSkips + s.cameraSkips + s.fenceSkips + s.otherSkips;
+           s.cursorSkips + s.overflowSkips + s.cameraSkips + s.fenceSkips + s.otherSkips;
 }
 
 inline const char* warpPauseReasonName(WarpPauseReason r)
@@ -335,6 +341,8 @@ inline const char* warpPauseReasonName(WarpPauseReason r)
         return "NoLiveMouse";
     case WarpPauseReason::CameraStillDuringMouse:
         return "CameraStillDuringMouse";
+    case WarpPauseReason::CursorVisible:
+        return "CursorVisible";
     case WarpPauseReason::InvalidMatrix:
         return "InvalidMatrix";
     }
