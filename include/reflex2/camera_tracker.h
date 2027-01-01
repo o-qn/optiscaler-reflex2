@@ -86,6 +86,8 @@ class CameraTracker
     // for zero-frame menu pause without breaking portable Linux builds/tests.
     void setExternalCursorVisible(bool visible);
     bool isExternalCursorVisible() const;
+    void setPauseOnVisibleCursor(bool enabled);
+    bool isPauseOnVisibleCursorEnabled() const;
 
     // Effective maximum warp angle after optional FOV scaling and reversal travel clamping.
     static float effectiveMaxAngleDeg(const CameraConstants& cam, const WarpConfig& cfg, float reversalScale = 1.0f);
@@ -310,6 +312,7 @@ class CameraTracker
     float stillExpectedDegAccum_ = 0.0f;
     bool cameraStillDuringMouse_ = false;
     bool externalCursorVisible_ = false;
+    bool pauseOnVisibleCursor_ = false;
 };
 
 } // namespace reflex2

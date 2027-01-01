@@ -852,22 +852,26 @@ bool testFgGateFreshnessAutoAndSkipBuckets()
     recordWarpSkip(st, WarpPauseReason::CalibratingSensitivity, WarpSkipBucket::Calibrating);
     recordWarpSkip(st, WarpPauseReason::NoLiveMouse, WarpSkipBucket::NoLiveMouse);
     recordWarpSkip(st, WarpPauseReason::CameraStillDuringMouse, WarpSkipBucket::Still);
+    recordWarpSkip(st, WarpPauseReason::CursorVisible, WarpSkipBucket::Cursor);
     recordWarpSkip(st, WarpPauseReason::NoCameraConstants, WarpSkipBucket::Overflow);
     recordWarpSkip(st, WarpPauseReason::NoCameraConstants, WarpSkipBucket::Camera);
     recordWarpSkip(st, WarpPauseReason::None, WarpSkipBucket::Fence);
     recordWarpSkip(st, WarpPauseReason::InvalidMatrix, WarpSkipBucket::Other);
 
-    if (st.skippedFrames != 10ull || totalBucketedSkips(st) != st.skippedFrames)
+    if (st.skippedFrames != 11ull || totalBucketedSkips(st) != st.skippedFrames || st.cursorSkips != 1ull ||
+        st.stillSkips != 1ull)
     {
-        std::fprintf(stderr, "Skip bucket invariant failed: skipped=%llu sum=%llu\n",
+        std::fprintf(stderr, "Skip bucket invariant failed: skipped=%llu sum=%llu cursor=%llu still=%llu\n",
                      static_cast<unsigned long long>(st.skippedFrames),
-                     static_cast<unsigned long long>(totalBucketedSkips(st)));
+                     static_cast<unsigned long long>(totalBucketedSkips(st)),
+                     static_cast<unsigned long long>(st.cursorSkips), static_cast<unsigned long long>(st.stillSkips));
         return false;
     }
     if (std::string(warpPauseReasonName(WarpPauseReason::NoPresentMarkers)) != "NoPresentMarkers" ||
         std::string(warpPauseReasonName(WarpPauseReason::NoDepthBuffer)) != "NoDepthBuffer" ||
         std::string(warpPauseReasonName(WarpPauseReason::CalibratingSensitivity)) != "CalibratingSensitivity" ||
-        std::string(warpPauseReasonName(WarpPauseReason::NoLiveMouse)) != "NoLiveMouse")
+        std::string(warpPauseReasonName(WarpPauseReason::NoLiveMouse)) != "NoLiveMouse" ||
+        std::string(warpPauseReasonName(WarpPauseReason::CursorVisible)) != "CursorVisible")
     {
         std::fprintf(stderr, "warpPauseReasonName returned unexpected name\n");
         return false;
@@ -3291,13 +3295,17 @@ bool testPitchClampNoStillPauseAndFrame0CursorPause()
         }
     }
 
-    // 2. Frame-0 external cursor visible pause hook.
+    // 2. Frame-0 external cursor visible pause hook (opt-in; default false for Proton/Wine safety).
     {
         CameraTracker tracker;
         WarpConfig cfg {};
+        if (cfg.pauseOnVisibleCursor)
+        {
+            std::fprintf(stderr, "WarpConfig::pauseOnVisibleCursor must default to false\n");
+            return false;
+        }
         cfg.autoSensitivity = false;
         cfg.sensitivityYawDegPerCount = 0.10f;
-        cfg.pauseOnVisibleCursor = true;
         const CameraConstants cam = makeCam(1, 0.0f, 0.0f);
         CameraConstants target {};
         float yawOut = 0.0f;
@@ -3305,18 +3313,74 @@ bool testPitchClampNoStillPauseAndFrame0CursorPause()
         WarpPauseReason pause = WarpPauseReason::None;
 
         tracker.setExternalCursorVisible(true);
+        // Default pauseOnVisibleCursor=false has zero effect on warp, phase probing, or calibration.
         if (!tracker.isExternalCursorVisible() ||
-            tracker.computeTargetCamera(cam, 20, 0, cfg, target, yawOut, pitchOut, pause) ||
-            pause != WarpPauseReason::CameraStillDuringMouse)
+            !tracker.computeTargetCamera(cam, 20, 0, cfg, target, yawOut, pitchOut, pause) ||
+            pause != WarpPauseReason::None)
         {
-            std::fprintf(stderr, "external cursor visible did not trigger Frame-0 pause (pause=%d)\n",
+            std::fprintf(stderr, "default pauseOnVisibleCursor=false failed to bypass cursor pause\n");
+            return false;
+        }
+
+        const int32_t probeSeq[] = { 12, -10, 14, -8, 16, -12, 10, -14, 12, -8, 16, -10, 14, -12, 10, -16 };
+        for (size_t i = 1; i < sizeof(probeSeq) / sizeof(probeSeq[0]); ++i)
+        {
+            const int32_t dStart = probeSeq[i];
+            const int32_t dPrev = probeSeq[i - 1];
+            const float yawDeg = static_cast<float>(dPrev) * 0.10f;
+            tracker.observeInputPhaseSample(yawDeg, 0.0f, dStart, 0, true, dStart, 0, false, dPrev, 0, true);
+        }
+        if (!tracker.isInputAnchorPhaseLocked() || tracker.detectedInputAnchorPhase() != InputAnchorPhase::PrevSimStart)
+        {
+            std::fprintf(stderr, "default pauseOnVisibleCursor=false wrongly blocked phase probing\n");
+            return false;
+        }
+        for (int i = 0; i < 8; ++i)
+            tracker.updateCalibrationFromAngles(-2.0f, 0.0f, 20, 0, 20, 0, 16667ull);
+        if (tracker.measuredYawDegPerCount() <= 0.01f)
+        {
+            std::fprintf(stderr, "default pauseOnVisibleCursor=false wrongly blocked calibration\n");
+            return false;
+        }
+
+        // Opt-in pauseOnVisibleCursor=true returns CursorVisible (NOT CameraStillDuringMouse) and
+        // gates warp, phase probing, and calibration consistently.
+        CameraTracker gated;
+        cfg.pauseOnVisibleCursor = true;
+        gated.setPauseOnVisibleCursor(true);
+        gated.setExternalCursorVisible(true);
+        if (!gated.isPauseOnVisibleCursorEnabled() ||
+            gated.computeTargetCamera(cam, 20, 0, cfg, target, yawOut, pitchOut, pause) ||
+            pause != WarpPauseReason::CursorVisible)
+        {
+            std::fprintf(stderr, "external cursor visible did not return CursorVisible (pause=%d)\n",
                          static_cast<int>(pause));
+            return false;
+        }
+        for (size_t i = 1; i < sizeof(probeSeq) / sizeof(probeSeq[0]); ++i)
+        {
+            const int32_t dStart = probeSeq[i];
+            const int32_t dPrev = probeSeq[i - 1];
+            gated.observeInputPhaseSample(static_cast<float>(dPrev) * 0.10f, 0.0f, dStart, 0, true, dStart, 0, false,
+                                          dPrev, 0, true);
+        }
+        if (gated.isInputAnchorPhaseLocked())
+        {
+            std::fprintf(stderr, "pauseOnVisibleCursor=true failed to block phase probing\n");
+            return false;
+        }
+        for (int i = 0; i < 10; ++i)
+            gated.updateCalibrationFromAngles(-2.0f, 0.0f, 20, 0, 20, 0, 16667ull);
+        if (gated.measuredYawDegPerCount() > 0.0f || gated.isPausedDueToStillCamera())
+        {
+            std::fprintf(stderr, "pauseOnVisibleCursor=true failed to block calibration\n");
             return false;
         }
 
         // Disabling pauseOnVisibleCursor bypasses the cursor pause hook.
         cfg.pauseOnVisibleCursor = false;
-        if (!tracker.computeTargetCamera(cam, 20, 0, cfg, target, yawOut, pitchOut, pause) ||
+        gated.setPauseOnVisibleCursor(false);
+        if (!gated.computeTargetCamera(cam, 20, 0, cfg, target, yawOut, pitchOut, pause) ||
             pause != WarpPauseReason::None)
         {
             std::fprintf(stderr, "pauseOnVisibleCursor=false failed to bypass cursor pause\n");
@@ -3325,9 +3389,10 @@ bool testPitchClampNoStillPauseAndFrame0CursorPause()
 
         // Hiding cursor resumes immediately on frame 0.
         cfg.pauseOnVisibleCursor = true;
-        tracker.setExternalCursorVisible(false);
-        if (tracker.isExternalCursorVisible() ||
-            !tracker.computeTargetCamera(cam, 20, 0, cfg, target, yawOut, pitchOut, pause) ||
+        gated.setPauseOnVisibleCursor(true);
+        gated.setExternalCursorVisible(false);
+        if (gated.isExternalCursorVisible() ||
+            !gated.computeTargetCamera(cam, 20, 0, cfg, target, yawOut, pitchOut, pause) ||
             pause != WarpPauseReason::None)
         {
             std::fprintf(stderr, "hiding external cursor failed to resume immediately\n");
@@ -3541,8 +3606,14 @@ bool testTranslationParallaxLeadAndDamping()
         return false;
     }
 
-    // 5. Pause suppression via visible cursor.
+    // 5. Pause suppression via visible cursor (opt-in; default false does not suppress).
     tracker.setExternalCursorVisible(true);
+    if (!tracker.computeTranslationLeadOffset(0.020f, cfg, off))
+    {
+        std::fprintf(stderr, "default pauseOnVisibleCursor=false wrongly suppressed translation lead\n");
+        return false;
+    }
+    cfg.pauseOnVisibleCursor = true;
     if (tracker.computeTranslationLeadOffset(0.020f, cfg, off) || off[0] != 0.0f)
     {
         std::fprintf(stderr, "visible cursor did not suppress translation lead\n");
@@ -3815,6 +3886,76 @@ bool testProfileExportImportAndDpiOverride()
 
 } // namespace
 
+bool testInputPhaseLockedSwitchHysteresis()
+{
+    constexpr float kSens = 0.10f;
+    CameraTracker tracker;
+    // Lock onto PrevSimStart with a clear modulation wave where PrevSimStart == 1.00.
+    const int32_t lockSeq[] = { 12, -10, 14, -8, 16, -12, 10, -14, 12, -8, 16, -10, 14, -12, 10, -16, 12, -10 };
+    for (size_t i = 2; i < sizeof(lockSeq) / sizeof(lockSeq[0]); ++i)
+    {
+        const int32_t dStart = lockSeq[i];
+        const int32_t dPrev = lockSeq[i - 1];
+        const int32_t dPrev2 = lockSeq[i - 2];
+        const int32_t dEnd = dStart + ((i % 2 == 0) ? 3 : -3);
+        tracker.observeInputPhaseSample(static_cast<float>(dPrev) * kSens, 0.0f, dStart, 0, true, dEnd, 0, true, dPrev,
+                                        0, true, dPrev2, 0, true);
+    }
+    if (!tracker.isInputAnchorPhaseLocked() || tracker.detectedInputAnchorPhase() != InputAnchorPhase::PrevSimStart)
+    {
+        std::fprintf(stderr, "hysteresis test failed to lock PrevSimStart (phase=%d)\n",
+                     static_cast<int>(tracker.detectedInputAnchorPhase()));
+        return false;
+    }
+
+    // Feed a smooth ramp where PrevMidSimStart is ~1.00 and PrevSimStart is ~0.99 (gap ~0.01 < 0.04):
+    // must NOT flip away from the already-locked PrevSimStart phase (TLOU2 20:24:17 repro).
+    const int32_t smoothWave[] = { 4, 8, 12, 16, 20, 22, 20, 16, 12, 8, 4, 0, -4, -8, -12, -16, -20, -22, -20, -16 };
+    for (int rep = 0; rep < 2; ++rep)
+    {
+        for (size_t i = 2; i < sizeof(smoothWave) / sizeof(smoothWave[0]); ++i)
+        {
+            const int32_t dStart = smoothWave[i];
+            const int32_t dPrev = smoothWave[i - 1];
+            const int32_t dPrev2 = smoothWave[i - 2];
+            const int32_t dEnd = dStart + ((i % 2 == 0) ? 2 : -2);
+            const float yawDeg = 0.5f * static_cast<float>(dPrev + dPrev2) * kSens;
+            tracker.observeInputPhaseSample(yawDeg, 0.0f, dStart, 0, true, dEnd, 0, true, dPrev, 0, true, dPrev2, 0,
+                                            true);
+        }
+    }
+    float cStart = 0.0f, cEnd = 0.0f, cPrev = 0.0f, cPrevMid = 0.0f, cPrev2 = 0.0f;
+    tracker.inputPhaseCorrelations(cStart, cEnd, cPrev, cPrevMid, cPrev2);
+    if (tracker.detectedInputAnchorPhase() != InputAnchorPhase::PrevSimStart)
+    {
+        std::fprintf(stderr,
+                     "locked PrevSimStart wrongly flipped on tiny gap: phase=%d corr=(%.4f, %.4f, %.4f, %.4f, %.4f)\n",
+                     static_cast<int>(tracker.detectedInputAnchorPhase()), cStart, cEnd, cPrev, cPrevMid, cPrev2);
+        return false;
+    }
+
+    // Genuine phase shift (SimStart=1.00 vs PrevSimStart low): MUST switch cleanly.
+    const int32_t shiftSeq[] = { 14, -12, 16, -14, 12, -16, 10, -10 };
+    int32_t prev1 = 0;
+    int32_t prev2 = 0;
+    for (int i = 0; i < 48; ++i)
+    {
+        const int32_t dStart = shiftSeq[i % 8];
+        const int32_t dEnd = dStart + ((i % 2 == 0) ? 4 : -4);
+        tracker.observeInputPhaseSample(static_cast<float>(dStart) * kSens, 0.0f, dStart, 0, true, dEnd, 0, true, prev1,
+                                        0, true, prev2, 0, true);
+        prev2 = prev1;
+        prev1 = dStart;
+    }
+    if (tracker.detectedInputAnchorPhase() != InputAnchorPhase::SimStart)
+    {
+        std::fprintf(stderr, "genuine phase shift failed to switch to SimStart (phase=%d)\n",
+                     static_cast<int>(tracker.detectedInputAnchorPhase()));
+        return false;
+    }
+    return true;
+}
+
 int main()
 {
     if (!testRingLookupAndFallback())
@@ -3912,6 +4053,8 @@ int main()
     if (!testContinuousFovExponentAndMouseAccel())
         return 1;
     if (!testProfileExportImportAndDpiOverride())
+        return 1;
+    if (!testInputPhaseLockedSwitchHysteresis())
         return 1;
     std::printf("test_camera_tracker: all tests passed\n");
     return 0;
