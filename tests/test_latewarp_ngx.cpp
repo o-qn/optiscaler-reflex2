@@ -647,6 +647,16 @@ bool testMotionVectorsPremulUiEvalFlagsAndExplicitFrameId()
         return false;
 
     float mats[4][16] {};
+
+    // Fresh session that has never bound MVs must NOT write MV.Scale.X/Y.
+    LatewarpInputs initialNullIn = makeInputs(1920u, 1080u, mats, false, 28u);
+    initialNullIn.motionVectors = nullptr;
+    if (!s.evaluate(kDummyCmdList, initialNullIn) || !mock.floats.empty())
+    {
+        std::fprintf(stderr, "fresh null-MV session unexpectedly wrote MV.Scale floats\n");
+        return false;
+    }
+
     LatewarpInputs in = makeInputs(1920u, 1080u, mats, false, 28u);
     in.motionVectors = kDummyMv;
     in.mvWidth = 1280u;
@@ -679,20 +689,42 @@ bool testMotionVectorsPremulUiEvalFlagsAndExplicitFrameId()
         return false;
     }
 
-    // Legacy behavior preserved when usePremultiplyUiAlpha == false and backbuffer == nullptr.
-    // MV.Scale.X/Y must NOT be written when MotionVectors == nullptr (matches v0.7.3/v0.8.0).
+    // Transitioning mv != nullptr -> mv == nullptr must reset MV.Scale.X/Y to 0.0f once
+    // so stale values never persist on params_.
     mock.floats.clear();
     LatewarpInputs legacyIn = makeInputs(1920u, 1080u, mats, false, 28u);
     legacyIn.backbuffer = nullptr;
     legacyIn.uiColorAlpha = kDummyUi;
     legacyIn.usePremultiplyUiAlpha = false;
     if (!s.evaluate(kDummyCmdList, legacyIn) || mock.resources["MotionVectors"] != nullptr ||
-        mock.uints["Latewarp.MotionVectors.Subrect.Width"] != 0u || !mock.floats.empty() ||
+        mock.uints["Latewarp.MotionVectors.Subrect.Width"] != 0u || mock.floats.size() != 2u ||
+        mock.floats["MV.Scale.X"] != 0.0f || mock.floats["MV.Scale.Y"] != 0.0f ||
         mock.resources["Latewarp.UIColorAlpha"] != nullptr || mock.uints["Latewarp.UIColorAlpha.Subrect.Width"] != 0u ||
         mock.uints["Latewarp.UsePremultiplyUIAlpha"] != 0u || mock.uints["Latewarp.EvalFlags"] != 0u ||
-        mock.uints["Latewarp.FrameID"] != 1u)
+        mock.uints["Latewarp.FrameID"] != 2u)
     {
-        std::fprintf(stderr, "legacy non-premul / null-MV behavior mismatch\n");
+        std::fprintf(stderr, "MV.Scale reset transition / legacy non-premul behavior mismatch\n");
+        return false;
+    }
+
+    // Second consecutive null-MV frame must not emit redundant MV.Scale writes.
+    mock.floats.clear();
+    if (!s.evaluate(kDummyCmdList, legacyIn) || !mock.floats.empty())
+    {
+        std::fprintf(stderr, "second null-MV frame unexpectedly rewrote MV.Scale floats\n");
+        return false;
+    }
+
+    // Bind MVs again, then releaseFeature() must reset mvScaleWritten_ so a subsequent null-MV
+    // evaluation emits no MV.Scale writes.
+    mock.floats.clear();
+    if (!s.evaluate(kDummyCmdList, in) || mock.floats.size() != 2u)
+        return false;
+    s.releaseFeature();
+    mock.floats.clear();
+    if (!s.evaluate(kDummyCmdList, legacyIn) || !mock.floats.empty())
+    {
+        std::fprintf(stderr, "releaseFeature() failed to reset mvScaleWritten_\n");
         return false;
     }
 

@@ -3972,7 +3972,8 @@ bool testLockedSensDampingAndRealShift()
     }
 
     // Feed alternating +-7% bursts around 0.110 (mimicking TLOU2 11.7% pp oscillation).
-    // Locked EMA damping (0.07) must keep excursion well below the old 0.25 alpha swing.
+    // Locked EMA damping (0.015) must keep excursion tightly bounded under both short (8-frame)
+    // and sustained (30-frame / 0.5 s @ 60 FPS) noise bursts.
     float minYaw = tracker.measuredYawDegPerCount();
     float maxYaw = minYaw;
     for (int i = 0; i < 60; ++i)
@@ -3985,10 +3986,28 @@ bool testLockedSensDampingAndRealShift()
         maxYaw = (std::max) (maxYaw, cur);
     }
     const float ppPct = ((maxYaw - minYaw) / kBaseSens) * 100.0f;
-    if (ppPct > 6.5f)
+    if (ppPct > 2.5f)
     {
-        std::fprintf(stderr, "locked sens swung too much under +-7%% noise: [%.4f, %.4f] (%.2f%% pp)\n", minYaw, maxYaw,
-                     ppPct);
+        std::fprintf(stderr, "locked sens swung too much under 8-frame +-7%% noise: [%.4f, %.4f] (%.2f%% pp)\n", minYaw,
+                     maxYaw, ppPct);
+        return false;
+    }
+
+    float burstMin = tracker.measuredYawDegPerCount();
+    float burstMax = burstMin;
+    for (int i = 0; i < 30; ++i)
+    {
+        const float yawDeg = -20.0f * kBaseSens * 1.07f;
+        tracker.updateCalibrationFromAngles(yawDeg, -20.0f * kBaseSens, 20, 20, 20, 20, 16667ull);
+        const float cur = tracker.measuredYawDegPerCount();
+        burstMin = (std::min) (burstMin, cur);
+        burstMax = (std::max) (burstMax, cur);
+    }
+    const float burstPpPct = ((burstMax - burstMin) / kBaseSens) * 100.0f;
+    if (burstPpPct >= 5.0f)
+    {
+        std::fprintf(stderr, "locked sens swung too much under 30-frame +7%% burst: [%.4f, %.4f] (%.2f%% pp)\n",
+                     burstMin, burstMax, burstPpPct);
         return false;
     }
 
@@ -4417,6 +4436,104 @@ bool testInputAnchorPhaseMultiplierCache()
     return true;
 }
 
+bool testFgAnchorCapConsistencyAndReversal()
+{
+    CameraTracker tracker;
+    WarpConfig cfg {};
+    cfg.enabled = true;
+    cfg.autoSensitivity = false;
+    cfg.sensitivityYawDegPerCount = 0.10f;
+    cfg.sensitivityPitchDegPerCount = 0.10f;
+    cfg.latencyReduction = 1.0f;
+    cfg.maxAngleDeg = 2.48f;
+    cfg.fovScaledMaxAngle = false;
+
+    const auto worldYawDeg = [](const CameraConstants& c) -> float
+    { return math::radToDeg(std::atan2(c.fwd.x, c.fwd.z)); };
+
+    const CameraConstants anchor = makeCam(10, 0.0f, 0.0f);
+    const float subframeYaws[4] = { -1.5f, -1.0f, -0.5f, 0.0f };
+
+    // 1. Reversal above maxAngleDeg (prev=-2 deg, anchor=0 deg, anchorDx=-30 => -3.0 deg):
+    //    all subframes (f1/4..base) must converge to the exact same capped world target yaw.
+    float revTargetWorldYaws[4] {};
+    for (int i = 0; i < 4; ++i)
+    {
+        const CameraConstants src = makeCam(10, subframeYaws[i], 0.0f);
+        CameraConstants target {};
+        float yawOut = 0.0f;
+        float pitchOut = 0.0f;
+        WarpPauseReason pause = WarpPauseReason::None;
+        if (!tracker.computeTargetCameraFromAnchor(src, anchor, -30, 0, cfg, target, yawOut, pitchOut, pause))
+        {
+            std::fprintf(stderr, "reversal consistency test failed at subframe %d\n", i);
+            return false;
+        }
+        revTargetWorldYaws[i] = worldYawDeg(target);
+        if (std::fabs(revTargetWorldYaws[i] - revTargetWorldYaws[0]) > 0.02f)
+        {
+            std::fprintf(stderr, "reversal subframe %d diverged: %.4f vs %.4f deg\n", i, revTargetWorldYaws[i],
+                         revTargetWorldYaws[0]);
+            return false;
+        }
+    }
+
+    // 2. Saturated forward pan (prev=-2 deg, anchor=0 deg, anchorDx=+90 => +9.0 deg):
+    //    every subframe relative warp must respect maxAngleDeg and world yaw must increase strictly monotonically.
+    float fwdWorldYaws[4] {};
+    for (int i = 0; i < 4; ++i)
+    {
+        const CameraConstants src = makeCam(10, subframeYaws[i], 0.0f);
+        CameraConstants target {};
+        float yawOut = 0.0f;
+        float pitchOut = 0.0f;
+        WarpPauseReason pause = WarpPauseReason::None;
+        if (!tracker.computeTargetCameraFromAnchor(src, anchor, 90, 0, cfg, target, yawOut, pitchOut, pause))
+        {
+            std::fprintf(stderr, "saturated forward pan test failed at subframe %d\n", i);
+            return false;
+        }
+        if (std::fabs(yawOut) > cfg.maxAngleDeg + 1e-4f)
+        {
+            std::fprintf(stderr, "saturated forward pan subframe %d exceeded maxAngleDeg: %.4f > %.4f\n", i, yawOut,
+                         cfg.maxAngleDeg);
+            return false;
+        }
+        fwdWorldYaws[i] = worldYawDeg(target);
+        if (i > 0 && !(fwdWorldYaws[i] > fwdWorldYaws[i - 1]))
+        {
+            std::fprintf(stderr, "saturated forward pan world yaw not monotonic: [%d]=%.4f <= [%d]=%.4f\n", i,
+                         fwdWorldYaws[i], i - 1, fwdWorldYaws[i - 1]);
+            return false;
+        }
+    }
+
+    // 3. sameBasis C0-continuity at lr=0.5 and lr=1.0 when saturated above maxAngleDeg.
+    for (float lr : { 0.5f, 1.0f })
+    {
+        cfg.latencyReduction = lr;
+        const CameraConstants nearAnchor = makeCam(10, -0.001f, 0.0f);
+        CameraConstants targetSame {};
+        CameraConstants targetNear {};
+        float yawSame = 0.0f, pitchSame = 0.0f;
+        float yawNear = 0.0f, pitchNear = 0.0f;
+        WarpPauseReason pause = WarpPauseReason::None;
+        if (!tracker.computeTargetCameraFromAnchor(anchor, anchor, 90, 0, cfg, targetSame, yawSame, pitchSame, pause) ||
+            !tracker.computeTargetCameraFromAnchor(nearAnchor, anchor, 90, 0, cfg, targetNear, yawNear, pitchNear,
+                                                   pause))
+        {
+            std::fprintf(stderr, "sameBasis continuity test failed at lr=%.2f\n", lr);
+            return false;
+        }
+        if (std::fabs(yawNear - yawSame) > 0.01f)
+        {
+            std::fprintf(stderr, "sameBasis discontinuity at lr=%.2f: near=%.4f same=%.4f\n", lr, yawNear, yawSame);
+            return false;
+        }
+    }
+    return true;
+}
+
 int main()
 {
     if (!testRingLookupAndFallback())
@@ -4526,6 +4643,8 @@ int main()
     if (!testInputAnchorPhaseModeCache())
         return 1;
     if (!testInputAnchorPhaseMultiplierCache())
+        return 1;
+    if (!testFgAnchorCapConsistencyAndReversal())
         return 1;
     std::printf("test_camera_tracker: all tests passed\n");
     return 0;

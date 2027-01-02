@@ -151,6 +151,7 @@ class LatewarpSession
 
     uint32_t matRingCursor_ = 0;
     float mats_[kMatrixRingSlots][4][16] {};
+    bool mvScaleWritten_ = false;
     std::string status_ = "not initialised";
 };
 
