@@ -649,4 +649,78 @@ inline float computeUnifiedFgMaxAngleDeg(float baseMaxDeg, float fgPhaseT, float
     return std::clamp(unified, 0.5f, safeBase);
 }
 
+// Latewarp.IsRenderedFrame policy:
+// - In 1x (!fgActive), every frame is genuinely rendered -> true (1u, matching v0.8.0).
+// - Under FG, only claim 1u when an explicit FG source verified real vs generated order;
+//   cadence-guessed auto FG stays false (0u) to avoid wrong-frame ghosting.
+inline bool computeIsRenderedFrame(bool fgActive, bool hasExplicitFgSource, bool isGenerated)
+{
+    return !fgActive || (hasExplicitFgSource && !isGenerated);
+}
+
+// Rejects stale/fallback cameras when updating native Turn-to-GPU latency while disabled.
+inline bool shouldUpdateDisabledNativeLatency(bool exactCameraMatch, bool streamlineCamFresh,
+                                              bool streamlineMarkersFresh, uint64_t nowUs, uint64_t anchorUs)
+{
+    return exactCameraMatch && streamlineCamFresh && streamlineMarkersFresh && nowUs > anchorUs &&
+           (nowUs - anchorUs) <= 150000ull;
+}
+
+// Resets latency EMAs across enable/disable toggles and FG multiplier transitions (e.g. 1x <-> 4x).
+inline bool shouldResetLatencyEmas(bool prevValid, bool prevEnabled, bool curEnabled, uint32_t prevFgMult,
+                                   uint32_t curFgMult)
+{
+    if (!prevValid)
+        return false;
+    if (prevEnabled != curEnabled)
+        return true;
+    return prevFgMult > 0u && curFgMult > 0u && prevFgMult != curFgMult;
+}
+
+// Resets the input-anchor phase probe on 1x <-> FG transitions or steady FG multiplier changes
+// so a phase locked under FG (e.g. simStart in 4x) does not persist after toggling to 1x.
+inline bool shouldResetInputAnchorPhaseOnFgChange(uint32_t prevFgMult, uint32_t curFgMult, bool curIsSteady)
+{
+    if (prevFgMult == 0u || curFgMult == 0u || prevFgMult == curFgMult)
+        return false;
+    const bool prevIsFg = prevFgMult > 1u;
+    const bool curIsFg = curFgMult > 1u;
+    if (prevIsFg != curIsFg)
+        return true;
+    return curIsSteady;
+}
+
+// Bounded fade-out state for small CameraStillDuringMouse exits in 1x (avoids hard ~0.5 deg snaps
+// to raw unwarped frames without ever holding stale warps over pause menus or large flicks).
+inline constexpr float kStillFadeDecay = 0.62f;
+inline constexpr float kStillFadeMinDeg = 0.04f;
+inline constexpr float kStillFadeMaxStartDeg = 2.5f;
+inline constexpr uint32_t kStillFadeMaxFrames = 8u;
+
+inline bool stepStillFadeOut(bool fgActive, float prevYawDeg, float prevPitchDeg, uint32_t& ioFramesUsed,
+                             float& outYawDeg, float& outPitchDeg)
+{
+    outYawDeg = 0.0f;
+    outPitchDeg = 0.0f;
+    if (fgActive || !std::isfinite(prevYawDeg) || !std::isfinite(prevPitchDeg) || ioFramesUsed >= kStillFadeMaxFrames)
+    {
+        ioFramesUsed = 0u;
+        return false;
+    }
+    const float magDeg = std::hypot(prevYawDeg, prevPitchDeg);
+    if (ioFramesUsed == 0u && magDeg > kStillFadeMaxStartDeg)
+        return false;
+    const float nextYaw = prevYawDeg * kStillFadeDecay;
+    const float nextPitch = prevPitchDeg * kStillFadeDecay;
+    if (std::hypot(nextYaw, nextPitch) < kStillFadeMinDeg)
+    {
+        ioFramesUsed = 0u;
+        return false;
+    }
+    ++ioFramesUsed;
+    outYawDeg = nextYaw;
+    outPitchDeg = nextPitch;
+    return true;
+}
+
 } // namespace reflex2

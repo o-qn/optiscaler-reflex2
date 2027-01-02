@@ -227,6 +227,14 @@ void FrameWarpEngine::shutdown()
     swapChainColorSpace_.store(kUnspecifiedColorSpace, std::memory_order_release);
     turnLatencyEmaMs_ = 0.0f;
     nativeLatencyEmaMs_ = 0.0f;
+    gpuQueueEmaMs_ = 0.0f;
+    hasPrevEnabledState_ = false;
+    prevEnabledState_ = false;
+    lastActiveFgMultiplier_ = 0u;
+    lastPhaseFgMultiplier_ = 0u;
+    lastWarpedYawDeg_ = 0.0f;
+    lastWarpedPitchDeg_ = 0.0f;
+    stillFadeFrames_ = 0u;
     for (uint32_t i = 0; i < kPresentSlots; ++i)
         pendingLatSamples_[i] = PendingLatencySample {};
     {
@@ -1853,8 +1861,28 @@ bool FrameWarpEngine::onBeforePresentEx(ID3D12CommandQueue* queue, ID3D12Resourc
         status_ = presentStatus_;
     };
 
+    const auto clearStillFade = [&]()
+    {
+        lastWarpedYawDeg_ = 0.0f;
+        lastWarpedPitchDeg_ = 0.0f;
+        stillFadeFrames_ = 0u;
+    };
+
+    const auto resetLatencyEmas = [&]()
+    {
+        nativeLatencyEmaMs_ = 0.0f;
+        turnLatencyEmaMs_ = 0.0f;
+        gpuQueueEmaMs_ = 0.0f;
+        presentStatus_.nativeTurnLatencyMs = 0.0f;
+        presentStatus_.turnLatencyMs = 0.0f;
+        presentStatus_.lastAnchorAgeMs = 0.0f;
+        for (uint32_t i = 0; i < kPresentSlots; ++i)
+            pendingLatSamples_[i].valid = false;
+    };
+
     const auto skipAndPause = [&](WarpPauseReason reason, WarpSkipBucket bucket) -> bool
     {
+        clearStillFade();
         pauseDrawAhead();
         reversalScaleEma_ = 1.0f;
         hasPrevBorderCam_ = false;
@@ -1964,10 +1992,19 @@ bool FrameWarpEngine::onBeforePresentEx(ID3D12CommandQueue* queue, ID3D12Resourc
 
         if (!presentConfig_.enabled)
         {
+            if (shouldResetLatencyEmas(hasPrevEnabledState_, prevEnabledState_, false, 0u, 0u))
+                resetLatencyEmas();
+            hasPrevEnabledState_ = true;
+            prevEnabledState_ = false;
+            lastActiveFgMultiplier_ = 0u;
+            clearStillFade();
+
+            const bool slCamFresh = isTimestampFreshUs(hasSeenStreamlineCam_, lastStreamlineCamUs_, presentNowUs);
+            const bool slMarkersFresh = isTimestampFreshUs(hasPresentingFrameId_, lastPresentStartUs_, presentNowUs);
             const uint32_t effectiveFrameId = hasPresentingFrameId_ ? presentingFrameId_ : frameId;
             CameraConstants cam {};
             bool exact = false;
-            if (cameraTracker_.findCamera(effectiveFrameId, cam, &exact))
+            if (slCamFresh && slMarkersFresh && cameraTracker_.findCamera(effectiveFrameId, cam, &exact) && exact)
             {
                 uint64_t simUs = 0;
                 uint64_t anchorUs = cam.timestampUs;
@@ -2005,7 +2042,7 @@ bool FrameWarpEngine::onBeforePresentEx(ID3D12CommandQueue* queue, ID3D12Resourc
                 if (foundSimUs)
                     anchorUs = simUs;
                 const uint64_t nowUs = RawMouseInput::nowUs();
-                if (nowUs > anchorUs && (nowUs - anchorUs) <= 150000ull)
+                if (shouldUpdateDisabledNativeLatency(exact, slCamFresh, slMarkersFresh, nowUs, anchorUs))
                 {
                     const float ageMs = static_cast<float>(nowUs - anchorUs) / 1000.0f;
                     presentStatus_.lastAnchorAgeMs = ageMs;
@@ -2049,6 +2086,11 @@ bool FrameWarpEngine::onBeforePresentEx(ID3D12CommandQueue* queue, ID3D12Resourc
             status_ = presentStatus_;
             return false;
         }
+
+        if (shouldResetLatencyEmas(hasPrevEnabledState_, prevEnabledState_, true, 0u, 0u))
+            resetLatencyEmas();
+        hasPrevEnabledState_ = true;
+        prevEnabledState_ = true;
 
         if (!queue || !backbuffer)
         {
@@ -2203,11 +2245,29 @@ bool FrameWarpEngine::onBeforePresentEx(ID3D12CommandQueue* queue, ID3D12Resourc
 
         if (fgPhase.overflow)
         {
+            clearStillFade();
             pauseDrawAhead();
             reversalScaleEma_ = 1.0f;
             recordWarpSkip(presentStatus_, WarpPauseReason::NoCameraConstants, WarpSkipBucket::Overflow);
             status_ = presentStatus_;
             return false;
+        }
+
+        const uint32_t curFgMultForState = (fgPhase.multiplier > 0u) ? fgPhase.multiplier : (hostFgActive ? 2u : 1u);
+        if (shouldResetLatencyEmas(true, true, true, lastActiveFgMultiplier_, curFgMultForState))
+            resetLatencyEmas();
+        lastActiveFgMultiplier_ = curFgMultForState;
+        if (shouldResetInputAnchorPhaseOnFgChange(lastPhaseFgMultiplier_, curFgMultForState, fgPhase.isSteady))
+        {
+            cameraTracker_.resetInputAnchorPhase();
+            loggedInputPhaseLock_ = false;
+            lastPhaseObservedFrameId_ = 0;
+            hasLastPhaseObservedFrameId_ = false;
+            lastPhaseFgMultiplier_ = curFgMultForState;
+        }
+        else if (lastPhaseFgMultiplier_ == 0u || fgPhase.isSteady)
+        {
+            lastPhaseFgMultiplier_ = curFgMultForState;
         }
 
         if (useUniversalPath)
@@ -2949,16 +3009,49 @@ bool FrameWarpEngine::onBeforePresentEx(ID3D12CommandQueue* queue, ID3D12Resourc
     float yawDeltaDeg = 0.0f;
     float pitchDeltaDeg = 0.0f;
     WarpPauseReason pauseReason = WarpPauseReason::None;
+    bool stillFadeActive = false;
     if (!cameraTracker_.computeTargetCameraFromAnchor(sourceCam, anchorCam, anchorDx, anchorDy, preRecordCfg, targetCam,
                                                       yawDeltaDeg, pitchDeltaDeg, pauseReason, reversalScale))
     {
-        if (pauseReason == WarpPauseReason::CameraStillDuringMouse || pauseReason == WarpPauseReason::CursorVisible)
+        if (pauseReason == WarpPauseReason::CameraStillDuringMouse)
         {
-            temporalHud_.reset();
-            if (useUniversalPath && mvSlot >= 0)
-                submitMvProbeOnly(queue, depthSlot, depthFromUpscaler, mvSlot);
+            float fadeYawDeg = 0.0f;
+            float fadePitchDeg = 0.0f;
+            if (stepStillFadeOut(fgActive, lastWarpedYawDeg_, lastWarpedPitchDeg_, stillFadeFrames_, fadeYawDeg,
+                                 fadePitchDeg))
+            {
+                Vec3 worldUpHint {};
+                const bool hasWorldUpHint = cameraTracker_.getWorldUpHint(worldUpHint);
+                targetCam = sourceCam;
+                math::rotateCameraBasis(sourceCam.right, sourceCam.up, sourceCam.fwd, math::degToRad(fadeYawDeg),
+                                        math::degToRad(fadePitchDeg), targetCam.right, targetCam.up, targetCam.fwd,
+                                        hasWorldUpHint ? &worldUpHint : nullptr);
+                yawDeltaDeg = fadeYawDeg;
+                pitchDeltaDeg = fadePitchDeg;
+                stillFadeActive = true;
+            }
+            else
+            {
+                temporalHud_.reset();
+                if (useUniversalPath && mvSlot >= 0)
+                    submitMvProbeOnly(queue, depthSlot, depthFromUpscaler, mvSlot);
+                return skipAndPause(pauseReason, bucketForPauseReason(pauseReason));
+            }
         }
-        return skipAndPause(pauseReason, bucketForPauseReason(pauseReason));
+        else
+        {
+            if (pauseReason == WarpPauseReason::CursorVisible)
+            {
+                temporalHud_.reset();
+                if (useUniversalPath && mvSlot >= 0)
+                    submitMvProbeOnly(queue, depthSlot, depthFromUpscaler, mvSlot);
+            }
+            return skipAndPause(pauseReason, bucketForPauseReason(pauseReason));
+        }
+    }
+    else
+    {
+        stillFadeFrames_ = 0u;
     }
 
     const Vec3 zeroPos { 0.0f, 0.0f, 0.0f };
@@ -3057,7 +3150,7 @@ bool FrameWarpEngine::onBeforePresentEx(ID3D12CommandQueue* queue, ID3D12Resourc
                                    latewarp_.consecutiveEvalFailures() < 2u;
 
     LateLatchMode activeLatchMode = LateLatchMode::Off;
-    if (presentConfig_.lateLatchMode != LateLatchMode::Off && calibReadyForLatch)
+    if (!stillFadeActive && presentConfig_.lateLatchMode != LateLatchMode::Off && calibReadyForLatch)
     {
         if (!twoStageAvailable)
         {
@@ -3283,63 +3376,73 @@ bool FrameWarpEngine::onBeforePresentEx(ID3D12CommandQueue* queue, ID3D12Resourc
     // Final fresh mouse refresh right before Latewarp; if mirror-pad fell back or mouse updated,
     // recompute cleanly, falling back to the pre-validated matrix if refresh cannot produce one.
     const WarpConfig postEffectiveCfg = buildEffectiveConfig(padPx, width, useMirrorPad, fgWarpScale);
-    int32_t freshDx = anchorDx;
-    int32_t freshDy = anchorDy;
-    uint64_t freshEndUs = finalEndUs;
-    float freshRevScale = reversalScale;
-    computeAnchorDelta(RawMouseInput::nowUs(), freshDx, freshDy, &freshEndUs, &freshRevScale);
-
-    CameraConstants freshTargetCam {};
-    float freshYawDeg = yawDeltaDeg;
-    float freshPitchDeg = pitchDeltaDeg;
-    WarpPauseReason freshPause = WarpPauseReason::None;
-    const bool refreshedOk = cameraTracker_.computeTargetCameraFromAnchor(sourceCam, anchorCam, freshDx, freshDy,
-                                                                          postEffectiveCfg, freshTargetCam, freshYawDeg,
-                                                                          freshPitchDeg, freshPause, freshRevScale);
-    if (refreshedOk)
+    if (!stillFadeActive)
     {
-        const Vec3 freshOrbitOffset =
-            math::computeOrbitEyeOffset(sourceCam.fwd, freshTargetCam.fwd, nextOrbitPivot.orbitMeters, sourceCam.right,
-                                        freshTargetCam.right, nextOrbitPivot.lateralMeters);
-        Mat4 freshW2V =
-            math::buildWorldToView(freshOrbitOffset, freshTargetCam.right, freshTargetCam.up, freshTargetCam.fwd,
-                                   math::isRightHandedViewToClip(freshTargetCam.viewToClip));
-        if (hasTransLead)
-            math::applyTranslationLeadToWorldToView(freshW2V, transLeadOffset);
-        Mat4 freshRenderedProj = sourceCam.viewToClip;
-        Mat4 freshTargetProj = math::applyProjectionZoom(freshTargetCam.viewToClip, presentConfig_.overscanZoomIn,
-                                                         presentConfig_.debugZoomOut);
-        if (useMirrorPad)
+        int32_t freshDx = anchorDx;
+        int32_t freshDy = anchorDy;
+        uint64_t freshEndUs = finalEndUs;
+        float freshRevScale = reversalScale;
+        computeAnchorDelta(RawMouseInput::nowUs(), freshDx, freshDy, &freshEndUs, &freshRevScale);
+
+        CameraConstants freshTargetCam {};
+        float freshYawDeg = yawDeltaDeg;
+        float freshPitchDeg = pitchDeltaDeg;
+        WarpPauseReason freshPause = WarpPauseReason::None;
+        const bool refreshedOk = cameraTracker_.computeTargetCameraFromAnchor(
+            sourceCam, anchorCam, freshDx, freshDy, postEffectiveCfg, freshTargetCam, freshYawDeg, freshPitchDeg,
+            freshPause, freshRevScale);
+        if (refreshedOk)
         {
-            freshRenderedProj.m[0] *= padLayout.invScaleX;
-            freshRenderedProj.m[5] *= padLayout.invScaleY;
-            freshRenderedProj.m[8] *= padLayout.invScaleX;
-            freshRenderedProj.m[9] *= padLayout.invScaleY;
-            freshTargetProj.m[0] *= padLayout.invScaleX;
-            freshTargetProj.m[5] *= padLayout.invScaleY;
-            freshTargetProj.m[8] *= padLayout.invScaleX;
-            freshTargetProj.m[9] *= padLayout.invScaleY;
+            const Vec3 freshOrbitOffset =
+                math::computeOrbitEyeOffset(sourceCam.fwd, freshTargetCam.fwd, nextOrbitPivot.orbitMeters,
+                                            sourceCam.right, freshTargetCam.right, nextOrbitPivot.lateralMeters);
+            Mat4 freshW2V =
+                math::buildWorldToView(freshOrbitOffset, freshTargetCam.right, freshTargetCam.up, freshTargetCam.fwd,
+                                       math::isRightHandedViewToClip(freshTargetCam.viewToClip));
+            if (hasTransLead)
+                math::applyTranslationLeadToWorldToView(freshW2V, transLeadOffset);
+            Mat4 freshRenderedProj = sourceCam.viewToClip;
+            Mat4 freshTargetProj = math::applyProjectionZoom(freshTargetCam.viewToClip, presentConfig_.overscanZoomIn,
+                                                             presentConfig_.debugZoomOut);
+            if (useMirrorPad)
+            {
+                freshRenderedProj.m[0] *= padLayout.invScaleX;
+                freshRenderedProj.m[5] *= padLayout.invScaleY;
+                freshRenderedProj.m[8] *= padLayout.invScaleX;
+                freshRenderedProj.m[9] *= padLayout.invScaleY;
+                freshTargetProj.m[0] *= padLayout.invScaleX;
+                freshTargetProj.m[5] *= padLayout.invScaleY;
+                freshTargetProj.m[8] *= padLayout.invScaleX;
+                freshTargetProj.m[9] *= padLayout.invScaleY;
+            }
+            float freshPayload[32] {};
+            if (math::buildLatewarpMatrixBuffer(freshPayload, freshW2V, freshTargetProj, centeredRenderedW2V,
+                                                freshRenderedProj))
+            {
+                anchorDx = freshDx;
+                anchorDy = freshDy;
+                finalEndUs = freshEndUs;
+                reversalScale = freshRevScale;
+                targetCam = freshTargetCam;
+                yawDeltaDeg = freshYawDeg;
+                pitchDeltaDeg = freshPitchDeg;
+                centeredTargetW2V = freshW2V;
+                renderedProjForWarp = freshRenderedProj;
+                targetProjForWarp = freshTargetProj;
+                std::memcpy(matrixPayload, freshPayload, sizeof(matrixPayload));
+            }
         }
-        float freshPayload[32] {};
-        if (math::buildLatewarpMatrixBuffer(freshPayload, freshW2V, freshTargetProj, centeredRenderedW2V,
-                                            freshRenderedProj))
+        else if (expectMirrorPad && !useMirrorPad)
         {
-            anchorDx = freshDx;
-            anchorDy = freshDy;
-            finalEndUs = freshEndUs;
-            reversalScale = freshRevScale;
-            targetCam = freshTargetCam;
-            yawDeltaDeg = freshYawDeg;
-            pitchDeltaDeg = freshPitchDeg;
-            centeredTargetW2V = freshW2V;
-            renderedProjForWarp = freshRenderedProj;
-            targetProjForWarp = freshTargetProj;
-            std::memcpy(matrixPayload, freshPayload, sizeof(matrixPayload));
+            // Recompute unpadded projection matrices if mirror-pad texture allocation failed.
+            renderedProjForWarp = sourceCam.viewToClip;
+            targetProjForWarp = targetProj;
+            math::buildLatewarpMatrixBuffer(matrixPayload, centeredTargetW2V, targetProjForWarp, centeredRenderedW2V,
+                                            renderedProjForWarp);
         }
     }
     else if (expectMirrorPad && !useMirrorPad)
     {
-        // Recompute unpadded projection matrices if mirror-pad texture allocation failed.
         renderedProjForWarp = sourceCam.viewToClip;
         targetProjForWarp = targetProj;
         math::buildLatewarpMatrixBuffer(matrixPayload, centeredTargetW2V, targetProjForWarp, centeredRenderedW2V,
@@ -3786,14 +3889,15 @@ bool FrameWarpEngine::onBeforePresentEx(ID3D12CommandQueue* queue, ID3D12Resourc
     inputs.depthWidth = useMirrorPad ? paddedDepthW_ : (depthW ? depthW : width);
     inputs.depthHeight = useMirrorPad ? paddedDepthH_ : (depthH ? depthH : height);
     inputs.depthInverted = depthInverted;
-    // Only claim IsRenderedFrame=1 when an explicit FG source verified real vs generated order;
-    // cadence-guessed auto mode and 1x keep 0u (matching v0.7.3).
-    inputs.isRenderedFrame = hasExplicitFgSource && !fgPhase.isGenerated;
+    inputs.isRenderedFrame = computeIsRenderedFrame(fgActive, hasExplicitFgSource, fgPhase.isGenerated);
     inputs.renderedWorldToView = centeredRenderedW2V.m;
     inputs.renderedViewToClip = renderedProjForWarp.m;
     inputs.targetWorldToView = centeredTargetW2V.m;
     inputs.targetViewToClip = targetProjForWarp.m;
     inputs.matrixBuffer = slot.matrixBuf;
+    static_assert(kPresentSlots == LatewarpSession::kMatrixRingSlots,
+                  "FrameWarpEngine::kPresentSlots must match LatewarpSession::kMatrixRingSlots");
+    inputs.slotIndex = presentSlotIdx;
 
     // If mirror-pad allocation fell back to unpadded dimensions and Latewarp must recreate,
     // fall back to single-stage Off for this recreate frame after draining prior GPU work.
@@ -4154,6 +4258,8 @@ bool FrameWarpEngine::onBeforePresentEx(ID3D12CommandQueue* queue, ID3D12Resourc
     presentStatus_.warpedThisFrame = true;
     presentStatus_.lastYawDeltaDeg = yawDeltaDeg;
     presentStatus_.lastPitchDeltaDeg = pitchDeltaDeg;
+    lastWarpedYawDeg_ = yawDeltaDeg;
+    lastWarpedPitchDeg_ = pitchDeltaDeg;
     ++presentStatus_.warpedFrames;
 
     drawAheadReachEmaSec_ = smoothDrawAheadReachSec(drawAheadReachEmaSec_, presentStatus_.lastAnchorAgeMs, fgActive);

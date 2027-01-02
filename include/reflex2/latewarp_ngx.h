@@ -90,11 +90,17 @@ struct LatewarpInputs
 
     // Optional 128-byte mapped upload buffer (Latewarp.MatrixBuffer).
     ID3D12Resource* matrixBuffer = nullptr;
+
+    // Optional ring slot index (0..kMatrixRingSlots-1) to keep CPU-side matrix arrays alive
+    // across concurrent in-flight EvaluateFeature submissions. UINT32_MAX auto-rotates internally.
+    uint32_t slotIndex = UINT32_MAX;
 };
 
 class LatewarpSession
 {
   public:
+    static constexpr uint32_t kMatrixRingSlots = 4u;
+
     ~LatewarpSession();
 
     bool init(ID3D12Device* device, const NgxD3D12Callbacks& callbacks, const std::wstring& featureDir,
@@ -143,7 +149,8 @@ class LatewarpSession
     bool tried_ = false;
     bool supported_ = false;
 
-    float mats_[4][16] {};
+    uint32_t matRingCursor_ = 0;
+    float mats_[kMatrixRingSlots][4][16] {};
     std::string status_ = "not initialised";
 };
 
