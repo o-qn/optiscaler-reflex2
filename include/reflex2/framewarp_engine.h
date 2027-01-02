@@ -687,9 +687,7 @@ class FrameWarpEngine
     bool prevEnabledState_ = false;
     uint32_t lastActiveFgMultiplier_ = 0u;
     uint32_t lastPhaseFgMultiplier_ = 0u;
-    uint32_t lastExplicitCurFrameId_ = 0u;
-    uint64_t lastExplicitCurFrameUs_ = 0ull;
-    float explicitBaseFrameMs_ = 0.0f;
+    ExplicitFgTimingTracker explicitFgTiming_ {};
     float lastWarpedYawDeg_ = 0.0f;
     float lastWarpedPitchDeg_ = 0.0f;
     uint32_t stillFadeFrames_ = 0u;
