@@ -43,11 +43,9 @@ void CameraTracker::reset()
     simEndCount_ = 0;
     simEndObserved_ = false;
     resetInputAnchorPhaseLocked();
-    currentPhaseModeFg_ = false;
-    hasCachedPhase1x_ = false;
-    cachedPhase1x_ = InputAnchorPhase::SimStart;
-    hasCachedPhaseFg_ = false;
-    cachedPhaseFg_ = InputAnchorPhase::SimStart;
+    hasCachedPhaseByMult_.fill(false);
+    cachedPhaseByMult_.fill(InputAnchorPhase::SimStart);
+    currentPhaseMult_ = 1u;
     fovBuckets_.fill(FovBucket {});
     activeBucket_ = 0;
     bucketTick_ = 0;
@@ -92,38 +90,32 @@ void CameraTracker::resetInputAnchorPhase()
     resetInputAnchorPhaseLocked();
 }
 
-void CameraTracker::switchInputAnchorPhaseMode(bool fgActive)
+void CameraTracker::switchInputAnchorPhaseMultiplier(uint32_t multiplier)
 {
+    const uint32_t clamped = (multiplier == 0u) ? 1u : (std::min) (multiplier, kMaxPhaseCacheMultiplier);
     std::scoped_lock lock(mutex_);
-    if (fgActive == currentPhaseModeFg_)
+    if (clamped == currentPhaseMult_)
         return;
 
     if (inputPhaseLocked_)
     {
-        if (currentPhaseModeFg_)
-        {
-            cachedPhaseFg_ = inputAnchorPhase_;
-            hasCachedPhaseFg_ = true;
-        }
-        else
-        {
-            cachedPhase1x_ = inputAnchorPhase_;
-            hasCachedPhase1x_ = true;
-        }
+        cachedPhaseByMult_[currentPhaseMult_] = inputAnchorPhase_;
+        hasCachedPhaseByMult_[currentPhaseMult_] = true;
     }
 
     resetInputAnchorPhaseLocked();
-    currentPhaseModeFg_ = fgActive;
+    currentPhaseMult_ = clamped;
 
-    const bool hasCached = fgActive ? hasCachedPhaseFg_ : hasCachedPhase1x_;
-    if (hasCached)
+    if (hasCachedPhaseByMult_[clamped])
     {
-        inputAnchorPhase_ = fgActive ? cachedPhaseFg_ : cachedPhase1x_;
+        inputAnchorPhase_ = cachedPhaseByMult_[clamped];
         inputPhaseLocked_ = true;
         // Allow switching immediately once a full switch window of fresh samples disagrees.
         samplesSincePhaseChange_ = kInputPhaseMinSwitchSamples;
     }
 }
+
+void CameraTracker::switchInputAnchorPhaseMode(bool fgActive) { switchInputAnchorPhaseMultiplier(fgActive ? 2u : 1u); }
 
 void CameraTracker::recordCamera(const CameraConstants& cam)
 {

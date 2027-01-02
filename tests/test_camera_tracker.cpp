@@ -4244,6 +4244,179 @@ bool testInputAnchorPhaseModeCache()
     return true;
 }
 
+bool testInputAnchorPhaseMultiplierCache()
+{
+    constexpr float kSens = 0.10f;
+    CameraTracker tracker;
+
+    const auto lockPhase = [&](InputAnchorPhase target) -> bool
+    {
+        if (target == InputAnchorPhase::PrevMidSimStart)
+        {
+            const int32_t wave[] = { 4, 8, 12, 16, 20, 22, 20, 16, 12, 8, 4, 0, -4, -8, -12, -16, -20, -22, -20, -16 };
+            for (size_t i = 2; i < sizeof(wave) / sizeof(wave[0]); ++i)
+            {
+                const int32_t dStart = wave[i];
+                const int32_t dEnd = dStart + ((i % 2 == 0) ? 2 : -2);
+                const int32_t dPrev = wave[i - 1];
+                const int32_t dPrev2 = wave[i - 2];
+                const float yawDeg = 0.5f * static_cast<float>(dPrev + dPrev2) * kSens;
+                tracker.observeInputPhaseSample(yawDeg, 0.0f, dStart, 0, true, dEnd, 0, true, dPrev, 0, true, dPrev2, 0,
+                                                true);
+            }
+        }
+        else
+        {
+            const int32_t wave[] = { 14, -12, 16, -14, 12, -16, 10, -10 };
+            int32_t prev1 = 0;
+            int32_t prev2 = 0;
+            for (int i = 0; i < 16; ++i)
+            {
+                const int32_t dStart = wave[i % 8];
+                const int32_t dEnd = (i % 2 == 0) ? (dStart + 10) : (dStart - 10);
+                int32_t driven = dStart;
+                if (target == InputAnchorPhase::SimEnd)
+                    driven = dEnd;
+                else if (target == InputAnchorPhase::PrevSimStart)
+                    driven = prev1;
+                else if (target == InputAnchorPhase::Prev2SimStart)
+                    driven = prev2;
+                tracker.observeInputPhaseSample(static_cast<float>(driven) * kSens, 0.0f, dStart, 0, true, dEnd, 0,
+                                                true, prev1, 0, true, prev2, 0, true);
+                prev2 = prev1;
+                prev1 = dStart;
+            }
+        }
+        return tracker.isInputAnchorPhaseLocked() && tracker.detectedInputAnchorPhase() == target;
+    };
+
+    // 1. Lock PrevMidSimStart in 1x.
+    if (!lockPhase(InputAnchorPhase::PrevMidSimStart))
+    {
+        std::fprintf(stderr, "mult phase cache failed to lock 1x PrevMidSimStart (phase=%d)\n",
+                     static_cast<int>(tracker.detectedInputAnchorPhase()));
+        return false;
+    }
+
+    // Same-multiplier calls (1u and 0u -> clamped 1u) must be no-ops preserving correlations.
+    float cStart = 0.0f, cEnd = 0.0f, cPrev = 0.0f, cMid = 0.0f, cPrev2 = 0.0f;
+    tracker.switchInputAnchorPhaseMultiplier(1u);
+    tracker.switchInputAnchorPhaseMultiplier(0u);
+    tracker.inputPhaseCorrelations(cStart, cEnd, cPrev, cMid, cPrev2);
+    if (!tracker.isInputAnchorPhaseLocked() ||
+        tracker.detectedInputAnchorPhase() != InputAnchorPhase::PrevMidSimStart || cMid <= 0.7f)
+    {
+        std::fprintf(stderr, "same-multiplier 1x/0u switch should be a no-op (locked=%d phase=%d mid=%.2f)\n",
+                     tracker.isInputAnchorPhaseLocked() ? 1 : 0, static_cast<int>(tracker.detectedInputAnchorPhase()),
+                     cMid);
+        return false;
+    }
+
+    // 2. 1x -> 2x: fresh probing, lock SimStart.
+    tracker.switchInputAnchorPhaseMultiplier(2u);
+    if (tracker.isInputAnchorPhaseLocked() || tracker.detectedInputAnchorPhase() != InputAnchorPhase::SimStart)
+    {
+        std::fprintf(stderr, "1x->2x first switch should start at SimStart [probing]\n");
+        return false;
+    }
+    if (!lockPhase(InputAnchorPhase::SimStart))
+    {
+        std::fprintf(stderr, "mult phase cache failed to lock 2x SimStart (phase=%d)\n",
+                     static_cast<int>(tracker.detectedInputAnchorPhase()));
+        return false;
+    }
+
+    // 3. 2x -> 4x: independent slot, fresh probing, lock PrevSimStart.
+    tracker.switchInputAnchorPhaseMultiplier(4u);
+    if (tracker.isInputAnchorPhaseLocked() || tracker.detectedInputAnchorPhase() != InputAnchorPhase::SimStart)
+    {
+        std::fprintf(stderr, "2x->4x first switch should start at SimStart [probing]\n");
+        return false;
+    }
+    if (!lockPhase(InputAnchorPhase::PrevSimStart))
+    {
+        std::fprintf(stderr, "mult phase cache failed to lock 4x PrevSimStart (phase=%d)\n",
+                     static_cast<int>(tracker.detectedInputAnchorPhase()));
+        return false;
+    }
+
+    // 4. 4x -> 6x: independent slot, fresh probing, lock SimEnd.
+    tracker.switchInputAnchorPhaseMultiplier(6u);
+    if (tracker.isInputAnchorPhaseLocked() || tracker.detectedInputAnchorPhase() != InputAnchorPhase::SimStart)
+    {
+        std::fprintf(stderr, "4x->6x first switch should start at SimStart [probing]\n");
+        return false;
+    }
+    if (!lockPhase(InputAnchorPhase::SimEnd))
+    {
+        std::fprintf(stderr, "mult phase cache failed to lock 6x SimEnd (phase=%d)\n",
+                     static_cast<int>(tracker.detectedInputAnchorPhase()));
+        return false;
+    }
+
+    // Clamping > kMaxPhaseCacheMultiplier (e.g. 9u -> 6u) must be a no-op while in 6x.
+    tracker.switchInputAnchorPhaseMultiplier(9u);
+    tracker.inputPhaseCorrelations(cStart, cEnd, cPrev, cMid, cPrev2);
+    if (!tracker.isInputAnchorPhaseLocked() || tracker.detectedInputAnchorPhase() != InputAnchorPhase::SimEnd ||
+        cEnd <= 0.7f)
+    {
+        std::fprintf(stderr, "same-multiplier clamped 9u->6u switch should be a no-op (locked=%d phase=%d end=%.2f)\n",
+                     tracker.isInputAnchorPhaseLocked() ? 1 : 0, static_cast<int>(tracker.detectedInputAnchorPhase()),
+                     cEnd);
+        return false;
+    }
+
+    // 5. 6x -> 4x -> 1x (and check 2x / 6x): each restores its independent cached phase with cleared correlations.
+    tracker.switchInputAnchorPhaseMultiplier(4u);
+    tracker.inputPhaseCorrelations(cStart, cEnd, cPrev, cMid, cPrev2);
+    if (!tracker.isInputAnchorPhaseLocked() || tracker.detectedInputAnchorPhase() != InputAnchorPhase::PrevSimStart ||
+        cPrev != 0.0f)
+    {
+        std::fprintf(stderr, "6x->4x failed to restore cached PrevSimStart (locked=%d phase=%d prev=%.2f)\n",
+                     tracker.isInputAnchorPhaseLocked() ? 1 : 0, static_cast<int>(tracker.detectedInputAnchorPhase()),
+                     cPrev);
+        return false;
+    }
+
+    tracker.switchInputAnchorPhaseMultiplier(1u);
+    tracker.inputPhaseCorrelations(cStart, cEnd, cPrev, cMid, cPrev2);
+    if (!tracker.isInputAnchorPhaseLocked() ||
+        tracker.detectedInputAnchorPhase() != InputAnchorPhase::PrevMidSimStart || cMid != 0.0f)
+    {
+        std::fprintf(stderr, "4x->1x failed to restore cached PrevMidSimStart (locked=%d phase=%d mid=%.2f)\n",
+                     tracker.isInputAnchorPhaseLocked() ? 1 : 0, static_cast<int>(tracker.detectedInputAnchorPhase()),
+                     cMid);
+        return false;
+    }
+
+    tracker.switchInputAnchorPhaseMultiplier(2u);
+    if (!tracker.isInputAnchorPhaseLocked() || tracker.detectedInputAnchorPhase() != InputAnchorPhase::SimStart)
+    {
+        std::fprintf(stderr, "1x->2x failed to restore cached SimStart\n");
+        return false;
+    }
+
+    tracker.switchInputAnchorPhaseMultiplier(6u);
+    if (!tracker.isInputAnchorPhaseLocked() || tracker.detectedInputAnchorPhase() != InputAnchorPhase::SimEnd)
+    {
+        std::fprintf(stderr, "2x->6x failed to restore cached SimEnd\n");
+        return false;
+    }
+
+    // 6. reset() clears all cached multiplier slots.
+    tracker.reset();
+    for (uint32_t mult : { 2u, 4u, 6u, 1u })
+    {
+        tracker.switchInputAnchorPhaseMultiplier(mult);
+        if (tracker.isInputAnchorPhaseLocked() || tracker.detectedInputAnchorPhase() != InputAnchorPhase::SimStart)
+        {
+            std::fprintf(stderr, "reset() failed to clear cached phase for %ux\n", mult);
+            return false;
+        }
+    }
+    return true;
+}
+
 int main()
 {
     if (!testRingLookupAndFallback())
@@ -4351,6 +4524,8 @@ int main()
     if (!testResetInputAnchorPhasePreservesCalib())
         return 1;
     if (!testInputAnchorPhaseModeCache())
+        return 1;
+    if (!testInputAnchorPhaseMultiplierCache())
         return 1;
     std::printf("test_camera_tracker: all tests passed\n");
     return 0;

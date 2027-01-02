@@ -22,6 +22,7 @@ class CameraTracker
     static constexpr size_t kInputPhaseWindowSize = 48;
     static constexpr size_t kInputPhaseMinLockSamples = 8;
     static constexpr size_t kInputPhaseMinSwitchSamples = 16;
+    static constexpr uint32_t kMaxPhaseCacheMultiplier = 6u;
     static constexpr uint32_t kWorldUpConfirmFrames = 3;
     static constexpr uint32_t kMaxWorldUpVotes = 16;
     static constexpr uint32_t kFovBucketSettleFrames = 2;
@@ -65,9 +66,12 @@ class CameraTracker
     // while preserving locked sensitivity calibration, world-up hint, and pivot state.
     void resetInputAnchorPhase();
 
-    // Switches the input anchor phase estimator between 1x and FG modes, caching the last
-    // locked phase per mode so returning to a previously seen mode restores it immediately
-    // while restarting background correlation probing.
+    // Switches the input anchor phase estimator to the given FG multiplier (1..kMaxPhaseCacheMultiplier,
+    // with 0 treated as 1), caching the last locked phase per multiplier so returning to a previously
+    // seen multiplier restores it immediately while restarting background correlation probing.
+    void switchInputAnchorPhaseMultiplier(uint32_t multiplier);
+
+    // Compatibility wrapper delegating to switchInputAnchorPhaseMultiplier(fgActive ? 2u : 1u).
     void switchInputAnchorPhaseMode(bool fgActive);
 
     // Clamps mouse integration lookback start timestamp so queued/stalled frames never overshoot.
@@ -280,11 +284,9 @@ class CameraTracker
     float inputPhaseCorrPrevStart_ = 0.0f;
     float inputPhaseCorrPrevMid_ = 0.0f;
     float inputPhaseCorrPrev2_ = 0.0f;
-    bool currentPhaseModeFg_ = false;
-    bool hasCachedPhase1x_ = false;
-    InputAnchorPhase cachedPhase1x_ = InputAnchorPhase::SimStart;
-    bool hasCachedPhaseFg_ = false;
-    InputAnchorPhase cachedPhaseFg_ = InputAnchorPhase::SimStart;
+    std::array<bool, kMaxPhaseCacheMultiplier + 1u> hasCachedPhaseByMult_ {};
+    std::array<InputAnchorPhase, kMaxPhaseCacheMultiplier + 1u> cachedPhaseByMult_ {};
+    uint32_t currentPhaseMult_ = 1u;
 
     std::array<FovBucket, kFovBucketCount> fovBuckets_ {};
     size_t activeBucket_ = 0;
