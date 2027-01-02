@@ -61,6 +61,10 @@ class CameraTracker
     void inputPhaseCorrelations(float& outStart, float& outEnd, float& outPrevStart, float& outPrevMidStart,
                                 float& outPrev2Start) const;
 
+    // Resets only the input anchor phase estimator (e.g. across FG multiplier switches)
+    // while preserving locked sensitivity calibration, world-up hint, and pivot state.
+    void resetInputAnchorPhase();
+
     // Clamps mouse integration lookback start timestamp so queued/stalled frames never overshoot.
     static uint64_t clampMouseWindowStartUs(uint64_t frameTimestampUs, uint64_t targetEndUs, float maxWindowMs);
 
@@ -240,6 +244,7 @@ class CameraTracker
                                              bool nearPitchClamp);
     void updateWorldUpHintLocked(const CameraConstants& cam);
     void resetPivotLocked();
+    void resetInputAnchorPhaseLocked();
     void decayPivotWindowLocked(float keepFraction);
     void updatePivot(const CameraConstants& prevCam, const CameraConstants& curCam);
     void updateLinearVelocityLocked(const CameraConstants& prevCam, const CameraConstants& curCam);
@@ -313,6 +318,7 @@ class CameraTracker
     bool cameraStillDuringMouse_ = false;
     bool externalCursorVisible_ = false;
     bool pauseOnVisibleCursor_ = false;
+    mutable bool rollDiffActive_ = false;
 };
 
 } // namespace reflex2

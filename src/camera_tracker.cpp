@@ -42,17 +42,7 @@ void CameraTracker::reset()
     simEndWriteIndex_ = 0;
     simEndCount_ = 0;
     simEndObserved_ = false;
-    phaseWindow_.fill(InputPhaseSample {});
-    phaseNext_ = 0;
-    phaseCount_ = 0;
-    inputAnchorPhase_ = InputAnchorPhase::SimStart;
-    inputPhaseLocked_ = false;
-    samplesSincePhaseChange_ = 0;
-    inputPhaseCorrStart_ = 0.0f;
-    inputPhaseCorrEnd_ = 0.0f;
-    inputPhaseCorrPrevStart_ = 0.0f;
-    inputPhaseCorrPrevMid_ = 0.0f;
-    inputPhaseCorrPrev2_ = 0.0f;
+    resetInputAnchorPhaseLocked();
     fovBuckets_.fill(FovBucket {});
     activeBucket_ = 0;
     bucketTick_ = 0;
@@ -73,6 +63,28 @@ void CameraTracker::reset()
     stillExpectedDegAccum_ = 0.0f;
     cameraStillDuringMouse_ = false;
     externalCursorVisible_ = false;
+    rollDiffActive_ = false;
+}
+
+void CameraTracker::resetInputAnchorPhaseLocked()
+{
+    phaseWindow_.fill(InputPhaseSample {});
+    phaseNext_ = 0;
+    phaseCount_ = 0;
+    inputAnchorPhase_ = InputAnchorPhase::SimStart;
+    inputPhaseLocked_ = false;
+    samplesSincePhaseChange_ = 0;
+    inputPhaseCorrStart_ = 0.0f;
+    inputPhaseCorrEnd_ = 0.0f;
+    inputPhaseCorrPrevStart_ = 0.0f;
+    inputPhaseCorrPrevMid_ = 0.0f;
+    inputPhaseCorrPrev2_ = 0.0f;
+}
+
+void CameraTracker::resetInputAnchorPhase()
+{
+    std::scoped_lock lock(mutex_);
+    resetInputAnchorPhaseLocked();
 }
 
 void CameraTracker::recordCamera(const CameraConstants& cam)
@@ -793,9 +805,18 @@ void pushCalibrationSample(auto& axis, float sample, int32_t absCounts = 20, uin
     if (std::fabs(mid) > 0.001f && agree * 10 >= static_cast<int>(axis.count) * 6)
     {
         if (axis.known && (axis.perCount * mid) > 0.0f)
-            axis.perCount = axis.perCount * 0.75f + mid * 0.25f;
+        {
+            // Damp updates strongly once locked and agreeing with the current estimate so
+            // minor per-frame measurement noise does not swing locked sensitivity.
+            const bool lockedStable = (axis.trust >= CameraTracker::kTrustOn) && !axis.contradicted &&
+                                      (std::fabs(mid - axis.perCount) <= 0.25f * std::fabs(axis.perCount));
+            const float alpha = lockedStable ? 0.07f : 0.25f;
+            axis.perCount = axis.perCount * (1.0f - alpha) + mid * alpha;
+        }
         else
+        {
             axis.perCount = mid;
+        }
         axis.known = true;
     }
 }
@@ -2255,11 +2276,24 @@ bool CameraTracker::computeTargetCameraFromAnchor(const CameraConstants& rendere
         {
             const float rFromUp = math::vec3Dot(math::vec3Normalize(renderedFrom.right), wu);
             const float rTargUp = math::vec3Dot(math::vec3Normalize(fullTarget.right), wu);
-            hasRollDiff = std::fabs(rTargUp - rFromUp) > 0.015f; // ~0.86 deg roll difference
+            const float rollDiff = std::fabs(rTargUp - rFromUp);
+            std::scoped_lock lock(mutex_);
+            if (rollDiffActive_)
+            {
+                if (rollDiff < 0.008f)
+                    rollDiffActive_ = false;
+            }
+            else if (rollDiff > 0.015f)
+            {
+                rollDiffActive_ = true;
+            }
+            hasRollDiff = rollDiffActive_;
         }
         else
         {
             // Already rolled beyond inferWorldUp threshold -> preserve full SO(3) orientation.
+            std::scoped_lock lock(mutex_);
+            rollDiffActive_ = true;
             hasRollDiff = true;
         }
         if (hasRollDiff)

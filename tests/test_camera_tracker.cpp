@@ -3956,6 +3956,175 @@ bool testInputPhaseLockedSwitchHysteresis()
     return true;
 }
 
+bool testLockedSensDampingAndRealShift()
+{
+    CameraTracker tracker;
+    constexpr float kBaseSens = 0.110f;
+    // Lock yaw and pitch cleanly at 0.110 deg/count.
+    for (int i = 0; i < 20; ++i)
+        tracker.updateCalibrationFromAngles(-20.0f * kBaseSens, -20.0f * kBaseSens, 20, 20, 20, 20, 16667ull);
+    if (!tracker.isYawTrusted() || !tracker.isPitchTrusted() ||
+        std::fabs(tracker.measuredYawDegPerCount() - kBaseSens) > 0.003f)
+    {
+        std::fprintf(stderr, "locked sens damping test failed to lock base sens (yaw=%.4f trusted=%d)\n",
+                     tracker.measuredYawDegPerCount(), tracker.isYawTrusted() ? 1 : 0);
+        return false;
+    }
+
+    // Feed alternating +-7% bursts around 0.110 (mimicking TLOU2 11.7% pp oscillation).
+    // Locked EMA damping (0.07) must keep excursion well below the old 0.25 alpha swing.
+    float minYaw = tracker.measuredYawDegPerCount();
+    float maxYaw = minYaw;
+    for (int i = 0; i < 60; ++i)
+    {
+        const float factor = ((i / 8) % 2 == 0) ? 1.07f : 0.93f;
+        const float yawDeg = -20.0f * kBaseSens * factor;
+        tracker.updateCalibrationFromAngles(yawDeg, -20.0f * kBaseSens, 20, 20, 20, 20, 16667ull);
+        const float cur = tracker.measuredYawDegPerCount();
+        minYaw = (std::min) (minYaw, cur);
+        maxYaw = (std::max) (maxYaw, cur);
+    }
+    const float ppPct = ((maxYaw - minYaw) / kBaseSens) * 100.0f;
+    if (ppPct > 6.5f)
+    {
+        std::fprintf(stderr, "locked sens swung too much under +-7%% noise: [%.4f, %.4f] (%.2f%% pp)\n", minYaw, maxYaw,
+                     ppPct);
+        return false;
+    }
+
+    // Genuine 1.6x sensitivity shift must still re-lock cleanly via contradictionStreak.
+    constexpr float kNewSens = 0.110f * 1.6f;
+    for (int i = 0; i < 24; ++i)
+        tracker.updateCalibrationFromAngles(-20.0f * kNewSens, -20.0f * kBaseSens, 20, 20, 20, 20, 16667ull);
+    if (!tracker.isYawTrusted() || std::fabs(tracker.measuredYawDegPerCount() - kNewSens) > 0.015f)
+    {
+        std::fprintf(stderr, "real 1.6x sens shift failed to re-lock (yaw=%.4f expected=%.4f trusted=%d)\n",
+                     tracker.measuredYawDegPerCount(), kNewSens, tracker.isYawTrusted() ? 1 : 0);
+        return false;
+    }
+    return true;
+}
+
+bool testRollDiffHysteresis()
+{
+    auto makeRolledCam = [](uint32_t frameId, float yawDeg, float rollDeg) -> CameraConstants
+    {
+        CameraConstants c = makeCam(frameId, yawDeg, 0.0f);
+        const float r = math::degToRad(rollDeg);
+        const float cr = std::cos(r);
+        const float sr = std::sin(r);
+        const Vec3 baseR = c.right;
+        const Vec3 baseU = c.up;
+        c.right = math::vec3Add(math::vec3Scale(baseR, cr), math::vec3Scale(baseU, sr));
+        c.up = math::vec3Add(math::vec3Scale(baseR, -sr), math::vec3Scale(baseU, cr));
+        c.worldToView = math::buildWorldToView(c.pos, c.right, c.up, c.fwd, false);
+        return c;
+    };
+
+    CameraTracker tracker;
+    WarpConfig cfg {};
+    cfg.enabled = true;
+    cfg.autoSensitivity = false;
+    cfg.sensitivityYawDegPerCount = 0.10f;
+    cfg.sensitivityPitchDegPerCount = 0.10f;
+    cfg.latencyReduction = 0.5f;
+    cfg.preserveCameraRoll = true;
+    cfg.maxAngleDeg = 20.0f;
+
+    const CameraConstants renderedFrom = makeRolledCam(1, 0.0f, 0.0f);
+    auto evalRoll = [&](float anchorRollDeg) -> float
+    {
+        const CameraConstants anchor = makeRolledCam(2, 10.0f, anchorRollDeg);
+        CameraConstants target {};
+        float yawOut = 0.0f;
+        float pitchOut = 0.0f;
+        WarpPauseReason pause = WarpPauseReason::None;
+        if (!tracker.computeTargetCameraFromAnchor(renderedFrom, anchor, 0, 0, cfg, target, yawOut, pitchOut, pause))
+            return -1.0f;
+        return std::fabs(target.right.y);
+    };
+
+    // 1. Inside deadband [0.008, 0.015] from idle (~0.70 deg): stays in yaw/pitch branch (roll flattened to ~0).
+    const float initMid = evalRoll(0.70f);
+    if (initMid < 0.0f || initMid > 1e-4f)
+    {
+        std::fprintf(stderr, "roll hysteresis wrongly entered SO(3) inside deadband (|r.y|=%.5f)\n", initMid);
+        return false;
+    }
+
+    // 2. Above 0.015 (~1.50 deg): enters SO(3) branch and preserves half roll (~0.0131).
+    const float entered = evalRoll(1.50f);
+    if (entered < 0.005f)
+    {
+        std::fprintf(stderr, "roll hysteresis failed to enter SO(3) above 0.015 (|r.y|=%.5f)\n", entered);
+        return false;
+    }
+
+    // 3. Back inside deadband (~0.70 deg, sin=0.0122 and ~0.52 deg, sin=0.0091): must STAY in SO(3) branch.
+    const float heldMid = evalRoll(0.70f);
+    const float heldLow = evalRoll(0.52f);
+    if (heldMid < 0.003f || heldLow < 0.002f)
+    {
+        std::fprintf(stderr, "roll hysteresis exited early inside deadband (mid=%.5f low=%.5f)\n", heldMid, heldLow);
+        return false;
+    }
+
+    // 4. Below 0.008 (~0.25 deg, sin=0.0044): exits SO(3) branch cleanly back to yaw/pitch.
+    const float exited = evalRoll(0.25f);
+    if (exited < 0.0f || exited > 1e-4f)
+    {
+        std::fprintf(stderr, "roll hysteresis failed to exit SO(3) below 0.008 (|r.y|=%.5f)\n", exited);
+        return false;
+    }
+    return true;
+}
+
+bool testResetInputAnchorPhasePreservesCalib()
+{
+    CameraTracker tracker;
+    // Establish world-up hint and locked sensitivity.
+    for (uint32_t f = 1; f <= 5; ++f)
+        tracker.recordCamera(makeCam(f, 0.0f, 0.0f));
+    for (int i = 0; i < 16; ++i)
+        tracker.updateCalibrationFromAngles(-2.0f, -2.0f, 20, 20, 20, 20, 16667ull);
+
+    // Lock PrevSimStart phase.
+    const int32_t seq[] = { 12, -10, 14, -8, 16, -12, 10, -14, 12, -8, 16, -10, 14, -12, 10, -16 };
+    for (size_t i = 1; i < sizeof(seq) / sizeof(seq[0]); ++i)
+        tracker.observeInputPhaseSample(static_cast<float>(seq[i - 1]) * 0.10f, 0.0f, seq[i], 0, true, seq[i], 0, false,
+                                        seq[i - 1], 0, true);
+
+    if (!tracker.isYawTrusted() || !tracker.isPitchTrusted() || !tracker.isInputAnchorPhaseLocked() ||
+        tracker.detectedInputAnchorPhase() != InputAnchorPhase::PrevSimStart)
+    {
+        std::fprintf(stderr, "resetInputAnchorPhase setup failed\n");
+        return false;
+    }
+    const float yawBefore = tracker.measuredYawDegPerCount();
+    Vec3 upBefore {};
+    const bool hadUpBefore = tracker.getWorldUpHint(upBefore);
+
+    tracker.resetInputAnchorPhase();
+
+    float cStart = 1.0f, cEnd = 1.0f, cPrev = 1.0f, cMid = 1.0f, cPrev2 = 1.0f;
+    tracker.inputPhaseCorrelations(cStart, cEnd, cPrev, cMid, cPrev2);
+    Vec3 upAfter {};
+    const bool hadUpAfter = tracker.getWorldUpHint(upAfter);
+    if (tracker.isInputAnchorPhaseLocked() || tracker.detectedInputAnchorPhase() != InputAnchorPhase::SimStart ||
+        cStart != 0.0f || cEnd != 0.0f || cPrev != 0.0f || cMid != 0.0f || cPrev2 != 0.0f)
+    {
+        std::fprintf(stderr, "resetInputAnchorPhase failed to clear phase state\n");
+        return false;
+    }
+    if (!tracker.isYawTrusted() || !tracker.isPitchTrusted() ||
+        std::fabs(tracker.measuredYawDegPerCount() - yawBefore) > 1e-6f || hadUpAfter != hadUpBefore)
+    {
+        std::fprintf(stderr, "resetInputAnchorPhase wrongly modified locked calib or world-up\n");
+        return false;
+    }
+    return true;
+}
+
 int main()
 {
     if (!testRingLookupAndFallback())
@@ -4055,6 +4224,12 @@ int main()
     if (!testProfileExportImportAndDpiOverride())
         return 1;
     if (!testInputPhaseLockedSwitchHysteresis())
+        return 1;
+    if (!testLockedSensDampingAndRealShift())
+        return 1;
+    if (!testRollDiffHysteresis())
+        return 1;
+    if (!testResetInputAnchorPhasePreservesCalib())
         return 1;
     std::printf("test_camera_tracker: all tests passed\n");
     return 0;
