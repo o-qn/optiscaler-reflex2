@@ -4,6 +4,7 @@
 #include "reflex2/types.h"
 
 #include <algorithm>
+#include <array>
 #include <cmath>
 #include <cstdint>
 #include <limits>
@@ -793,5 +794,159 @@ inline bool stepStillFadeOut(bool fgActive, float prevYawDeg, float prevPitchDeg
     outPitchDeg = nextPitch;
     return true;
 }
+
+struct ExplicitFgTimingResult
+{
+    float baseMs = 0.0f;
+    float spanMs = 0.0f;
+    uint64_t targetEarlierUs = 0ull;
+};
+
+// Tracks per-subIndex arrival timing relative to the real (base) present for explicit FG sources
+// (e.g. XeFGPacing hints, DlssgQueue). Compensates non-linear burst clumping under FgTimingMode::Auto
+// without adding latency when presents are already evenly spaced.
+class ExplicitFgTimingTracker
+{
+  public:
+    static constexpr uint32_t kMaxMult = 6u;
+    static constexpr uint64_t kMinBaseUs = 2000ull;
+    static constexpr uint64_t kMaxBaseUs = 250000ull;
+
+    void reset()
+    {
+        activeMult_ = 0u;
+        lastCurFrameId_ = 0u;
+        lastCurFrameStartUs_ = 0ull;
+        baseFrameUs_ = 0ull;
+        cycleFrameId_ = 0u;
+        subPresentUs_.fill(0ull);
+        subPresentValid_.fill(false);
+        beforeBaseUs_.fill(0ull);
+        beforeBaseValid_.fill(false);
+    }
+
+    ExplicitFgTimingResult observe(uint32_t curFrameId, uint32_t multiplier, uint32_t subIndex, bool isGenerated,
+                                   uint64_t presentNowUs, FgTimingMode timingMode)
+    {
+        const uint32_t mult = std::clamp(multiplier, 1u, kMaxMult);
+        const uint32_t sub = (std::min) (subIndex, mult - 1u);
+        if (mult <= 1u)
+        {
+            reset();
+            return {};
+        }
+        if (activeMult_ != mult)
+        {
+            reset();
+            activeMult_ = mult;
+        }
+
+        // Track base frame period via curFrameId transitions (or subIndex == 0 when curFrameId == 0).
+        if (curFrameId != 0u)
+        {
+            if (curFrameId != lastCurFrameId_)
+            {
+                if (lastCurFrameId_ != 0u && lastCurFrameStartUs_ != 0ull && presentNowUs > lastCurFrameStartUs_)
+                {
+                    const uint64_t rawDtUs = presentNowUs - lastCurFrameStartUs_;
+                    if (rawDtUs >= kMinBaseUs && rawDtUs <= kMaxBaseUs)
+                    {
+                        baseFrameUs_ = (baseFrameUs_ > 0ull) ? ((baseFrameUs_ * 3ull + rawDtUs) / 4ull) : rawDtUs;
+                    }
+                }
+                lastCurFrameId_ = curFrameId;
+                lastCurFrameStartUs_ = presentNowUs;
+            }
+        }
+        else if (sub == 0u)
+        {
+            if (lastCurFrameStartUs_ != 0ull && presentNowUs > lastCurFrameStartUs_)
+            {
+                const uint64_t rawDtUs = presentNowUs - lastCurFrameStartUs_;
+                if (rawDtUs >= kMinBaseUs && rawDtUs <= kMaxBaseUs)
+                {
+                    baseFrameUs_ = (baseFrameUs_ > 0ull) ? ((baseFrameUs_ * 3ull + rawDtUs) / 4ull) : rawDtUs;
+                }
+            }
+            lastCurFrameStartUs_ = presentNowUs;
+        }
+
+        // Per-subIndex arrival timing relative to the cycle's real (base) present.
+        if ((curFrameId != 0u && curFrameId != cycleFrameId_) || (curFrameId == 0u && sub == 0u))
+        {
+            subPresentValid_.fill(false);
+            cycleFrameId_ = curFrameId;
+        }
+
+        if (isGenerated && (sub + 1u) < mult)
+        {
+            subPresentUs_[sub] = presentNowUs;
+            subPresentValid_[sub] = true;
+        }
+        else if (!isGenerated)
+        {
+            for (uint32_t s = 0u; s + 1u < mult; ++s)
+            {
+                if (subPresentValid_[s] && presentNowUs >= subPresentUs_[s])
+                {
+                    const uint64_t dtBeforeBase = presentNowUs - subPresentUs_[s];
+                    if (dtBeforeBase <= kMaxBaseUs)
+                    {
+                        beforeBaseUs_[s] =
+                            beforeBaseValid_[s] ? ((beforeBaseUs_[s] * 3ull + dtBeforeBase) / 4ull) : dtBeforeBase;
+                        beforeBaseValid_[s] = true;
+                    }
+                }
+            }
+            subPresentValid_.fill(false);
+        }
+
+        uint64_t targetEarlierUs = 0ull;
+        if (isGenerated && baseFrameUs_ > 0ull)
+        {
+            const uint64_t idealBeforeBaseUs =
+                (baseFrameUs_ * static_cast<uint64_t>(mult - 1u - sub)) / static_cast<uint64_t>(mult);
+            if (timingMode == FgTimingMode::Spaced)
+            {
+                targetEarlierUs = 0ull;
+            }
+            else if (timingMode == FgTimingMode::Original)
+            {
+                targetEarlierUs = idealBeforeBaseUs;
+            }
+            else
+            {
+                if (beforeBaseValid_[sub])
+                {
+                    targetEarlierUs =
+                        (idealBeforeBaseUs > beforeBaseUs_[sub]) ? (idealBeforeBaseUs - beforeBaseUs_[sub]) : 0ull;
+                }
+                else if (beforeBaseValid_[0] && mult > 1u)
+                {
+                    const uint64_t est =
+                        (beforeBaseUs_[0] * static_cast<uint64_t>(mult - 1u - sub)) / static_cast<uint64_t>(mult - 1u);
+                    targetEarlierUs = (idealBeforeBaseUs > est) ? (idealBeforeBaseUs - est) : 0ull;
+                }
+            }
+        }
+
+        return ExplicitFgTimingResult {
+            baseFrameUs_ > 0ull ? (static_cast<float>(baseFrameUs_) / 1000.0f) : 0.0f,
+            beforeBaseValid_[0] ? (static_cast<float>(beforeBaseUs_[0]) / 1000.0f) : 0.0f,
+            targetEarlierUs,
+        };
+    }
+
+  private:
+    uint32_t activeMult_ = 0u;
+    uint32_t lastCurFrameId_ = 0u;
+    uint64_t lastCurFrameStartUs_ = 0ull;
+    uint64_t baseFrameUs_ = 0ull;
+    uint32_t cycleFrameId_ = 0u;
+    std::array<uint64_t, kMaxMult> subPresentUs_ {};
+    std::array<bool, kMaxMult> subPresentValid_ {};
+    std::array<uint64_t, kMaxMult> beforeBaseUs_ {};
+    std::array<bool, kMaxMult> beforeBaseValid_ {};
+};
 
 } // namespace reflex2

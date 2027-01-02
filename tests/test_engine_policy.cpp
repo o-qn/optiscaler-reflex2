@@ -904,6 +904,124 @@ void testIsRenderedFrameLatencyResetAndStillFade()
     CHECK(std::fabs(outYaw) < 1e-6f && std::fabs(outPitch) < 1e-6f);
 }
 
+void testExplicitFgTimingTracker()
+{
+    auto approx = [](double a, double b, double tol) { return std::fabs(a - b) <= tol; };
+
+    // 1. 2x uneven XeFG (6.3 ms / 11.2 ms, 17.5 ms base) under Auto.
+    {
+        ExplicitFgTimingTracker tr;
+        ExplicitFgTimingResult lastGen {};
+        ExplicitFgTimingResult lastBase {};
+        uint64_t t = 1000000ull;
+        for (uint32_t f = 1u; f <= 8u; ++f)
+        {
+            lastGen = tr.observe(f, 2u, 0u, true, t, FgTimingMode::Auto);
+            lastBase = tr.observe(f, 2u, 1u, false, t + 6300ull, FgTimingMode::Auto);
+            t += 17500ull;
+        }
+        CHECK(approx(lastGen.baseMs, 17.5, 0.1));
+        CHECK(approx(lastGen.spanMs, 6.3, 0.1));
+        CHECK(approx(static_cast<double>(lastGen.targetEarlierUs), 2450.0, 100.0));
+        CHECK(lastBase.targetEarlierUs == 0ull);
+    }
+
+    // 2. 4x non-linear XeFG burst (0.0, 2.2, 4.4, 13.6 ms, 33.3 ms base) under Auto.
+    {
+        ExplicitFgTimingTracker tr;
+        ExplicitFgTimingResult r[4] {};
+        uint64_t t = 1000000ull;
+        for (uint32_t f = 1u; f <= 8u; ++f)
+        {
+            r[0] = tr.observe(f, 4u, 0u, true, t + 0ull, FgTimingMode::Auto);
+            r[1] = tr.observe(f, 4u, 1u, true, t + 2200ull, FgTimingMode::Auto);
+            r[2] = tr.observe(f, 4u, 2u, true, t + 4400ull, FgTimingMode::Auto);
+            r[3] = tr.observe(f, 4u, 3u, false, t + 13600ull, FgTimingMode::Auto);
+            t += 33300ull;
+        }
+        CHECK(approx(r[0].baseMs, 33.3, 0.2));
+        CHECK(approx(r[0].spanMs, 13.6, 0.2));
+        CHECK(approx(static_cast<double>(r[0].targetEarlierUs), 11375.0, 200.0));
+        CHECK(approx(static_cast<double>(r[1].targetEarlierUs), 5250.0, 200.0));
+        CHECK(r[2].targetEarlierUs == 0ull); // 9.2 ms >= 8.325 ms ideal -> zero shift
+        CHECK(r[3].targetEarlierUs == 0ull);
+    }
+
+    // 3. Evenly paced 4x (0.0, 8.33, 16.67, 25.0 ms, 33.33 ms base): zero added latency under Auto.
+    {
+        ExplicitFgTimingTracker tr;
+        ExplicitFgTimingResult r[4] {};
+        uint64_t t = 1000000ull;
+        for (uint32_t f = 1u; f <= 8u; ++f)
+        {
+            r[0] = tr.observe(f, 4u, 0u, true, t + 0ull, FgTimingMode::Auto);
+            r[1] = tr.observe(f, 4u, 1u, true, t + 8333ull, FgTimingMode::Auto);
+            r[2] = tr.observe(f, 4u, 2u, true, t + 16667ull, FgTimingMode::Auto);
+            r[3] = tr.observe(f, 4u, 3u, false, t + 25000ull, FgTimingMode::Auto);
+            t += 33333ull;
+        }
+        CHECK(r[0].targetEarlierUs <= 50ull);
+        CHECK(r[1].targetEarlierUs <= 50ull);
+        CHECK(r[2].targetEarlierUs <= 50ull);
+        CHECK(r[3].targetEarlierUs == 0ull);
+    }
+
+    // 4. Spaced vs Original modes on 4x.
+    {
+        ExplicitFgTimingTracker tr;
+        uint64_t t = 1000000ull;
+        for (uint32_t f = 1u; f <= 4u; ++f)
+        {
+            tr.observe(f, 4u, 0u, true, t, FgTimingMode::Spaced);
+            tr.observe(f, 4u, 3u, false, t + 6000ull, FgTimingMode::Spaced);
+            t += 33333ull;
+        }
+        CHECK(tr.observe(5u, 4u, 0u, true, t, FgTimingMode::Spaced).targetEarlierUs == 0ull);
+        CHECK(tr.observe(5u, 4u, 1u, true, t + 2000ull, FgTimingMode::Spaced).targetEarlierUs == 0ull);
+        CHECK(tr.observe(5u, 4u, 2u, true, t + 4000ull, FgTimingMode::Spaced).targetEarlierUs == 0ull);
+        CHECK(tr.observe(5u, 4u, 3u, false, t + 6000ull, FgTimingMode::Spaced).targetEarlierUs == 0ull);
+        t += 33333ull;
+        CHECK(approx(static_cast<double>(tr.observe(6u, 4u, 0u, true, t, FgTimingMode::Original).targetEarlierUs),
+                     25000.0, 200.0));
+        CHECK(approx(
+            static_cast<double>(tr.observe(6u, 4u, 1u, true, t + 2000ull, FgTimingMode::Original).targetEarlierUs),
+            16667.0, 200.0));
+        CHECK(approx(
+            static_cast<double>(tr.observe(6u, 4u, 2u, true, t + 4000ull, FgTimingMode::Original).targetEarlierUs),
+            8333.0, 200.0));
+        CHECK(tr.observe(6u, 4u, 3u, false, t + 6000ull, FgTimingMode::Original).targetEarlierUs == 0ull);
+    }
+
+    // 5. Multiplier changes (2x -> 4x -> 6x -> 1x) reset cleanly, and curFrameId == 0 fallback works.
+    {
+        ExplicitFgTimingTracker tr;
+        uint64_t t = 1000000ull;
+        for (uint32_t f = 1u; f <= 4u; ++f)
+        {
+            tr.observe(f, 2u, 0u, true, t, FgTimingMode::Auto);
+            tr.observe(f, 2u, 1u, false, t + 5000ull, FgTimingMode::Auto);
+            t += 16667ull;
+        }
+        const ExplicitFgTimingResult switched = tr.observe(5u, 4u, 0u, true, t, FgTimingMode::Auto);
+        CHECK(switched.baseMs == 0.0f && switched.spanMs == 0.0f && switched.targetEarlierUs == 0ull);
+        const ExplicitFgTimingResult switched6 = tr.observe(6u, 6u, 0u, true, t + 30000ull, FgTimingMode::Auto);
+        CHECK(switched6.baseMs == 0.0f && switched6.spanMs == 0.0f && switched6.targetEarlierUs == 0ull);
+        const ExplicitFgTimingResult switched1 = tr.observe(7u, 1u, 0u, false, t + 60000ull, FgTimingMode::Auto);
+        CHECK(switched1.baseMs == 0.0f && switched1.spanMs == 0.0f && switched1.targetEarlierUs == 0ull);
+
+        ExplicitFgTimingResult zeroGen {};
+        for (int i = 0; i < 6; ++i)
+        {
+            zeroGen = tr.observe(0u, 2u, 0u, true, t, FgTimingMode::Auto);
+            tr.observe(0u, 2u, 1u, false, t + 5000ull, FgTimingMode::Auto);
+            t += 20000ull;
+        }
+        CHECK(approx(zeroGen.baseMs, 20.0, 0.2));
+        CHECK(approx(zeroGen.spanMs, 5.0, 0.2));
+        CHECK(approx(static_cast<double>(zeroGen.targetEarlierUs), 5000.0, 150.0));
+    }
+}
+
 } // namespace
 
 int main()
@@ -924,6 +1042,7 @@ int main()
     testSwapChainColorSpaceAndHudlessFormats();
     testStreamlineTagPresentMetaAndUnifiedFgCap();
     testIsRenderedFrameLatencyResetAndStillFade();
+    testExplicitFgTimingTracker();
 
     if (gFailures != 0)
     {
