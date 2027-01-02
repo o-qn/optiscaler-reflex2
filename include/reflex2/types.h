@@ -200,6 +200,9 @@ struct WarpStatus
     uint32_t outputWidth = 0;
     uint32_t outputHeight = 0;
     uint32_t detectedFgMultiplier = 1;
+    uint32_t fgSourceMode = 0; // 0 = auto cadence, 1 = explicit (OptiFG/FSR-FG/XeFG), 2 = dlssg-queue
+    bool fgIsGenerated = false;
+    float fgPhaseT = 1.0f;
     float fgEffectiveMultiplier = 1.0f;
     float fgWarpScale = 1.0f;
     float fgBaseMs = 0.0f;

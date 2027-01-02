@@ -610,6 +610,23 @@ struct StreamlineResourceTag
     bool uiPremultiplied = false;
 };
 
+inline constexpr uint32_t kFgSourceModeAuto = 0u;
+inline constexpr uint32_t kFgSourceModeExplicit = 1u; // OptiFG / FSR-FG / XeFG explicit per-present metadata
+inline constexpr uint32_t kFgSourceModeDlssgQueue = 2u;
+
+inline const char* fgSourceModeName(uint32_t mode)
+{
+    switch (mode)
+    {
+    case kFgSourceModeExplicit:
+        return "explicit";
+    case kFgSourceModeDlssgQueue:
+        return "dlssg";
+    default:
+        return "auto";
+    }
+}
+
 // Explicit per-present metadata (alternative to async ePresentStart cadence guessing).
 struct PresentFrameMeta
 {
@@ -621,8 +638,60 @@ struct PresentFrameMeta
     bool isGenerated = false;
     uint32_t swapChainBackBufferIndex = UINT32_MAX;
     bool forceDisableUiHud = false;
-    uint32_t fgSourceMode = 0u; // 0 = auto cadence, 1 = OptiFG/FSR-FG explicit, 2 = DLSS-G queue
+    uint32_t fgSourceMode = 0u; // 0 = auto cadence, 1 = OptiFG/FSR-FG/XeFG explicit, 2 = DLSS-G queue
+    uint32_t fgMultiplier = 0u; // 0 = legacy infer (2u/1u); >0 = exact multiplier (e.g. 4u)
+    uint32_t fgSubIndex = 0u;   // 0-based: 0..M-2 for generated frames, M-1 for real/base frame
 };
+
+inline bool hasExplicitFgMeta(const PresentFrameMeta& meta)
+{
+    return meta.hasExplicitFg || meta.fgMultiplier > 1u || meta.fgSourceMode != kFgSourceModeAuto;
+}
+
+struct ExplicitFgParams
+{
+    uint32_t multiplier = 1u;
+    uint32_t subIndex = 0u;
+    float phaseT = 1.0f;
+    bool isGenerated = false;
+    uint32_t fgSourceMode = kFgSourceModeExplicit;
+};
+
+inline ExplicitFgParams resolveExplicitFgParams(const PresentFrameMeta& meta, bool hostFgActive,
+                                                uint32_t maxMultiplier = 6u)
+{
+    ExplicitFgParams out {};
+    out.fgSourceMode = (meta.fgSourceMode <= kFgSourceModeDlssgQueue) ? meta.fgSourceMode : kFgSourceModeExplicit;
+    if (out.fgSourceMode == kFgSourceModeAuto)
+        out.fgSourceMode = kFgSourceModeExplicit;
+    out.phaseT = std::isfinite(meta.phaseT) ? std::clamp(meta.phaseT, 0.0f, 1.0f) : 1.0f;
+    out.isGenerated = meta.isGenerated;
+    if (meta.fgMultiplier > 0u)
+    {
+        const uint32_t cap = (maxMultiplier >= 1u) ? maxMultiplier : 6u;
+        out.multiplier = std::clamp(meta.fgMultiplier, 1u, cap);
+    }
+    else
+    {
+        out.multiplier = (out.isGenerated || out.phaseT < 0.999f || hostFgActive) ? 2u : 1u;
+    }
+
+    if (out.multiplier <= 1u)
+    {
+        out.subIndex = 0u;
+        out.isGenerated = false;
+        out.phaseT = 1.0f;
+    }
+    else if (meta.fgMultiplier > 0u)
+    {
+        out.subIndex = (meta.fgSubIndex < (out.multiplier - 1u)) ? meta.fgSubIndex : (out.multiplier - 1u);
+    }
+    else
+    {
+        out.subIndex = out.isGenerated ? 0u : (out.multiplier - 1u);
+    }
+    return out;
+}
 
 // Computes a shared FG soft-cap angle (degrees) anchored on the common (anchorCam -> targetCam) delta.
 // Returns the exact same C0-continuous cap in [0.5, baseMaxDeg] for both generated frames (any fgPhaseT)

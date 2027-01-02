@@ -958,6 +958,78 @@ bool testSpacedCadenceHysteresisAndFrameSkipResilience()
 
 } // namespace
 
+bool testHostFgWarmupSuppressesOverflow()
+{
+    FgCadenceTracker tracker;
+    uint64_t ts = 10000;
+    // Steady 1x first.
+    for (uint32_t f = 1; f <= 3; ++f)
+    {
+        tracker.observePresent(f, ts, FgTimingMode::Auto, false);
+        ts += 16667;
+    }
+
+    // Enable host FG 4x: first two 4-present cycles confirm 4x; none of cycleCount 2..4 should flag overflow.
+    for (uint32_t f = 4; f <= 5; ++f)
+    {
+        for (int k = 0; k < 4; ++k)
+        {
+            const FgPresentPhase p = tracker.observePresent(f, ts, FgTimingMode::Auto, true);
+            ts += (k == 0) ? 20000 : ((k == 1) ? 2100 : 2000);
+            if (p.overflow)
+            {
+                std::fprintf(stderr, "unexpected warmup overflow at frame %u sub %d (mult=%u)\n", f, k, p.multiplier);
+                return false;
+            }
+            if (f == 4 && k > 0 && p.isSteady)
+            {
+                std::fprintf(stderr, "warmup subframe %d must not claim steady 1x\n", k);
+                return false;
+            }
+        }
+    }
+
+    // Once locked to 4x, a 5th present on the same camera frame MUST still report overflow.
+    for (int k = 0; k < 4; ++k)
+    {
+        const FgPresentPhase p = tracker.observePresent(6, ts, FgTimingMode::Auto, true);
+        ts += 2000;
+        if (p.overflow)
+        {
+            std::fprintf(stderr, "unexpected overflow at confirmed 4x subframe %d\n", k);
+            return false;
+        }
+    }
+    const FgPresentPhase extra = tracker.observePresent(6, ts, FgTimingMode::Auto, true);
+    if (!extra.overflow || extra.isSteady)
+    {
+        std::fprintf(stderr, "expected real overflow at confirmed 4x 5th present (ov=%d steady=%d mult=%u)\n",
+                     extra.overflow ? 1 : 0, extra.isSteady ? 1 : 0, extra.multiplier);
+        return false;
+    }
+
+    // Even during warm-up (confirmedMult_ == 1), exceeding kMaxMultiplier (7th present) still flags overflow.
+    FgCadenceTracker runaway;
+    uint64_t rts = 10000;
+    for (uint32_t k = 0; k < FgCadenceTracker::kMaxMultiplier; ++k)
+    {
+        const FgPresentPhase p = runaway.observePresent(1, rts, FgTimingMode::Auto, true);
+        rts += 1000;
+        if (p.overflow)
+        {
+            std::fprintf(stderr, "unexpected runaway overflow at k=%u\n", k);
+            return false;
+        }
+    }
+    const FgPresentPhase overMax = runaway.observePresent(1, rts, FgTimingMode::Auto, true);
+    if (!overMax.overflow || overMax.isSteady)
+    {
+        std::fprintf(stderr, "expected overflow above kMaxMultiplier during warmup\n");
+        return false;
+    }
+    return true;
+}
+
 int main()
 {
     if (!test1xCadence())
@@ -969,6 +1041,8 @@ int main()
     if (!testBurstVsPacedTargetEarlierUs())
         return 1;
     if (!testDynamicFgOverflow())
+        return 1;
+    if (!testHostFgWarmupSuppressesOverflow())
         return 1;
     if (!testSpacedMarkerJitter5x())
         return 1;

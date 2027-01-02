@@ -607,8 +607,9 @@ FgPresentPhase FgCadenceTracker::observePresent(uint32_t latestCameraFrameId, ui
 
     if (confirmedMult_ <= 1u)
     {
-        const bool overflow = (cycleCount_ > confirmedMult_);
-        const bool isSteady = (steadyCycles_ >= 2u) && !overflow;
+        const bool warmupFg = hostFgActive && (cycleCount_ > confirmedMult_) && (cycleCount_ <= kMaxMultiplier);
+        const bool overflow = !warmupFg && (cycleCount_ > confirmedMult_);
+        const bool isSteady = (steadyCycles_ >= 2u) && !overflow && !warmupFg;
         return FgPresentPhase { 1u, 0u, 1.0f, false, isSteady, overflow, 0, 0u };
     }
 
