@@ -28,14 +28,17 @@ uint64_t rescaleSpanUs(uint64_t spanUs, uint32_t fromMult, uint32_t toMult)
 
 } // namespace
 
-float computeFgAnchorAgeScale(float anchorAgeMs)
+float computeFgAnchorAgeScale(float anchorAgeMs, uint32_t fgMultiplier)
 {
-    if (!std::isfinite(anchorAgeMs) || anchorAgeMs <= FgWarpGateSmoother::kAgeFadeStartMs)
+    const uint32_t mult = std::clamp(fgMultiplier, 2u, FgCadenceTracker::kMaxMultiplier);
+    const float extra = static_cast<float>(mult - 2u);
+    const float startMs = FgWarpGateSmoother::kAgeFadeStartMs + 20.0f * extra;
+    const float endMs = FgWarpGateSmoother::kAgeFadeEndMs + 30.0f * extra;
+    if (!std::isfinite(anchorAgeMs) || anchorAgeMs <= startMs)
         return 1.0f;
-    if (anchorAgeMs >= FgWarpGateSmoother::kAgeFadeEndMs)
+    if (anchorAgeMs >= endMs)
         return 0.0f;
-    const float t = (anchorAgeMs - FgWarpGateSmoother::kAgeFadeStartMs) /
-                    (FgWarpGateSmoother::kAgeFadeEndMs - FgWarpGateSmoother::kAgeFadeStartMs);
+    const float t = (anchorAgeMs - startMs) / (endMs - startMs);
     const float smooth = t * t * (3.0f - 2.0f * t);
     return std::clamp(1.0f - smooth, 0.0f, 1.0f);
 }
@@ -80,7 +83,7 @@ FgWarpGateResult FgWarpGateSmoother::evaluate(const FgWarpGateInput& input)
         if (!fgInitialized_)
         {
             smoothedAgeMs_ = safeAge;
-            ageScale_ = computeFgAnchorAgeScale(smoothedAgeMs_);
+            ageScale_ = computeFgAnchorAgeScale(smoothedAgeMs_, input.fgMultiplier);
         }
         fgInitialized_ = true;
         trustScale_ = 0.0f;
@@ -104,7 +107,7 @@ FgWarpGateResult FgWarpGateSmoother::evaluate(const FgWarpGateInput& input)
         trustScale_ = axesReady ? 1.0f : 0.0f;
         capScale_ = 1.0f;
         smoothedAgeMs_ = safeAge;
-        ageScale_ = computeFgAnchorAgeScale(smoothedAgeMs_);
+        ageScale_ = computeFgAnchorAgeScale(smoothedAgeMs_, input.fgMultiplier);
     }
     else
     {
@@ -123,7 +126,7 @@ FgWarpGateResult FgWarpGateSmoother::evaluate(const FgWarpGateInput& input)
     (void) input.maxAngleDeg;
     capScale_ = 1.0f;
 
-    const float targetAgeScale = computeFgAnchorAgeScale(smoothedAgeMs_);
+    const float targetAgeScale = computeFgAnchorAgeScale(smoothedAgeMs_, input.fgMultiplier);
     if (targetAgeScale < ageScale_)
         ageScale_ = std::max(targetAgeScale, ageScale_ - rampStep);
     else
@@ -304,7 +307,7 @@ FgPresentPhase FgCadenceTracker::observePresent(uint32_t latestCameraFrameId, ui
                 spacedCadence = (cycleSpanUs_ * 100ull >= idealSpanUs * 55ull);
         }
         spacedCadence_ = spacedCadence;
-        const bool evenDelivery = spacedCadence && (dt * 3ull >= subDt * 2ull) && (dt * 2ull <= subDt * 3ull);
+        const bool evenDelivery = spacedCadence && (dt * 5ull >= subDt * 2ull) && (dt * 5ull <= subDt * 9ull);
 
         if (timingMode == FgTimingMode::Original)
         {
@@ -682,6 +685,17 @@ FgPresentPhase FgCadenceTracker::observePresent(uint32_t latestCameraFrameId, ui
         subIndex = std::min(cycleCount_ - 1u, confirmedMult_ - 1u);
         phaseT = std::clamp(static_cast<float>(subIndex + 1u) / std::max(effectiveMult_, 2.0f), 0.0f, 1.0f);
         isGenerated = (subIndex + 1u) < confirmedMult_ && phaseT < 0.999f;
+    }
+    else if (spacedCadence && !fractionalMode_ && cycleCount_ == confirmedMult_ + 1u)
+    {
+        // A single late-marker extra present in spaced cadence belongs to the next frame's cycle;
+        // treat it as frameOffset=+1, subIndex=0 instead of dropping to raw unwarped.
+        overflow = false;
+        isSteady = (steadyCycles_ >= 2u);
+        frameOffset = 1;
+        subIndex = 0u;
+        phaseT = 1.0f / static_cast<float>(confirmedMult_);
+        isGenerated = true;
     }
     else
     {
