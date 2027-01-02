@@ -25,6 +25,15 @@ void FrameWarpEngine::processCompletedMvProbes()
         markDeviceLost("D3D12 device removed (fence sentinel)");
         return;
     }
+    bool skipMvCalib = false;
+    {
+        const uint64_t nowUs = RawMouseInput::nowUs();
+        std::scoped_lock lock(stateMutex_);
+        const bool slCamFresh = isTimestampFreshUs(hasSeenStreamlineCam_, lastStreamlineCamUs_, nowUs);
+        skipMvCalib = (presentConfig_.cameraSource == CameraSourceMode::Streamline) ||
+                      (presentConfig_.cameraSource == CameraSourceMode::Auto && slCamFresh);
+    }
+
     for (uint32_t i = 0; i < kPresentSlots; ++i)
     {
         FrameSlot& s = slots_[i];
@@ -58,10 +67,13 @@ void FrameWarpEngine::processCompletedMvProbes()
                 lastVirtualPitchFrameId_ = s.mvProbeFrameId;
                 hasLastVirtualPitchFrameId_ = true;
 
-                const float worldYawDeg = virtualPitchEstimator_.worldUpYawDeg(est6.yawDeg, est6.rollDeg);
-                cameraTracker_.updateCalibrationFromAngles(worldYawDeg, est6.pitchDeg, s.mvProbeDeltaConsumedX,
-                                                           s.mvProbeDeltaConsumedY, s.mvProbeDeltaArrivedX,
-                                                           s.mvProbeDeltaArrivedY, s.mvProbeDtUs, s.mvProbeFovYRad);
+                if (!skipMvCalib)
+                {
+                    const float worldYawDeg = virtualPitchEstimator_.worldUpYawDeg(est6.yawDeg, est6.rollDeg);
+                    cameraTracker_.updateCalibrationFromAngles(worldYawDeg, est6.pitchDeg, s.mvProbeDeltaConsumedX,
+                                                               s.mvProbeDeltaConsumedY, s.mvProbeDeltaArrivedX,
+                                                               s.mvProbeDeltaArrivedY, s.mvProbeDtUs, s.mvProbeFovYRad);
+                }
             }
         }
         else
@@ -76,7 +88,7 @@ void FrameWarpEngine::processCompletedMvProbes()
             const MvRotationEstimate est =
                 estimateRotationFromMvGrid(samples, s.mvProbeW, s.mvProbeH, s.mvProbeFovYRad, s.mvProbeAspect,
                                            s.mvProbeDepthInverted, s.mvProbeHasDepth);
-            if (est.valid)
+            if (est.valid && !skipMvCalib)
             {
                 cameraTracker_.updateCalibrationFromAngles(est.yawDeg, est.pitchDeg, s.mvProbeDeltaConsumedX,
                                                            s.mvProbeDeltaConsumedY, s.mvProbeDeltaArrivedX,

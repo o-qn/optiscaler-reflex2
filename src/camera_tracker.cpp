@@ -43,6 +43,11 @@ void CameraTracker::reset()
     simEndCount_ = 0;
     simEndObserved_ = false;
     resetInputAnchorPhaseLocked();
+    currentPhaseModeFg_ = false;
+    hasCachedPhase1x_ = false;
+    cachedPhase1x_ = InputAnchorPhase::SimStart;
+    hasCachedPhaseFg_ = false;
+    cachedPhaseFg_ = InputAnchorPhase::SimStart;
     fovBuckets_.fill(FovBucket {});
     activeBucket_ = 0;
     bucketTick_ = 0;
@@ -85,6 +90,39 @@ void CameraTracker::resetInputAnchorPhase()
 {
     std::scoped_lock lock(mutex_);
     resetInputAnchorPhaseLocked();
+}
+
+void CameraTracker::switchInputAnchorPhaseMode(bool fgActive)
+{
+    std::scoped_lock lock(mutex_);
+    if (fgActive == currentPhaseModeFg_)
+        return;
+
+    if (inputPhaseLocked_)
+    {
+        if (currentPhaseModeFg_)
+        {
+            cachedPhaseFg_ = inputAnchorPhase_;
+            hasCachedPhaseFg_ = true;
+        }
+        else
+        {
+            cachedPhase1x_ = inputAnchorPhase_;
+            hasCachedPhase1x_ = true;
+        }
+    }
+
+    resetInputAnchorPhaseLocked();
+    currentPhaseModeFg_ = fgActive;
+
+    const bool hasCached = fgActive ? hasCachedPhaseFg_ : hasCachedPhase1x_;
+    if (hasCached)
+    {
+        inputAnchorPhase_ = fgActive ? cachedPhaseFg_ : cachedPhase1x_;
+        inputPhaseLocked_ = true;
+        // Allow switching immediately once a full switch window of fresh samples disagrees.
+        samplesSincePhaseChange_ = kInputPhaseMinSwitchSamples;
+    }
 }
 
 void CameraTracker::recordCamera(const CameraConstants& cam)
