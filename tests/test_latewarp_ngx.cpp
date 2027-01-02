@@ -680,12 +680,14 @@ bool testMotionVectorsPremulUiEvalFlagsAndExplicitFrameId()
     }
 
     // Legacy behavior preserved when usePremultiplyUiAlpha == false and backbuffer == nullptr.
+    // MV.Scale.X/Y must NOT be written when MotionVectors == nullptr (matches v0.7.3/v0.8.0).
+    mock.floats.clear();
     LatewarpInputs legacyIn = makeInputs(1920u, 1080u, mats, false, 28u);
     legacyIn.backbuffer = nullptr;
     legacyIn.uiColorAlpha = kDummyUi;
     legacyIn.usePremultiplyUiAlpha = false;
     if (!s.evaluate(kDummyCmdList, legacyIn) || mock.resources["MotionVectors"] != nullptr ||
-        mock.uints["Latewarp.MotionVectors.Subrect.Width"] != 0u || std::fabs(mock.floats["MV.Scale.X"]) > 1e-6f ||
+        mock.uints["Latewarp.MotionVectors.Subrect.Width"] != 0u || !mock.floats.empty() ||
         mock.resources["Latewarp.UIColorAlpha"] != nullptr || mock.uints["Latewarp.UIColorAlpha.Subrect.Width"] != 0u ||
         mock.uints["Latewarp.UsePremultiplyUIAlpha"] != 0u || mock.uints["Latewarp.EvalFlags"] != 0u ||
         mock.uints["Latewarp.FrameID"] != 1u)
@@ -711,6 +713,93 @@ bool testMotionVectorsPremulUiEvalFlagsAndExplicitFrameId()
     return true;
 }
 
+bool testMatrixBufferRingSafety()
+{
+    MockNgx mock;
+    LatewarpSession s;
+    if (!s.init(kDummyDevice, mock.callbacks(), L"", L""))
+        return false;
+
+    const float* w2vPtrs[LatewarpSession::kMatrixRingSlots] {};
+    const float* v2cPtrs[LatewarpSession::kMatrixRingSlots] {};
+    const float* prevW2vPtrs[LatewarpSession::kMatrixRingSlots] {};
+    const float* prevV2cPtrs[LatewarpSession::kMatrixRingSlots] {};
+
+    // Explicit slotIndex 0..3: all four in-flight frames keep distinct, uncorrupted CPU matrix pointers.
+    for (uint32_t slot = 0; slot < LatewarpSession::kMatrixRingSlots; ++slot)
+    {
+        float mats[4][16] {};
+        for (int m = 0; m < 4; ++m)
+            mats[m][0] = static_cast<float>(slot * 10u + static_cast<uint32_t>(m) + 1u);
+        LatewarpInputs in = makeInputs(1920u, 1080u, mats, false, 28u);
+        in.slotIndex = slot;
+        if (!s.evaluate(kDummyCmdList, in))
+            return false;
+        w2vPtrs[slot] = static_cast<const float*>(mock.voidPtrs["Latewarp.WorldToViewMatrix"]);
+        v2cPtrs[slot] = static_cast<const float*>(mock.voidPtrs["Latewarp.ViewToClipMatrix"]);
+        prevW2vPtrs[slot] = static_cast<const float*>(mock.voidPtrs["Latewarp.PrevRenderedWorldToViewMatrix"]);
+        prevV2cPtrs[slot] = static_cast<const float*>(mock.voidPtrs["Latewarp.PrevRenderedViewToClipMatrix"]);
+    }
+
+    for (uint32_t slot = 0; slot < LatewarpSession::kMatrixRingSlots; ++slot)
+    {
+        if (!w2vPtrs[slot] || !v2cPtrs[slot] || !prevW2vPtrs[slot] || !prevV2cPtrs[slot])
+            return false;
+        if (std::fabs(w2vPtrs[slot][0] - static_cast<float>(slot * 10u + 3u)) > 1e-6f ||
+            std::fabs(v2cPtrs[slot][0] - static_cast<float>(slot * 10u + 4u)) > 1e-6f ||
+            std::fabs(prevW2vPtrs[slot][0] - static_cast<float>(slot * 10u + 1u)) > 1e-6f ||
+            std::fabs(prevV2cPtrs[slot][0] - static_cast<float>(slot * 10u + 2u)) > 1e-6f)
+        {
+            std::fprintf(stderr, "explicit slotIndex %u matrix payload overwritten by later frame\n", slot);
+            return false;
+        }
+        for (uint32_t other = slot + 1; other < LatewarpSession::kMatrixRingSlots; ++other)
+        {
+            if (w2vPtrs[slot] == w2vPtrs[other])
+            {
+                std::fprintf(stderr, "explicit slotIndex %u and %u aliased same matrix pointer\n", slot, other);
+                return false;
+            }
+        }
+    }
+
+    // Slot wraps cleanly after kMatrixRingSlots frames.
+    float wrapMats[4][16] {};
+    for (int m = 0; m < 4; ++m)
+        wrapMats[m][0] = static_cast<float>(100 + m);
+    LatewarpInputs wrapIn = makeInputs(1920u, 1080u, wrapMats, false, 28u);
+    wrapIn.slotIndex = LatewarpSession::kMatrixRingSlots;
+    if (!s.evaluate(kDummyCmdList, wrapIn) ||
+        mock.voidPtrs["Latewarp.WorldToViewMatrix"] != static_cast<const void*>(w2vPtrs[0]) ||
+        std::fabs(w2vPtrs[0][0] - 102.0f) > 1e-6f || std::fabs(w2vPtrs[1][0] - 13.0f) > 1e-6f)
+    {
+        std::fprintf(stderr, "matrix ring wrap check failed\n");
+        return false;
+    }
+
+    // Auto-rotation (default slotIndex == UINT32_MAX) keeps 4 consecutive frames on distinct pointers.
+    const float* autoPtrs[LatewarpSession::kMatrixRingSlots] {};
+    for (uint32_t i = 0; i < LatewarpSession::kMatrixRingSlots; ++i)
+    {
+        float mats[4][16] {};
+        mats[2][0] = static_cast<float>(200u + i);
+        if (!s.evaluate(kDummyCmdList, makeInputs(1920u, 1080u, mats, false, 28u)))
+            return false;
+        autoPtrs[i] = static_cast<const float*>(mock.voidPtrs["Latewarp.WorldToViewMatrix"]);
+    }
+    for (uint32_t i = 0; i < LatewarpSession::kMatrixRingSlots; ++i)
+    {
+        if (!autoPtrs[i] || std::fabs(autoPtrs[i][0] - static_cast<float>(200u + i)) > 1e-6f)
+            return false;
+        for (uint32_t j = i + 1; j < LatewarpSession::kMatrixRingSlots; ++j)
+        {
+            if (autoPtrs[i] == autoPtrs[j])
+                return false;
+        }
+    }
+    return true;
+}
+
 } // namespace
 
 int main()
@@ -728,6 +817,8 @@ int main()
     if (!testIsRenderedFrameInitRetryAndSplashFormatRecovery())
         return 1;
     if (!testMotionVectorsPremulUiEvalFlagsAndExplicitFrameId())
+        return 1;
+    if (!testMatrixBufferRingSafety())
         return 1;
     std::printf("test_latewarp_ngx: all tests passed\n");
     return 0;

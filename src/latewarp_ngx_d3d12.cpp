@@ -141,6 +141,8 @@ void LatewarpSession::releaseFeature()
     width_ = 0;
     height_ = 0;
     format_ = 0;
+    matRingCursor_ = 0;
+    std::memset(mats_, 0, sizeof(mats_));
 }
 
 void LatewarpSession::shutdown()
@@ -273,10 +275,10 @@ bool LatewarpSession::evaluate(ID3D12GraphicsCommandList* cmdList, const Latewar
     setSubrect("Latewarp.UIColorAlpha", hasUiAlpha ? in.width : 0u, hasUiAlpha ? in.height : 0u);
     setSubrect("Latewarp.NoWarpMask", in.noWarpMask ? in.maskWidth : 0u, in.noWarpMask ? in.maskHeight : 0u);
 
-    if (callbacks_.setFloat)
+    if (callbacks_.setFloat && in.motionVectors != nullptr)
     {
-        const float safeScaleX = (in.motionVectors && std::isfinite(in.mvScaleX)) ? in.mvScaleX : 0.0f;
-        const float safeScaleY = (in.motionVectors && std::isfinite(in.mvScaleY)) ? in.mvScaleY : 0.0f;
+        const float safeScaleX = std::isfinite(in.mvScaleX) ? in.mvScaleX : 0.0f;
+        const float safeScaleY = std::isfinite(in.mvScaleY) ? in.mvScaleY : 0.0f;
         callbacks_.setFloat(callbacks_.userContext, params_, "MV.Scale.X", safeScaleX);
         callbacks_.setFloat(callbacks_.userContext, params_, "MV.Scale.Y", safeScaleY);
     }
@@ -284,17 +286,31 @@ bool LatewarpSession::evaluate(ID3D12GraphicsCommandList* cmdList, const Latewar
     callbacks_.setVoidPtr(callbacks_.userContext, params_, "Latewarp.MatrixBuffer",
                           static_cast<void*>(in.matrixBuffer));
 
-    std::memcpy(mats_[0], in.targetWorldToView, sizeof(float) * 16);
-    std::memcpy(mats_[1], in.targetViewToClip, sizeof(float) * 16);
-    std::memcpy(mats_[2], in.renderedWorldToView, sizeof(float) * 16);
-    std::memcpy(mats_[3], in.renderedViewToClip, sizeof(float) * 16);
+    uint32_t matSlot = 0u;
+    if (in.slotIndex != UINT32_MAX)
+    {
+        matSlot = in.slotIndex % kMatrixRingSlots;
+    }
+    else
+    {
+        matSlot = matRingCursor_ % kMatrixRingSlots;
+        matRingCursor_ = (matRingCursor_ + 1u) % kMatrixRingSlots;
+    }
+    float (*slotMats)[16] = mats_[matSlot];
 
-    callbacks_.setVoidPtr(callbacks_.userContext, params_, "Latewarp.WorldToViewMatrix", static_cast<void*>(mats_[0]));
-    callbacks_.setVoidPtr(callbacks_.userContext, params_, "Latewarp.ViewToClipMatrix", static_cast<void*>(mats_[1]));
+    std::memcpy(slotMats[0], in.targetWorldToView, sizeof(float) * 16);
+    std::memcpy(slotMats[1], in.targetViewToClip, sizeof(float) * 16);
+    std::memcpy(slotMats[2], in.renderedWorldToView, sizeof(float) * 16);
+    std::memcpy(slotMats[3], in.renderedViewToClip, sizeof(float) * 16);
+
+    callbacks_.setVoidPtr(callbacks_.userContext, params_, "Latewarp.WorldToViewMatrix",
+                          static_cast<void*>(slotMats[0]));
+    callbacks_.setVoidPtr(callbacks_.userContext, params_, "Latewarp.ViewToClipMatrix",
+                          static_cast<void*>(slotMats[1]));
     callbacks_.setVoidPtr(callbacks_.userContext, params_, "Latewarp.PrevRenderedWorldToViewMatrix",
-                          static_cast<void*>(mats_[2]));
+                          static_cast<void*>(slotMats[2]));
     callbacks_.setVoidPtr(callbacks_.userContext, params_, "Latewarp.PrevRenderedViewToClipMatrix",
-                          static_cast<void*>(mats_[3]));
+                          static_cast<void*>(slotMats[3]));
 
     callbacks_.setUInt(callbacks_.userContext, params_, "Latewarp.DepthInverted", in.depthInverted ? 1u : 0u);
     callbacks_.setUInt(callbacks_.userContext, params_, "Latewarp.EvalFlags", in.evalFlags);

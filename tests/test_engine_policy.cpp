@@ -777,6 +777,70 @@ void testStreamlineTagPresentMetaAndUnifiedFgCap()
     CHECK(std::fabs(computeUnifiedFgMaxAngleDeg(100.0f, 0.5f, 0.0f, 0.0f, true) - 45.0f) < 1e-6f);
 }
 
+void testIsRenderedFrameLatencyResetAndStillFade()
+{
+    // 1x (!fgActive) is always a rendered frame; cadence-guessed FG stays false; explicit FG uses !isGenerated.
+    CHECK(computeIsRenderedFrame(false, false, false));
+    CHECK(computeIsRenderedFrame(false, false, true));
+    CHECK(!computeIsRenderedFrame(true, false, false));
+    CHECK(!computeIsRenderedFrame(true, false, true));
+    CHECK(computeIsRenderedFrame(true, true, false));
+    CHECK(!computeIsRenderedFrame(true, true, true));
+
+    // !enabled native latency rejects fallback (non-exact) cameras and stale markers/constants.
+    CHECK(shouldUpdateDisabledNativeLatency(true, true, true, 100000ull, 65000ull));
+    CHECK(!shouldUpdateDisabledNativeLatency(false, true, true, 100000ull, 65000ull));
+    CHECK(!shouldUpdateDisabledNativeLatency(true, false, true, 100000ull, 65000ull));
+    CHECK(!shouldUpdateDisabledNativeLatency(true, true, false, 100000ull, 65000ull));
+    CHECK(!shouldUpdateDisabledNativeLatency(true, true, true, 250000ull, 99999ull));
+    CHECK(!shouldUpdateDisabledNativeLatency(true, true, true, 65000ull, 65000ull));
+
+    // Latency EMAs reset on enable toggle and FG multiplier changes, not on initial frame or steady state.
+    CHECK(!shouldResetLatencyEmas(false, false, true, 0u, 0u));
+    CHECK(shouldResetLatencyEmas(true, true, false, 1u, 1u));
+    CHECK(shouldResetLatencyEmas(true, false, true, 0u, 0u));
+    CHECK(shouldResetLatencyEmas(true, true, true, 4u, 1u));
+    CHECK(shouldResetLatencyEmas(true, true, true, 1u, 4u));
+    CHECK(!shouldResetLatencyEmas(true, true, true, 1u, 1u));
+    CHECK(!shouldResetLatencyEmas(true, true, true, 4u, 4u));
+    CHECK(!shouldResetLatencyEmas(true, true, true, 0u, 1u));
+
+    // Input-anchor phase resets on 1x <-> FG and steady FG multiplier switches.
+    CHECK(!shouldResetInputAnchorPhaseOnFgChange(0u, 1u, true));
+    CHECK(!shouldResetInputAnchorPhaseOnFgChange(1u, 1u, true));
+    CHECK(shouldResetInputAnchorPhaseOnFgChange(4u, 1u, true));
+    CHECK(shouldResetInputAnchorPhaseOnFgChange(4u, 1u, false));
+    CHECK(shouldResetInputAnchorPhaseOnFgChange(1u, 4u, false));
+    CHECK(!shouldResetInputAnchorPhaseOnFgChange(2u, 4u, false));
+    CHECK(shouldResetInputAnchorPhaseOnFgChange(2u, 4u, true));
+
+    // Bounded CameraStillDuringMouse fade-out decays small 1x exits cleanly and rejects FG / large flicks.
+    uint32_t frames = 0u;
+    float outYaw = 0.0f;
+    float outPitch = 0.0f;
+    CHECK(!stepStillFadeOut(true, -0.44f, -0.56f, frames, outYaw, outPitch));
+    CHECK(!stepStillFadeOut(false, 12.0f, 0.0f, frames, outYaw, outPitch));
+    CHECK(!stepStillFadeOut(false, 0.01f, 0.01f, frames, outYaw, outPitch));
+
+    float yaw = -0.44f;
+    float pitch = -0.56f;
+    float prevMag = std::hypot(yaw, pitch);
+    uint32_t steps = 0u;
+    while (stepStillFadeOut(false, yaw, pitch, frames, outYaw, outPitch))
+    {
+        const float mag = std::hypot(outYaw, outPitch);
+        CHECK(mag < prevMag);
+        CHECK(mag >= kStillFadeMinDeg);
+        yaw = outYaw;
+        pitch = outPitch;
+        prevMag = mag;
+        ++steps;
+        CHECK(steps <= kStillFadeMaxFrames);
+    }
+    CHECK(steps >= 3u && steps <= 7u && frames == 0u);
+    CHECK(std::fabs(outYaw) < 1e-6f && std::fabs(outPitch) < 1e-6f);
+}
+
 } // namespace
 
 int main()
@@ -796,6 +860,7 @@ int main()
     testDepthMaskProjectionLhAndRh();
     testSwapChainColorSpaceAndHudlessFormats();
     testStreamlineTagPresentMetaAndUnifiedFgCap();
+    testIsRenderedFrameLatencyResetAndStillFade();
 
     if (gFailures != 0)
     {

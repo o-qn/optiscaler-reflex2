@@ -683,6 +683,13 @@ class FrameWarpEngine
     float gpuQueueEmaMs_ = 0.0f;
     float frameTimeEmaMs_ = 16.67f;
     uint64_t lastPresentTimeUs_ = 0;
+    bool hasPrevEnabledState_ = false;
+    bool prevEnabledState_ = false;
+    uint32_t lastActiveFgMultiplier_ = 0u;
+    uint32_t lastPhaseFgMultiplier_ = 0u;
+    float lastWarpedYawDeg_ = 0.0f;
+    float lastWarpedPitchDeg_ = 0.0f;
+    uint32_t stillFadeFrames_ = 0u;
     std::atomic<bool> loggedLateLatchDegrade_ { false };
     std::atomic<bool> loggedClockCalFail_ { false };
     std::atomic<bool> hostFgActive_ { false };
