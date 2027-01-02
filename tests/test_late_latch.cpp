@@ -262,9 +262,10 @@ void testRecomputeLateLatchMatrix()
 
     // Anchor-capped FG reversal consistency: all subframes converge to the same capped world target yaw,
     // and saturated forward pans respect maxAngleDeg with strictly increasing world yaw.
-    MouseDeltaRing capRing;
-    capRing.push(0, 0, 10000ull);
-    capRing.push(-30, 0, 12000ull); // -3.0 deg reversal relative to anchor
+    // Reuse `ring` (rather than allocating additional ~450 KB rings on the 1 MB Windows stack).
+    ring.clear();
+    ring.push(0, 0, 10000ull);
+    ring.push(-30, 0, 12000ull); // -3.0 deg reversal relative to anchor
     const CameraConstants ancCam =
         math::buildViewSpaceCamera(2u, math::degToRad(60.0f), 16.0f / 9.0f, 0.1f, 1000.0f, true, 10000ull);
     const float subYaws[4] = { -1.5f, -1.0f, -0.5f, 0.0f };
@@ -291,14 +292,14 @@ void testRecomputeLateLatchMatrix()
         fgJob.valid = true;
         float outMat[32] {};
         float yawOut = 0.0f;
-        CHECK(recomputeLateLatchMatrix(fgJob, capRing, 15000ull, outMat, nullptr, &yawOut));
+        CHECK(recomputeLateLatchMatrix(fgJob, ring, 15000ull, outMat, nullptr, &yawOut));
         revWorldYaws[i] = subYaws[i] + yawOut;
         CHECK(std::fabs(revWorldYaws[i] - revWorldYaws[0]) <= 0.02f);
     }
 
-    MouseDeltaRing fwdRing;
-    fwdRing.push(0, 0, 10000ull);
-    fwdRing.push(90, 0, 12000ull); // +9.0 deg forward pan relative to anchor
+    ring.clear();
+    ring.push(0, 0, 10000ull);
+    ring.push(90, 0, 12000ull); // +9.0 deg forward pan relative to anchor
     float fwdWorldYaws[4] {};
     for (int i = 0; i < 4; ++i)
     {
@@ -322,7 +323,7 @@ void testRecomputeLateLatchMatrix()
         fgJob.valid = true;
         float outMat[32] {};
         float yawOut = 0.0f;
-        CHECK(recomputeLateLatchMatrix(fgJob, fwdRing, 15000ull, outMat, nullptr, &yawOut));
+        CHECK(recomputeLateLatchMatrix(fgJob, ring, 15000ull, outMat, nullptr, &yawOut));
         CHECK(std::fabs(yawOut) <= fgJob.maxAngleDeg + 1e-4f);
         fwdWorldYaws[i] = subYaws[i] + yawOut;
         if (i > 0)
