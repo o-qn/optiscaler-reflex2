@@ -426,8 +426,9 @@ inline bool recomputeLateLatchMatrix(const LateLatchJob& job, const MouseDeltaRi
     }
     else
     {
-        const float fullYawDeg = softCap(static_cast<float>(anchorDx) * job.signedYawDegPerCount, 45.0f);
-        const float fullPitchDeg = softCap(static_cast<float>(anchorDy) * job.signedPitchDegPerCount, 45.0f);
+        const float anchorCapMax = (scale > 1e-4f) ? (std::min) (45.0f, maxAngle / scale) : 45.0f;
+        const float fullYawDeg = softCap(static_cast<float>(anchorDx) * job.signedYawDegPerCount, anchorCapMax);
+        const float fullPitchDeg = softCap(static_cast<float>(anchorDy) * job.signedPitchDegPerCount, anchorCapMax);
         Vec3 fullRight {}, fullUp {}, fullFwd {};
         math::rotateCameraBasis(job.anchorCam.right, job.anchorCam.up, job.anchorCam.fwd, math::degToRad(fullYawDeg),
                                 math::degToRad(fullPitchDeg), fullRight, fullUp, fullFwd, upHint);
@@ -435,8 +436,8 @@ inline bool recomputeLateLatchMatrix(const LateLatchJob& job, const MouseDeltaRi
         float relPitchRad = 0.0f;
         math::extractCameraDeltaAngles(job.sourceCam.right, job.sourceCam.up, job.sourceCam.fwd, fullRight, fullUp,
                                        fullFwd, relYawRad, relPitchRad, upHint);
-        relYawDeg = softCap(math::radToDeg(relYawRad) * scale, maxAngle);
-        relPitchDeg = softCap(math::radToDeg(relPitchRad) * scale, maxAngle);
+        relYawDeg = std::clamp(math::radToDeg(relYawRad) * scale, -maxAngle, maxAngle);
+        relPitchDeg = std::clamp(math::radToDeg(relPitchRad) * scale, -maxAngle, maxAngle);
     }
 
     Vec3 newRight {}, newUp {}, newFwd {};

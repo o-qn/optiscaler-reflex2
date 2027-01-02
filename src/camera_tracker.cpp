@@ -839,8 +839,8 @@ void pushCalibrationSample(auto& axis, float sample, int32_t absCounts = 20, uin
             // Damp updates strongly once locked and agreeing with the current estimate so
             // minor per-frame measurement noise does not swing locked sensitivity.
             const bool lockedStable = (axis.trust >= CameraTracker::kTrustOn) && !axis.contradicted &&
-                                      (std::fabs(mid - axis.perCount) <= 0.25f * std::fabs(axis.perCount));
-            const float alpha = lockedStable ? 0.07f : 0.25f;
+                                      (std::fabs(mid - axis.perCount) <= 0.10f * std::fabs(axis.perCount));
+            const float alpha = lockedStable ? 0.015f : 0.25f;
             axis.perCount = axis.perCount * (1.0f - alpha) + mid * alpha;
         }
         else
@@ -2267,15 +2267,19 @@ bool CameraTracker::computeTargetCameraFromAnchor(const CameraConstants& rendere
         return true;
     }
 
-    // Compute the full target pose from the anchor frame (unscaled by latencyReduction).
+    // Compute the shared anchor-capped target pose once so all interpolated subframes in an FG cycle
+    // converge to the exact same capped world orientation instead of soft-capping independently.
+    const float maxAngle = effectiveMaxAngleDeg(renderedFrom, cfg, reversalScale);
+    const float anchorCapMax = (scale > 1e-4f) ? (std::min) (45.0f, maxAngle / scale) : 45.0f;
     WarpConfig fullCfg = cfg;
     fullCfg.latencyReduction = 1.0f;
-    fullCfg.maxAngleDeg = 45.0f;
+    fullCfg.maxAngleDeg = anchorCapMax;
+    fullCfg.fovScaledMaxAngle = false; // maxAngle already includes fovScaledMaxAngle & reversalScale
     CameraConstants fullTarget {};
     float unusedYaw = 0.0f;
     float unusedPitch = 0.0f;
-    if (!computeTargetCamera(anchorCam, anchorDx, anchorDy, fullCfg, fullTarget, unusedYaw, unusedPitch,
-                             outPauseReason))
+    if (!computeTargetCamera(anchorCam, anchorDx, anchorDy, fullCfg, fullTarget, unusedYaw, unusedPitch, outPauseReason,
+                             1.0f))
     {
         return false;
     }
@@ -2296,7 +2300,6 @@ bool CameraTracker::computeTargetCameraFromAnchor(const CameraConstants& rendere
     // Detect genuine 3-DOF roll difference between renderedFrom and fullTarget (e.g. leaning, banking,
     // head-bob, or rolled FG keyframes). When preserveCameraRoll is enabled and roll is present, scale the
     // relative rotation in SO(3) so roll survives intact instead of being flattened to yaw/pitch.
-    const float maxAngle = effectiveMaxAngleDeg(renderedFrom, cfg, reversalScale);
     if (cfg.preserveCameraRoll)
     {
         Vec3 wu {};
@@ -2339,18 +2342,15 @@ bool CameraTracker::computeTargetCameraFromAnchor(const CameraConstants& rendere
                 outTarget.right = { scaledW2V.m[0], scaledW2V.m[4], scaledW2V.m[8] };
                 outTarget.up = { scaledW2V.m[1], scaledW2V.m[5], scaledW2V.m[9] };
                 outTarget.fwd = { scaledW2V.m[2] * zSign, scaledW2V.m[6] * zSign, scaledW2V.m[10] * zSign };
-                outYawDeg = softCapAngleDeg(math::radToDeg(relYawRad) * scale, maxAngle);
-                outPitchDeg = softCapAngleDeg(math::radToDeg(relPitchRad) * scale, maxAngle);
+                outYawDeg = std::clamp(math::radToDeg(relYawRad) * scale, -maxAngle, maxAngle);
+                outPitchDeg = std::clamp(math::radToDeg(relPitchRad) * scale, -maxAngle, maxAngle);
                 return true;
             }
         }
     }
 
-    float relYawDeg = math::radToDeg(relYawRad) * scale;
-    float relPitchDeg = math::radToDeg(relPitchRad) * scale;
-
-    relYawDeg = softCapAngleDeg(relYawDeg, maxAngle);
-    relPitchDeg = softCapAngleDeg(relPitchDeg, maxAngle);
+    float relYawDeg = std::clamp(math::radToDeg(relYawRad) * scale, -maxAngle, maxAngle);
+    float relPitchDeg = std::clamp(math::radToDeg(relPitchRad) * scale, -maxAngle, maxAngle);
 
     outYawDeg = relYawDeg;
     outPitchDeg = relPitchDeg;

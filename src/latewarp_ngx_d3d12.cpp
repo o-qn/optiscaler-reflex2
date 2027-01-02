@@ -68,6 +68,7 @@ void LatewarpSession::clearParamPointers()
     callbacks_.setVoidPtr(callbacks_.userContext, params_, "Latewarp.ViewToClipMatrix", nullptr);
     callbacks_.setVoidPtr(callbacks_.userContext, params_, "Latewarp.PrevRenderedWorldToViewMatrix", nullptr);
     callbacks_.setVoidPtr(callbacks_.userContext, params_, "Latewarp.PrevRenderedViewToClipMatrix", nullptr);
+    mvScaleWritten_ = false;
 }
 
 bool LatewarpSession::init(ID3D12Device* device, const NgxD3D12Callbacks& callbacks, const std::wstring& featureDir,
@@ -143,6 +144,7 @@ void LatewarpSession::releaseFeature()
     format_ = 0;
     matRingCursor_ = 0;
     std::memset(mats_, 0, sizeof(mats_));
+    mvScaleWritten_ = false;
 }
 
 void LatewarpSession::shutdown()
@@ -275,12 +277,22 @@ bool LatewarpSession::evaluate(ID3D12GraphicsCommandList* cmdList, const Latewar
     setSubrect("Latewarp.UIColorAlpha", hasUiAlpha ? in.width : 0u, hasUiAlpha ? in.height : 0u);
     setSubrect("Latewarp.NoWarpMask", in.noWarpMask ? in.maskWidth : 0u, in.noWarpMask ? in.maskHeight : 0u);
 
-    if (callbacks_.setFloat && in.motionVectors != nullptr)
+    if (callbacks_.setFloat)
     {
-        const float safeScaleX = std::isfinite(in.mvScaleX) ? in.mvScaleX : 0.0f;
-        const float safeScaleY = std::isfinite(in.mvScaleY) ? in.mvScaleY : 0.0f;
-        callbacks_.setFloat(callbacks_.userContext, params_, "MV.Scale.X", safeScaleX);
-        callbacks_.setFloat(callbacks_.userContext, params_, "MV.Scale.Y", safeScaleY);
+        if (in.motionVectors != nullptr)
+        {
+            const float safeScaleX = std::isfinite(in.mvScaleX) ? in.mvScaleX : 0.0f;
+            const float safeScaleY = std::isfinite(in.mvScaleY) ? in.mvScaleY : 0.0f;
+            callbacks_.setFloat(callbacks_.userContext, params_, "MV.Scale.X", safeScaleX);
+            callbacks_.setFloat(callbacks_.userContext, params_, "MV.Scale.Y", safeScaleY);
+            mvScaleWritten_ = true;
+        }
+        else if (mvScaleWritten_)
+        {
+            callbacks_.setFloat(callbacks_.userContext, params_, "MV.Scale.X", 0.0f);
+            callbacks_.setFloat(callbacks_.userContext, params_, "MV.Scale.Y", 0.0f);
+            mvScaleWritten_ = false;
+        }
     }
 
     callbacks_.setVoidPtr(callbacks_.userContext, params_, "Latewarp.MatrixBuffer",

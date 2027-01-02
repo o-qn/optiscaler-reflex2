@@ -2944,9 +2944,8 @@ bool FrameWarpEngine::onBeforePresentEx(ID3D12CommandQueue* queue, ID3D12Resourc
         float probeYawDeg = 0.0f;
         float probePitchDeg = 0.0f;
         WarpPauseReason probePause = WarpPauseReason::None;
-        const bool probeOk =
-            cameraTracker_.computeTargetCameraFromAnchor(sourceCam, anchorCam, anchorDx, anchorDy, probeCfg,
-                                                         probeTarget, probeYawDeg, probePitchDeg, probePause, 1.0f);
+        const bool probeOk = cameraTracker_.computeTargetCamera(anchorCam, anchorDx, anchorDy, probeCfg, probeTarget,
+                                                                probeYawDeg, probePitchDeg, probePause, 1.0f);
         if (probeOk)
         {
             fgAnchorYawDeg = probeYawDeg;
@@ -3057,9 +3056,10 @@ bool FrameWarpEngine::onBeforePresentEx(ID3D12CommandQueue* queue, ID3D12Resourc
     if (padPx == 0u)
         retireMirrorPadTextures();
 
-    const bool canMirrorPad = padPx > 0u && mirrorPadRgbaPso_ && mirrorPadRgbaRootSig_ && mirrorPadRPso_ &&
-                              mirrorPadRRootSig_ && auxHeap_ && depthTex != nullptr && depthTexW > 0u &&
-                              depthTexH > 0u &&
+    const bool debugZoomOutActive = (presentConfig_.debugZoomOut > 0.01f);
+    const bool canMirrorPad = !debugZoomOutActive && padPx > 0u && mirrorPadRgbaPso_ && mirrorPadRgbaRootSig_ &&
+                              mirrorPadRPso_ && mirrorPadRRootSig_ && auxHeap_ && depthTex != nullptr &&
+                              depthTexW > 0u && depthTexH > 0u &&
                               (depthSrvFmt == static_cast<uint32_t>(DXGI_FORMAT_R32_FLOAT) ||
                                depthSrvFmt == static_cast<uint32_t>(DXGI_FORMAT_R16_UNORM));
     const uint32_t depthSubW = (depthW > 0u && depthW <= depthTexW) ? depthW : depthTexW;
@@ -3269,7 +3269,7 @@ bool FrameWarpEngine::onBeforePresentEx(ID3D12CommandQueue* queue, ID3D12Resourc
     const bool mayNeedColourCopy =
         presentConfig_.autoStaticHud || (!meta.forceDisableUiHud && presentConfig_.useHudless) ||
         (!meta.forceDisableUiHud && nativeUiAlphaValid) || expectMirrorPad || hostFgActive ||
-        (presentConfig_.edgeBlur && presentConfig_.edgeBlurStrength > 0.01f &&
+        (!debugZoomOutActive && presentConfig_.edgeBlur && presentConfig_.edgeBlurStrength > 0.01f &&
          activeLatchMode != LateLatchMode::QueueWait && temporalBorderPso_ && temporalBorderRootSig_ && auxHeap_ &&
          slot.temporalBorderCbBuf && slot.temporalBorderCbMap && steady1xPre);
     const bool useDirectBackbufferSrv = backbufferHasSrvUsage_.load(std::memory_order_acquire) && !mayNeedColourCopy &&
@@ -3606,10 +3606,10 @@ bool FrameWarpEngine::onBeforePresentEx(ID3D12CommandQueue* queue, ID3D12Resourc
     CameraConstants borderTargetCam = targetCam;
     borderTargetCam.viewToClip = targetProj;
 
-    const bool allowTemporalBorder = (activeLatchMode != LateLatchMode::QueueWait) && presentConfig_.edgeBlur &&
-                                     presentConfig_.edgeBlurStrength > 0.01f && temporalBorderPso_ &&
-                                     temporalBorderRootSig_ && auxHeap_ && slot.temporalBorderCbBuf &&
-                                     slot.temporalBorderCbMap;
+    const bool allowTemporalBorder = (activeLatchMode != LateLatchMode::QueueWait) && !debugZoomOutActive &&
+                                     presentConfig_.edgeBlur && presentConfig_.edgeBlurStrength > 0.01f &&
+                                     temporalBorderPso_ && temporalBorderRootSig_ && auxHeap_ &&
+                                     slot.temporalBorderCbBuf && slot.temporalBorderCbMap;
     const bool wantBorderHistory = allowTemporalBorder && steady1xForMask && !useMirrorPad && !useDirectBackbufferSrv;
 
     bool saveHudlessPrevCopy = false;
@@ -3818,8 +3818,8 @@ bool FrameWarpEngine::onBeforePresentEx(ID3D12CommandQueue* queue, ID3D12Resourc
                     wroteBackbuffer = true;
                 }
             }
-            if (!wroteBackbuffer && presentConfig_.edgeBlur && presentConfig_.edgeBlurStrength > 0.01f &&
-                edgeBlurPso_ && edgeBlurRootSig_ && auxHeap_)
+            if (!wroteBackbuffer && !debugZoomOutActive && presentConfig_.edgeBlur &&
+                presentConfig_.edgeBlurStrength > 0.01f && edgeBlurPso_ && edgeBlurRootSig_ && auxHeap_)
             {
                 ensureBackbufferCopySource();
                 if (dispatchEdgeBlurPass(presentSlotIdx, backbuffer, width, height,
@@ -3936,8 +3936,8 @@ bool FrameWarpEngine::onBeforePresentEx(ID3D12CommandQueue* queue, ID3D12Resourc
         inputs.uiColorAlpha = useHudPairThisFrame ? (useMirrorPad ? paddedUiTex_ : uiColorAlphaTex_) : nullptr;
     }
     inputs.depth = useMirrorPad ? paddedDepthTex_ : depthTexForWarp;
-    if (!useMirrorPad && mvSlot >= 0 && mvSlot < static_cast<int>(kSnapshotSlots) && mvRing_[mvSlot].valid &&
-        mvRing_[mvSlot].tex && mvRing_[mvSlot].frameId == targetFrameId)
+    if (!useMirrorPad && !fgPhase.isGenerated && mvSlot >= 0 && mvSlot < static_cast<int>(kSnapshotSlots) &&
+        mvRing_[mvSlot].valid && mvRing_[mvSlot].tex && mvRing_[mvSlot].frameId == targetFrameId)
     {
         inputs.motionVectors = mvRing_[mvSlot].tex;
         inputs.mvWidth = mvRing_[mvSlot].mvW ? mvRing_[mvSlot].mvW : mvRing_[mvSlot].width;

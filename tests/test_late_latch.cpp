@@ -259,6 +259,75 @@ void testRecomputeLateLatchMatrix()
     LateLatchJob badJob = job;
     badJob.valid = false;
     CHECK(!recomputeLateLatchMatrix(badJob, ring, 22000ull, rhMat));
+
+    // Anchor-capped FG reversal consistency: all subframes converge to the same capped world target yaw,
+    // and saturated forward pans respect maxAngleDeg with strictly increasing world yaw.
+    MouseDeltaRing capRing;
+    capRing.push(0, 0, 10000ull);
+    capRing.push(-30, 0, 12000ull); // -3.0 deg reversal relative to anchor
+    const CameraConstants ancCam =
+        math::buildViewSpaceCamera(2u, math::degToRad(60.0f), 16.0f / 9.0f, 0.1f, 1000.0f, true, 10000ull);
+    const float subYaws[4] = { -1.5f, -1.0f, -0.5f, 0.0f };
+    float revWorldYaws[4] {};
+    for (int i = 0; i < 4; ++i)
+    {
+        CameraConstants src = ancCam;
+        math::rotateCameraBasis(ancCam.right, ancCam.up, ancCam.fwd, math::degToRad(subYaws[i]), 0.0f, src.right,
+                                src.up, src.fwd, nullptr);
+        src.worldToView = math::buildWorldToView(src.pos, src.right, src.up, src.fwd, false);
+        LateLatchJob fgJob {};
+        fgJob.sourceCam = src;
+        fgJob.anchorCam = ancCam;
+        fgJob.centeredRenderedW2V = math::buildWorldToView({ 0.0f, 0.0f, 0.0f }, src.right, src.up, src.fwd, false);
+        fgJob.renderedProjForWarp = src.viewToClip;
+        fgJob.signedYawDegPerCount = 0.1f;
+        fgJob.signedPitchDegPerCount = -0.1f;
+        fgJob.latencyReduction = 1.0f;
+        fgJob.maxAngleDeg = 2.48f;
+        fgJob.hasAnchorMouse = true;
+        fgJob.anchorMouseUs = 10000ull;
+        fgJob.floorSeq = 1ull;
+        fgJob.floorUs = 10000ull;
+        fgJob.valid = true;
+        float outMat[32] {};
+        float yawOut = 0.0f;
+        CHECK(recomputeLateLatchMatrix(fgJob, capRing, 15000ull, outMat, nullptr, &yawOut));
+        revWorldYaws[i] = subYaws[i] + yawOut;
+        CHECK(std::fabs(revWorldYaws[i] - revWorldYaws[0]) <= 0.02f);
+    }
+
+    MouseDeltaRing fwdRing;
+    fwdRing.push(0, 0, 10000ull);
+    fwdRing.push(90, 0, 12000ull); // +9.0 deg forward pan relative to anchor
+    float fwdWorldYaws[4] {};
+    for (int i = 0; i < 4; ++i)
+    {
+        CameraConstants src = ancCam;
+        math::rotateCameraBasis(ancCam.right, ancCam.up, ancCam.fwd, math::degToRad(subYaws[i]), 0.0f, src.right,
+                                src.up, src.fwd, nullptr);
+        src.worldToView = math::buildWorldToView(src.pos, src.right, src.up, src.fwd, false);
+        LateLatchJob fgJob {};
+        fgJob.sourceCam = src;
+        fgJob.anchorCam = ancCam;
+        fgJob.centeredRenderedW2V = math::buildWorldToView({ 0.0f, 0.0f, 0.0f }, src.right, src.up, src.fwd, false);
+        fgJob.renderedProjForWarp = src.viewToClip;
+        fgJob.signedYawDegPerCount = 0.1f;
+        fgJob.signedPitchDegPerCount = -0.1f;
+        fgJob.latencyReduction = 1.0f;
+        fgJob.maxAngleDeg = 2.48f;
+        fgJob.hasAnchorMouse = true;
+        fgJob.anchorMouseUs = 10000ull;
+        fgJob.floorSeq = 1ull;
+        fgJob.floorUs = 10000ull;
+        fgJob.valid = true;
+        float outMat[32] {};
+        float yawOut = 0.0f;
+        CHECK(recomputeLateLatchMatrix(fgJob, fwdRing, 15000ull, outMat, nullptr, &yawOut));
+        CHECK(std::fabs(yawOut) <= fgJob.maxAngleDeg + 1e-4f);
+        fwdWorldYaws[i] = subYaws[i] + yawOut;
+        if (i > 0)
+            CHECK(fwdWorldYaws[i] > fwdWorldYaws[i - 1]);
+    }
 }
 
 void testConfigAndStatusDefaults()
