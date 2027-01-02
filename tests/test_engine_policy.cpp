@@ -746,6 +746,69 @@ void testStreamlineTagPresentMetaAndUnifiedFgCap()
     CHECK(!meta.isGenerated);
     CHECK(meta.swapChainBackBufferIndex == UINT32_MAX);
     CHECK(!meta.forceDisableUiHud && meta.fgSourceMode == 0u);
+    CHECK(meta.fgMultiplier == 0u && meta.fgSubIndex == 0u);
+    CHECK(!hasExplicitFgMeta(meta));
+    CHECK(std::string(fgSourceModeName(kFgSourceModeAuto)) == "auto");
+    CHECK(std::string(fgSourceModeName(kFgSourceModeExplicit)) == "explicit");
+    CHECK(std::string(fgSourceModeName(kFgSourceModeDlssgQueue)) == "dlssg");
+
+    // Legacy explicit metadata (fgMultiplier=0) infers 2x/1x cleanly.
+    PresentFrameMeta legacyGen {};
+    legacyGen.hasExplicitFg = true;
+    legacyGen.isGenerated = true;
+    legacyGen.phaseT = 0.5f;
+    const ExplicitFgParams legacyGenP = resolveExplicitFgParams(legacyGen, true);
+    CHECK(legacyGenP.multiplier == 2u && legacyGenP.subIndex == 0u);
+    CHECK(legacyGenP.isGenerated && std::fabs(legacyGenP.phaseT - 0.5f) < 1e-6f);
+    CHECK(legacyGenP.fgSourceMode == kFgSourceModeExplicit);
+
+    // Explicit 4x metadata preserves exact multiplier and 0-based subIndex (0..2 generated, 3 base).
+    for (uint32_t s = 0u; s < 3u; ++s)
+    {
+        PresentFrameMeta m4 {};
+        m4.fgSourceMode = kFgSourceModeExplicit;
+        m4.fgMultiplier = 4u;
+        m4.fgSubIndex = s;
+        m4.phaseT = static_cast<float>(s + 1u) / 4.0f;
+        m4.isGenerated = true;
+        CHECK(hasExplicitFgMeta(m4));
+        const ExplicitFgParams p4 = resolveExplicitFgParams(m4, true);
+        CHECK(p4.multiplier == 4u && p4.subIndex == s);
+        CHECK(p4.isGenerated && std::fabs(p4.phaseT - m4.phaseT) < 1e-6f);
+        CHECK(p4.fgSourceMode == kFgSourceModeExplicit);
+        CHECK(!computeIsRenderedFrame(true, true, p4.isGenerated));
+    }
+    PresentFrameMeta m4Base {};
+    m4Base.hasExplicitFg = true;
+    m4Base.fgSourceMode = kFgSourceModeExplicit;
+    m4Base.fgMultiplier = 4u;
+    m4Base.fgSubIndex = 3u;
+    m4Base.phaseT = 1.0f;
+    m4Base.isGenerated = false;
+    const ExplicitFgParams p4Base = resolveExplicitFgParams(m4Base, true);
+    CHECK(p4Base.multiplier == 4u && p4Base.subIndex == 3u && !p4Base.isGenerated);
+    CHECK(std::fabs(p4Base.phaseT - 1.0f) < 1e-6f);
+    CHECK(computeIsRenderedFrame(true, true, p4Base.isGenerated));
+
+    // Multiplier=1 safely forces real/base semantics even if caller left isGenerated=true.
+    PresentFrameMeta m1Clamp {};
+    m1Clamp.hasExplicitFg = true;
+    m1Clamp.fgMultiplier = 1u;
+    m1Clamp.fgSubIndex = 2u;
+    m1Clamp.phaseT = 0.25f;
+    m1Clamp.isGenerated = true;
+    const ExplicitFgParams p1Clamp = resolveExplicitFgParams(m1Clamp, false);
+    CHECK(p1Clamp.multiplier == 1u && p1Clamp.subIndex == 0u && !p1Clamp.isGenerated);
+    CHECK(std::fabs(p1Clamp.phaseT - 1.0f) < 1e-6f);
+
+    // Out-of-range subIndex/multiplier clamp cleanly.
+    PresentFrameMeta mOob {};
+    mOob.hasExplicitFg = true;
+    mOob.fgSourceMode = 99u;
+    mOob.fgMultiplier = 12u;
+    mOob.fgSubIndex = 9u;
+    const ExplicitFgParams pOob = resolveExplicitFgParams(mOob, true, 6u);
+    CHECK(pOob.fgSourceMode == kFgSourceModeExplicit && pOob.multiplier == 6u && pOob.subIndex == 5u);
 
     // computeUnifiedFgMaxAngleDeg: exact equality between generated (any phaseT) and real frames
     // (zero sawtooth), C0 continuity at anchorDelta == baseMaxDeg, bounded in [0.5, baseMaxDeg],
