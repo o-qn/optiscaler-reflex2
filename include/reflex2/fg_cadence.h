@@ -45,8 +45,9 @@ struct FgWarpGateResult
     bool shouldSkip = false;
 };
 
-// Smoothly maps camera anchor age (ms) to a [0, 1] warp weight (1.0 <= 85ms, smoothstep fade to 0.0 at >= 135ms).
-float computeFgAnchorAgeScale(float anchorAgeMs);
+// Smoothly maps camera anchor age (ms) to a [0, 1] warp weight, scaling the fade band up with
+// fgMultiplier (2x: [85, 135] ms, 3x: [105, 165], 4x: [125, 195], 5x: [145, 225], 6x: [165, 255]).
+float computeFgAnchorAgeScale(float anchorAgeMs, uint32_t fgMultiplier = 2u);
 
 // Combines normalized [0, 1] trust, cap-pinning, and anchor-age factors into a single warp weight.
 float computeFgWarpScale(float trustScale, float capScale, float ageScale);

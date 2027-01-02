@@ -788,7 +788,7 @@ void testStreamlineTagPresentMetaAndUnifiedFgCap()
     const ExplicitFgParams p4Base = resolveExplicitFgParams(m4Base, true);
     CHECK(p4Base.multiplier == 4u && p4Base.subIndex == 3u && !p4Base.isGenerated);
     CHECK(std::fabs(p4Base.phaseT - 1.0f) < 1e-6f);
-    CHECK(computeIsRenderedFrame(true, true, p4Base.isGenerated));
+    CHECK(!computeIsRenderedFrame(true, true, p4Base.isGenerated));
 
     // Multiplier=1 safely forces real/base semantics even if caller left isGenerated=true.
     PresentFrameMeta m1Clamp {};
@@ -842,12 +842,12 @@ void testStreamlineTagPresentMetaAndUnifiedFgCap()
 
 void testIsRenderedFrameLatencyResetAndStillFade()
 {
-    // 1x (!fgActive) is always a rendered frame; cadence-guessed FG stays false; explicit FG uses !isGenerated.
+    // 1x (!fgActive) is always a rendered frame; all FG frames (2x-6x, auto or explicit) send 0u.
     CHECK(computeIsRenderedFrame(false, false, false));
     CHECK(computeIsRenderedFrame(false, false, true));
     CHECK(!computeIsRenderedFrame(true, false, false));
     CHECK(!computeIsRenderedFrame(true, false, true));
-    CHECK(computeIsRenderedFrame(true, true, false));
+    CHECK(!computeIsRenderedFrame(true, true, false));
     CHECK(!computeIsRenderedFrame(true, true, true));
 
     // !enabled native latency rejects fallback (non-exact) cameras and stale markers/constants.

@@ -47,7 +47,7 @@ class TraceRecorder;
 class FrameWarpEngine
 {
   public:
-    static constexpr uint32_t kSnapshotSlots = 4;
+    static constexpr uint32_t kSnapshotSlots = 8;
     static constexpr uint32_t kPresentSlots = 4;
     static constexpr uint64_t kRetireAfterPresents = 60;
 
@@ -687,6 +687,9 @@ class FrameWarpEngine
     bool prevEnabledState_ = false;
     uint32_t lastActiveFgMultiplier_ = 0u;
     uint32_t lastPhaseFgMultiplier_ = 0u;
+    uint32_t lastExplicitCurFrameId_ = 0u;
+    uint64_t lastExplicitCurFrameUs_ = 0ull;
+    float explicitBaseFrameMs_ = 0.0f;
     float lastWarpedYawDeg_ = 0.0f;
     float lastWarpedPitchDeg_ = 0.0f;
     uint32_t stillFadeFrames_ = 0u;

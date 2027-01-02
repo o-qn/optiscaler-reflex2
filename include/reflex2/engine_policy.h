@@ -719,12 +719,14 @@ inline float computeUnifiedFgMaxAngleDeg(float baseMaxDeg, float fgPhaseT, float
 }
 
 // Latewarp.IsRenderedFrame policy:
-// - In 1x (!fgActive), every frame is genuinely rendered -> true (1u, matching v0.8.0).
-// - Under FG, only claim 1u when an explicit FG source verified real vs generated order;
-//   cadence-guessed auto FG stays false (0u) to avoid wrong-frame ghosting.
+// - In 1x (!fgActive), every frame is genuinely rendered -> true (1u).
+// - Under FG (2x-6x), always send 0u (restoring v0.8.1's ghost-free behavior); toggling 1u/0u
+//   causes heavy ghosting in nvngx_latewarp.dll on XeFG.
 inline bool computeIsRenderedFrame(bool fgActive, bool hasExplicitFgSource, bool isGenerated)
 {
-    return !fgActive || (hasExplicitFgSource && !isGenerated);
+    (void) hasExplicitFgSource;
+    (void) isGenerated;
+    return !fgActive;
 }
 
 // Rejects stale/fallback cameras when updating native Turn-to-GPU latency while disabled.

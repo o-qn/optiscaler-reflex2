@@ -808,9 +808,9 @@ bool testSmoothFgWarpGateRampCapAndAge()
         }
     }
 
-    // 4b. Stalled 30 FPS 4x FG sawtooth anchor age (85 -> 105 -> 125 -> 145 ms, mean 115 ms):
-    //     EMA + symmetric ramp smoothly damps ageScale without sudden downward snaps or 30 Hz spiking.
-    const float stalledSawAges[4] = { 85.0f, 105.0f, 125.0f, 145.0f };
+    // 4b. Stalled 30 FPS 4x FG sawtooth anchor age (135 -> 155 -> 175 -> 195 ms, mean 165 ms inside 4x's [125, 195] ms
+    //     fade band): EMA + symmetric ramp smoothly damps ageScale without sudden downward snaps or 30 Hz spiking.
+    const float stalledSawAges[4] = { 135.0f, 155.0f, 175.0f, 195.0f };
     const float maxAllowedStep = (1.0f / (FgWarpGateSmoother::kRampBaseFrames * 4.0f)) + 1e-4f;
     float prevAgeScale = 1.0f;
     float minSteadyAgeScale = 1.0f;
@@ -989,7 +989,9 @@ bool testHostFgWarmupSuppressesOverflow()
         }
     }
 
-    // Once locked to 4x, a 5th present on the same camera frame MUST still report overflow.
+    // Once locked to 4x (this test uses spaced XeFG-like timestamps 20/2.1/2ms over ~26ms),
+    // a single late-marker 5th present maps cleanly to next cycle (frameOffset=+1, subIndex=0, overflow=false),
+    // and a 6th present on the same camera frame MUST report overflow=true.
     for (int k = 0; k < 4; ++k)
     {
         const FgPresentPhase p = tracker.observePresent(6, ts, FgTimingMode::Auto, true);
@@ -1000,10 +1002,19 @@ bool testHostFgWarmupSuppressesOverflow()
             return false;
         }
     }
+    const FgPresentPhase fifth = tracker.observePresent(6, ts, FgTimingMode::Auto, true);
+    if (fifth.overflow || fifth.frameOffset != 1 || fifth.subIndex != 0u || !fifth.isGenerated)
+    {
+        std::fprintf(
+            stderr, "expected spaced 4x 5th present to map to next cycle (ov=%d off=%d sub=%u gen=%d mult=%u)\n",
+            fifth.overflow ? 1 : 0, fifth.frameOffset, fifth.subIndex, fifth.isGenerated ? 1 : 0, fifth.multiplier);
+        return false;
+    }
+    ts += 2000;
     const FgPresentPhase extra = tracker.observePresent(6, ts, FgTimingMode::Auto, true);
     if (!extra.overflow || extra.isSteady)
     {
-        std::fprintf(stderr, "expected real overflow at confirmed 4x 5th present (ov=%d steady=%d mult=%u)\n",
+        std::fprintf(stderr, "expected real overflow at confirmed 4x 6th present (ov=%d steady=%d mult=%u)\n",
                      extra.overflow ? 1 : 0, extra.isSteady ? 1 : 0, extra.multiplier);
         return false;
     }
@@ -1030,6 +1041,98 @@ bool testHostFgWarmupSuppressesOverflow()
     return true;
 }
 
+bool testSpaced4xJitterAndLateMarkerOverflow()
+{
+    // 1. Spaced 4x with present jitter across [0.45x .. 1.75x] * subDt stays continuous with zero overflow skips.
+    FgCadenceTracker tracker;
+    uint64_t ts = 10000;
+    const uint64_t subDt = 8333; // ~30 real FPS @ 4x = ~120 output FPS
+    for (uint32_t f = 1; f <= 4; ++f)
+    {
+        for (int k = 0; k < 4; ++k)
+        {
+            const FgPresentPhase p = tracker.observePresent(f, ts, FgTimingMode::Auto, true);
+            ts += subDt;
+            if (p.overflow)
+            {
+                std::fprintf(stderr, "unexpected overflow during 4x warmup f=%u k=%d\n", f, k);
+                return false;
+            }
+        }
+    }
+
+    const uint64_t jitterDts[] = { 3750, 14580, 6200, 8800, 3900, 14000, 7500, 8000 };
+    for (uint32_t i = 0; i < 8u; ++i)
+    {
+        const uint32_t fid = 5u + (i / 4u);
+        const FgPresentPhase p = tracker.observePresent(fid, ts, FgTimingMode::Auto, true);
+        ts += jitterDts[i];
+        if (p.overflow || !p.isSteady || p.multiplier != 4u)
+        {
+            std::fprintf(stderr, "4x jitter broke continuous lock at i=%u (ov=%d steady=%d mult=%u)\n", i,
+                         p.overflow ? 1 : 0, p.isSteady ? 1 : 0, p.multiplier);
+            return false;
+        }
+    }
+
+    // 2. Non-continuous spaced 4x: a single late-marker 5th present maps to frameOffset=+1, subIndex=0, overflow=false;
+    //    a 6th present on the same frame still flags overflow=true.
+    FgCadenceTracker lateTracker;
+    uint64_t lts = 10000;
+    for (uint32_t f = 1; f <= 4; ++f)
+    {
+        for (int k = 0; k < 4; ++k)
+        {
+            lateTracker.observePresent(f, lts, FgTimingMode::Spaced, true);
+            lts += subDt;
+        }
+    }
+    // Break continuousValid_ via a huge dt spike on subframe 0 of frame 5.
+    lateTracker.observePresent(5, lts + 20000, FgTimingMode::Spaced, true);
+    lts += 20000;
+    for (int k = 1; k < 4; ++k)
+    {
+        lts += subDt;
+        const FgPresentPhase p = lateTracker.observePresent(5, lts, FgTimingMode::Spaced, true);
+        if (p.overflow)
+        {
+            std::fprintf(stderr, "unexpected overflow at non-continuous spaced 4x k=%d\n", k);
+            return false;
+        }
+    }
+    lts += subDt;
+    const FgPresentPhase fifth = lateTracker.observePresent(5, lts, FgTimingMode::Spaced, true);
+    if (fifth.overflow || !fifth.isSteady || fifth.frameOffset != 1 || fifth.subIndex != 0u || !fifth.isGenerated ||
+        std::fabs(fifth.phaseT - 0.25f) > 1e-5f)
+    {
+        std::fprintf(stderr,
+                     "non-continuous spaced 4x 5th present mismatch (ov=%d steady=%d off=%d sub=%u gen=%d t=%.3f)\n",
+                     fifth.overflow ? 1 : 0, fifth.isSteady ? 1 : 0, fifth.frameOffset, fifth.subIndex,
+                     fifth.isGenerated ? 1 : 0, fifth.phaseT);
+        return false;
+    }
+    lts += subDt;
+    const FgPresentPhase sixth = lateTracker.observePresent(5, lts, FgTimingMode::Spaced, true);
+    if (!sixth.overflow || sixth.isSteady)
+    {
+        std::fprintf(stderr, "expected overflow on spaced 4x 6th present (ov=%d steady=%d)\n", sixth.overflow ? 1 : 0,
+                     sixth.isSteady ? 1 : 0);
+        return false;
+    }
+
+    // 3. Scaled anchor-age fade curves for 2x / 4x / 6x.
+    if (std::fabs(computeFgAnchorAgeScale(85.0f, 2u) - 1.0f) > 1e-5f ||
+        std::fabs(computeFgAnchorAgeScale(135.0f, 2u) - 0.0f) > 1e-5f || computeFgAnchorAgeScale(128.0f, 4u) <= 0.95f ||
+        std::fabs(computeFgAnchorAgeScale(195.0f, 4u) - 0.0f) > 1e-5f ||
+        std::fabs(computeFgAnchorAgeScale(165.0f, 6u) - 1.0f) > 1e-5f ||
+        std::fabs(computeFgAnchorAgeScale(255.0f, 6u) - 0.0f) > 1e-5f)
+    {
+        std::fprintf(stderr, "scaled computeFgAnchorAgeScale curve mismatch\n");
+        return false;
+    }
+    return true;
+}
+
 int main()
 {
     if (!test1xCadence())
@@ -1043,6 +1146,8 @@ int main()
     if (!testDynamicFgOverflow())
         return 1;
     if (!testHostFgWarmupSuppressesOverflow())
+        return 1;
+    if (!testSpaced4xJitterAndLateMarkerOverflow())
         return 1;
     if (!testSpacedMarkerJitter5x())
         return 1;

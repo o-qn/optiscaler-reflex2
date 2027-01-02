@@ -232,6 +232,9 @@ void FrameWarpEngine::shutdown()
     prevEnabledState_ = false;
     lastActiveFgMultiplier_ = 0u;
     lastPhaseFgMultiplier_ = 0u;
+    lastExplicitCurFrameId_ = 0u;
+    lastExplicitCurFrameUs_ = 0ull;
+    explicitBaseFrameMs_ = 0.0f;
     lastWarpedYawDeg_ = 0.0f;
     lastWarpedPitchDeg_ = 0.0f;
     stillFadeFrames_ = 0u;
@@ -2152,6 +2155,28 @@ bool FrameWarpEngine::onBeforePresentEx(ID3D12CommandQueue* queue, ID3D12Resourc
             presentStatus_.fgIsGenerated = fgPhase.isGenerated;
             presentStatus_.fgPhaseT = fgPhase.phaseT;
             presentStatus_.lastEarlierMs = 0.0f;
+            if (explicitCurFrameId != 0u)
+            {
+                if (explicitCurFrameId != lastExplicitCurFrameId_)
+                {
+                    if (lastExplicitCurFrameId_ != 0u && lastExplicitCurFrameUs_ != 0ull &&
+                        presentNowUs > lastExplicitCurFrameUs_)
+                    {
+                        const uint64_t rawDtUs = presentNowUs - lastExplicitCurFrameUs_;
+                        if (rawDtUs >= 2000ull && rawDtUs <= 250000ull)
+                        {
+                            const float sampleMs = static_cast<float>(rawDtUs) / 1000.0f;
+                            explicitBaseFrameMs_ = (explicitBaseFrameMs_ > 0.0f)
+                                                       ? (explicitBaseFrameMs_ * 0.75f + sampleMs * 0.25f)
+                                                       : sampleMs;
+                        }
+                    }
+                    lastExplicitCurFrameId_ = explicitCurFrameId;
+                    lastExplicitCurFrameUs_ = presentNowUs;
+                }
+                if (explicitBaseFrameMs_ > 0.0f)
+                    presentStatus_.fgBaseMs = explicitBaseFrameMs_;
+            }
         }
         else if (meta.swapChainBackBufferIndex != UINT32_MAX && dlssgQueue_.queueDepth() > 0u &&
                  dlssgQueue_.onPresent(meta.swapChainBackBufferIndex, static_cast<int64_t>(presentNowUs), dlssgMatch,
@@ -2174,6 +2199,28 @@ bool FrameWarpEngine::onBeforePresentEx(ID3D12CommandQueue* queue, ID3D12Resourc
             presentStatus_.fgIsGenerated = fgPhase.isGenerated;
             presentStatus_.fgPhaseT = fgPhase.phaseT;
             presentStatus_.lastEarlierMs = 0.0f;
+            if (explicitCurFrameId != 0u)
+            {
+                if (explicitCurFrameId != lastExplicitCurFrameId_)
+                {
+                    if (lastExplicitCurFrameId_ != 0u && lastExplicitCurFrameUs_ != 0ull &&
+                        presentNowUs > lastExplicitCurFrameUs_)
+                    {
+                        const uint64_t rawDtUs = presentNowUs - lastExplicitCurFrameUs_;
+                        if (rawDtUs >= 2000ull && rawDtUs <= 250000ull)
+                        {
+                            const float sampleMs = static_cast<float>(rawDtUs) / 1000.0f;
+                            explicitBaseFrameMs_ = (explicitBaseFrameMs_ > 0.0f)
+                                                       ? (explicitBaseFrameMs_ * 0.75f + sampleMs * 0.25f)
+                                                       : sampleMs;
+                        }
+                    }
+                    lastExplicitCurFrameId_ = explicitCurFrameId;
+                    lastExplicitCurFrameUs_ = presentNowUs;
+                }
+                if (explicitBaseFrameMs_ > 0.0f)
+                    presentStatus_.fgBaseMs = explicitBaseFrameMs_;
+            }
         }
 
         if (useUniversalPath)
@@ -2242,6 +2289,9 @@ bool FrameWarpEngine::onBeforePresentEx(ID3D12CommandQueue* queue, ID3D12Resourc
 
         if (!hasExplicitFgSource)
         {
+            lastExplicitCurFrameId_ = 0u;
+            lastExplicitCurFrameUs_ = 0ull;
+            explicitBaseFrameMs_ = 0.0f;
             const uint32_t cadenceFrameId = (!useUniversalPath) ? presentingFrameId_ : renderedCam.frameId;
             fgPhase =
                 fgCadence_.observePresent(cadenceFrameId, presentNowUs, presentConfig_.fgTimingMode, hostFgActive);
@@ -2271,7 +2321,7 @@ bool FrameWarpEngine::onBeforePresentEx(ID3D12CommandQueue* queue, ID3D12Resourc
         lastActiveFgMultiplier_ = curFgMultForState;
         if (shouldResetInputAnchorPhaseOnFgChange(lastPhaseFgMultiplier_, curFgMultForState, fgPhase.isSteady))
         {
-            cameraTracker_.switchInputAnchorPhaseMode(curFgMultForState > 1u);
+            cameraTracker_.switchInputAnchorPhaseMultiplier(curFgMultForState);
             loggedInputPhaseLock_ = false;
             lastPhaseObservedFrameId_ = 0;
             hasLastPhaseObservedFrameId_ = false;
@@ -2791,7 +2841,11 @@ bool FrameWarpEngine::onBeforePresentEx(ID3D12CommandQueue* queue, ID3D12Resourc
     uint64_t floorUs = anchorMouseUs;
     if (haveAnchorMouse)
     {
-        if (presentNowUs > anchorMouseUs && (presentNowUs - anchorMouseUs) > 150000ull)
+        const uint64_t maxAnchorAgeUs =
+            fgActive ? (150000ull +
+                        25000ull * static_cast<uint64_t>((fgPhase.multiplier > 2u) ? (fgPhase.multiplier - 2u) : 0u))
+                     : 150000ull;
+        if (presentNowUs > anchorMouseUs && (presentNowUs - anchorMouseUs) > maxAnchorAgeUs)
             return skipAndPause(WarpPauseReason::NoCameraConstants, WarpSkipBucket::Camera);
 
         if (!useUniversalPath && fgPhase.isGenerated && targetFrameId > 0)
