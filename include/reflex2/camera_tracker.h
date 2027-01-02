@@ -65,6 +65,11 @@ class CameraTracker
     // while preserving locked sensitivity calibration, world-up hint, and pivot state.
     void resetInputAnchorPhase();
 
+    // Switches the input anchor phase estimator between 1x and FG modes, caching the last
+    // locked phase per mode so returning to a previously seen mode restores it immediately
+    // while restarting background correlation probing.
+    void switchInputAnchorPhaseMode(bool fgActive);
+
     // Clamps mouse integration lookback start timestamp so queued/stalled frames never overshoot.
     static uint64_t clampMouseWindowStartUs(uint64_t frameTimestampUs, uint64_t targetEndUs, float maxWindowMs);
 
@@ -275,6 +280,11 @@ class CameraTracker
     float inputPhaseCorrPrevStart_ = 0.0f;
     float inputPhaseCorrPrevMid_ = 0.0f;
     float inputPhaseCorrPrev2_ = 0.0f;
+    bool currentPhaseModeFg_ = false;
+    bool hasCachedPhase1x_ = false;
+    InputAnchorPhase cachedPhase1x_ = InputAnchorPhase::SimStart;
+    bool hasCachedPhaseFg_ = false;
+    InputAnchorPhase cachedPhaseFg_ = InputAnchorPhase::SimStart;
 
     std::array<FovBucket, kFovBucketCount> fovBuckets_ {};
     size_t activeBucket_ = 0;

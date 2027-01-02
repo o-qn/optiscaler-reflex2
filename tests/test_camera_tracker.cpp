@@ -4125,6 +4125,125 @@ bool testResetInputAnchorPhasePreservesCalib()
     return true;
 }
 
+bool testInputAnchorPhaseModeCache()
+{
+    constexpr float kSens = 0.10f;
+    CameraTracker tracker;
+
+    // 1. In 1x mode, lock PrevMidSimStart.
+    const int32_t wave1x[] = { 4, 8, 12, 16, 20, 22, 20, 16, 12, 8, 4, 0, -4, -8, -12, -16, -20, -22, -20, -16 };
+    for (size_t i = 2; i < sizeof(wave1x) / sizeof(wave1x[0]); ++i)
+    {
+        const int32_t dStart = wave1x[i];
+        const int32_t dEnd = dStart + ((i % 2 == 0) ? 2 : -2);
+        const int32_t dPrev = wave1x[i - 1];
+        const int32_t dPrev2 = wave1x[i - 2];
+        const float yawDeg = 0.5f * static_cast<float>(dPrev + dPrev2) * kSens;
+        tracker.observeInputPhaseSample(yawDeg, 0.0f, dStart, 0, true, dEnd, 0, true, dPrev, 0, true, dPrev2, 0, true);
+    }
+    if (!tracker.isInputAnchorPhaseLocked() || tracker.detectedInputAnchorPhase() != InputAnchorPhase::PrevMidSimStart)
+    {
+        std::fprintf(stderr, "phase cache test failed to lock 1x PrevMidSimStart (phase=%d)\n",
+                     static_cast<int>(tracker.detectedInputAnchorPhase()));
+        return false;
+    }
+
+    // Same-mode call must be a no-op.
+    tracker.switchInputAnchorPhaseMode(false);
+    if (!tracker.isInputAnchorPhaseLocked() || tracker.detectedInputAnchorPhase() != InputAnchorPhase::PrevMidSimStart)
+    {
+        std::fprintf(stderr, "same-mode switchInputAnchorPhaseMode(false) should be a no-op\n");
+        return false;
+    }
+
+    // 2. First switch to FG: no cached FG phase yet -> SimStart [probing].
+    tracker.switchInputAnchorPhaseMode(true);
+    if (tracker.isInputAnchorPhaseLocked() || tracker.detectedInputAnchorPhase() != InputAnchorPhase::SimStart)
+    {
+        std::fprintf(stderr, "first switch to FG should start at SimStart [probing] (locked=%d phase=%d)\n",
+                     tracker.isInputAnchorPhaseLocked() ? 1 : 0, static_cast<int>(tracker.detectedInputAnchorPhase()));
+        return false;
+    }
+
+    // Lock SimStart in FG.
+    const int32_t waveFg[] = { 14, -12, 16, -14, 12, -16, 10, -10 };
+    int32_t prev1 = 0;
+    int32_t prev2 = 0;
+    for (int i = 0; i < 16; ++i)
+    {
+        const int32_t dStart = waveFg[i % 8];
+        const int32_t dEnd = dStart + ((i % 2 == 0) ? 4 : -4);
+        tracker.observeInputPhaseSample(static_cast<float>(dStart) * kSens, 0.0f, dStart, 0, true, dEnd, 0, true, prev1,
+                                        0, true, prev2, 0, true);
+        prev2 = prev1;
+        prev1 = dStart;
+    }
+    if (!tracker.isInputAnchorPhaseLocked() || tracker.detectedInputAnchorPhase() != InputAnchorPhase::SimStart)
+    {
+        std::fprintf(stderr, "phase cache test failed to lock FG SimStart (phase=%d)\n",
+                     static_cast<int>(tracker.detectedInputAnchorPhase()));
+        return false;
+    }
+
+    // 3. Switch back to 1x: immediately restores PrevMidSimStart [locked] with cleared correlations.
+    tracker.switchInputAnchorPhaseMode(false);
+    float cStart = 1.0f, cEnd = 1.0f, cPrev = 1.0f, cMid = 1.0f, cPrev2 = 1.0f;
+    tracker.inputPhaseCorrelations(cStart, cEnd, cPrev, cMid, cPrev2);
+    if (!tracker.isInputAnchorPhaseLocked() ||
+        tracker.detectedInputAnchorPhase() != InputAnchorPhase::PrevMidSimStart || cStart != 0.0f || cMid != 0.0f)
+    {
+        std::fprintf(stderr, "switch FG->1x failed to restore cached PrevMidSimStart (locked=%d phase=%d mid=%.2f)\n",
+                     tracker.isInputAnchorPhaseLocked() ? 1 : 0, static_cast<int>(tracker.detectedInputAnchorPhase()),
+                     cMid);
+        return false;
+    }
+
+    // 4. Switch back to FG: immediately restores SimStart [locked].
+    tracker.switchInputAnchorPhaseMode(true);
+    if (!tracker.isInputAnchorPhaseLocked() || tracker.detectedInputAnchorPhase() != InputAnchorPhase::SimStart)
+    {
+        std::fprintf(stderr, "switch 1x->FG failed to restore cached SimStart (locked=%d phase=%d)\n",
+                     tracker.isInputAnchorPhaseLocked() ? 1 : 0, static_cast<int>(tracker.detectedInputAnchorPhase()));
+        return false;
+    }
+
+    // 5. Background probing after restore can still switch away once coherent samples disagree.
+    prev1 = 0;
+    prev2 = 0;
+    for (int i = 0; i < 24; ++i)
+    {
+        const int32_t dStart = waveFg[i % 8];
+        const int32_t dEnd = dStart + ((i % 2 == 0) ? 4 : -4);
+        const int32_t dPrev = prev1;
+        tracker.observeInputPhaseSample(static_cast<float>(dPrev) * kSens, 0.0f, dStart, 0, true, dEnd, 0, true, dPrev,
+                                        0, true, prev2, 0, true);
+        prev2 = prev1;
+        prev1 = dStart;
+    }
+    if (tracker.detectedInputAnchorPhase() != InputAnchorPhase::PrevSimStart)
+    {
+        std::fprintf(stderr, "restored FG phase failed to re-probe/switch on new cadence (phase=%d)\n",
+                     static_cast<int>(tracker.detectedInputAnchorPhase()));
+        return false;
+    }
+
+    // 6. reset() clears both cached mode phases.
+    tracker.reset();
+    tracker.switchInputAnchorPhaseMode(true);
+    if (tracker.isInputAnchorPhaseLocked() || tracker.detectedInputAnchorPhase() != InputAnchorPhase::SimStart)
+    {
+        std::fprintf(stderr, "reset() failed to clear cached FG phase\n");
+        return false;
+    }
+    tracker.switchInputAnchorPhaseMode(false);
+    if (tracker.isInputAnchorPhaseLocked() || tracker.detectedInputAnchorPhase() != InputAnchorPhase::SimStart)
+    {
+        std::fprintf(stderr, "reset() failed to clear cached 1x phase\n");
+        return false;
+    }
+    return true;
+}
+
 int main()
 {
     if (!testRingLookupAndFallback())
@@ -4230,6 +4349,8 @@ int main()
     if (!testRollDiffHysteresis())
         return 1;
     if (!testResetInputAnchorPhasePreservesCalib())
+        return 1;
+    if (!testInputAnchorPhaseModeCache())
         return 1;
     std::printf("test_camera_tracker: all tests passed\n");
     return 0;
